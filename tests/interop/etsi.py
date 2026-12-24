@@ -3,14 +3,22 @@
 python3 etsi.py CHECKER_JAR [JAVA]
 The jar is org.eclipse.californium:cf-plugtest-checker:3.14.0 from Maven Central.
 Needs target/debug/examples/plugtest_server. Each test gets a new server.
+
+The checker counts its requests in one thread and reads the answers in another one. From the count
+it calculates the block number that it then checks. An answer that arrives in microseconds can be
+faster than the count: with 19 of 20 requests counted, CB01 reports "szx=3/128, num=18", which the
+server never sent. So each answer takes DELAY longer, as on a real network.
 """
 
 import pathlib
 import re
+import select
 import socket
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -24,25 +32,52 @@ TESTS = [
 ]
 
 
+DELAY = 0.005
+
+
+def udp():
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.bind(("127.0.0.1", 0))
+    return s
+
+
+def relay(front, back, server, stop):
+    client = None
+    while not stop.is_set():
+        for s in select.select([front, back], [], [], 0.1)[0]:
+            data, sender = s.recvfrom(65536)
+            if s is front:
+                client = sender
+                back.sendto(data, server)
+            elif client:
+                time.sleep(DELAY)
+                front.sendto(data, client)
+
+
 def run(name):
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-        s.bind(("127.0.0.1", 0))
-        address = f"127.0.0.1:{s.getsockname()[1]}"
+    # The server takes a free port itself, so no other process can take it first.
     server = subprocess.Popen(
-        [ROOT / "target/debug/examples/plugtest_server", address], stdout=subprocess.PIPE, text=True
+        [ROOT / "target/debug/examples/plugtest_server", "127.0.0.1:0"], stdout=subprocess.PIPE, text=True
     )
-    try:
-        server.stdout.readline()
-        with tempfile.TemporaryDirectory() as folder:
-            command = [JAVA, "-jar", JAR, f"--tests={name}", f"coap://{address}"]
-            done = subprocess.run(
-                command, cwd=folder, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=90
-            )
-    except subprocess.TimeoutExpired as e:
-        return name, "timeout", str(e.stdout)
-    finally:
-        server.kill()
-        server.wait()
+    stop = threading.Event()
+    with udp() as front, udp() as back:
+        port = int(server.stdout.readline().rpartition(":")[2])
+        thread = threading.Thread(target=relay, args=(front, back, ("127.0.0.1", port), stop))
+        thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as folder:
+                url = f"coap://127.0.0.1:{front.getsockname()[1]}"
+                command = [JAVA, "-jar", JAR, f"--tests={name}", url]
+                done = subprocess.run(
+                    command, cwd=folder, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=90
+                )
+        except subprocess.TimeoutExpired as e:
+            return name, "timeout", str(e.stdout)
+        finally:
+            stop.set()
+            thread.join()
+            server.kill()
+            server.wait()
     result = re.search(rf"{name}: (.*)", done.stdout.partition("==== SUMMARY ====")[2])
     return name, result.group(1) if result else "no result", done.stdout
 
