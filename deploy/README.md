@@ -95,8 +95,10 @@ extra_routes = [
   request that was in progress can run a second time on the new instance, so make handlers safe to repeat.
 - **Scaling on AWS:** the load balancer can send devices to another task when tasks start, stop or change health. Those
   devices also need a new session. This includes each deployment and each change of the device list.
-- **Network address translation:** if a router gives a sleeping device a new port, it also needs a new session, because
-  Connection IDs are not implemented. All devices behind one address share `COAP_RATE` and one gateway instance.
+- **Network address translation:** if a router gives a sleeping device a new port, the session continues if the device uses
+  DTLS Connection IDs (RFC 9146) and its packets reach the same gateway instance. With more than one instance, the load
+  balancer can choose a different one. Then the device needs a new session. `coap_address_changes_total` counts the
+  sessions that moved. All devices behind one address share `COAP_RATE`.
 - **Many devices:** the secret stores of AWS and Google Cloud have a limit of 64 KiB, about 1,000 devices with keys. For more, run
   the gateway with X.509 certificates (`COAP_TLS_*`). The modules do not set that up. There is no revocation list for
   certificates, so give them a short life.

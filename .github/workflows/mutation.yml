@@ -1,0 +1,63 @@
+name: Mutation testing
+
+# Breaks the code in small ways, one at a time, and looks if a test fails. A pull request checks the changed
+# lines. Each month, and on demand, all lines are checked. A missed change does not fail the run: it is a lead,
+# because some changes make no difference. The summary of the run lists each one.
+on:
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 4 1 * *"
+
+permissions:
+  contents: read
+
+jobs:
+  mutants:
+    name: part ${{ matrix.part }} of 12
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo install cargo-mutants --version 27.1.0 --locked
+      - name: Changed lines only
+        if: github.event_name == 'pull_request'
+        run: |
+          git diff "origin/${{ github.base_ref }}...HEAD" > /tmp/changes.diff
+          echo "IN_DIFF=--in-diff /tmp/changes.diff" >> "$GITHUB_ENV"
+      - name: Break the code
+        env:
+          PROPTEST_CASES: 32
+          MODEL_RUNS: 200
+          SCENARIO_RUNS: 200
+        run: |
+          set +e
+          # shellcheck disable=SC2086
+          cargo mutants -p coap-verified --features group --jobs 2 --timeout 120 $IN_DIFF \
+            --exclude 'src/proofs.rs' --exclude 'src/*_audit.rs' --exclude 'src/edhoc_vectors.rs' \
+            --shard ${{ matrix.part }}/12 -o /tmp/result -- --lib --tests
+          code=$?
+          cd /tmp/result/mutants.out 2> /dev/null || exit $code
+          {
+            for kind in caught missed timeout unviable; do
+              echo "- $kind: $(wc -l < $kind.txt)"
+            done
+            echo '```'
+            cat missed.txt timeout.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          # 2: a change was missed. 3: a test did not end. All other codes are real errors.
+          case $code in 0 | 2 | 3) exit 0 ;; *) exit $code ;; esac
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mutants-${{ matrix.part }}
+          path: /tmp/result/mutants.out/*.txt
+          if-no-files-found: ignore

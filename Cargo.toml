@@ -8,7 +8,7 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/adarrshpaul/coap-verified"
 keywords = ["coap", "iot", "no_std", "serverless", "rfc7252"]
 categories = ["network-programming", "embedded", "no-std"]
-exclude = ["okf", "bindings", "gateway", ".github"]
+exclude = ["okf", "bindings", "gateway", "demo", "fuzz", ".github", "tests/evidence_links.rs"]
 
 [features]
 default = ["std"]
@@ -16,11 +16,16 @@ std = ["alloc"]
 alloc = []
 # Object security (RFC 8613). Uses the RustCrypto crates.
 oscore = ["alloc", "dep:aes", "dep:ccm", "dep:hkdf", "dep:sha2"]
+# Key exchange for OSCORE (RFC 9528 and RFC 9668).
+edhoc = ["oscore", "dep:p256"]
+# Encryption for groups (RFC 10021).
+group = ["edhoc", "p256/ecdsa"]
 
 [dependencies]
 aes = { version = "0.8", default-features = false, optional = true }
 ccm = { version = "0.5", default-features = false, features = ["alloc"], optional = true }
 hkdf = { version = "0.12", default-features = false, optional = true }
+p256 = { version = "0.13", default-features = false, features = ["ecdh"], optional = true }
 sha2 = { version = "0.10", default-features = false, optional = true }
 
 [dev-dependencies]
@@ -28,10 +33,22 @@ proptest = "1.4"
 hex-literal = "0.4"
 coap-lite = "0.13"
 
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
+
 [workspace]
+exclude = ["fuzz"]
 members = ["demo", "gateway", "bindings/wasm", "bindings/python"]
 default-members = ["."]
 
 [[example]]
 name = "secure_server"
 required-features = ["oscore"]
+
+[[example]]
+name = "edhoc"
+required-features = ["edhoc"]
+
+[[example]]
+name = "group"
+required-features = ["group"]

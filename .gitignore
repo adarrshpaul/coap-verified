@@ -2,6 +2,8 @@ target/
 .venv/
 *.log
 *.pcap
+*.pcap.count
+mutants.out*/
 .DS_Store
 node_modules/
 bindings/typescript/dist/

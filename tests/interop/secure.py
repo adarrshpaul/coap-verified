@@ -136,8 +136,12 @@ def keys(url, folder):
         check("another device has another name", g.ask("me", name="sensor-2", key=OTHER) == "sensor-2")
         r = g.ask("echo", "-m", "post", "-e", BIG)
         check("block-wise transfer both ways", r == BIG, r[:80])
-        r = g.ask("echo", "-m", "post", "-e", "lossy", "-l", "20%", wait=60)
-        check("20% packet loss", r == "lossy", r)
+        # The client drops datagrams, and sometimes ends its own handshake with an error.
+        with ThreadPoolExecutor(20) as pool:
+            jobs = [pool.submit(g.ask, "echo", "-m", "post", "-e", "lossy", "-l", "20%", wait=40) for _ in range(20)]
+            answers = [job.result() for job in jobs]
+        count = answers.count("lossy")
+        check(f"20% packet loss: {count} of 20 clients get the answer", count >= 14, answers)
         check("routes: an unreachable function gives 5.02", g.ask("large") == "5.02 function error", g.ask("large"))
         check("routes: a refused token gives 5.02", g.ask("temperature") == "5.02 function error")
         before = g.metric("coap_handshake_failures_total")
@@ -226,4 +230,5 @@ def main():
     print("all passed")
 
 
-main()
+if __name__ == "__main__":
+    main()

@@ -124,6 +124,8 @@ impl World {
         let config = Config {
             policy: policy.clone(),
             max_observers: 4,
+            // One phone and one lock: the page is about loss and replay, not false addresses.
+            verify_addresses: false,
             ..Config::default()
         };
         World {
@@ -135,7 +137,7 @@ impl World {
                 last: String::new(),
             },
             lock: Lock {
-                endpoint: Endpoint::new(config, word(8)),
+                endpoint: Endpoint::new(config, u128::from(word(8))),
                 oscore: keys(b"l", b"p"),
                 policy,
                 observers: HashMap::new(),
@@ -208,6 +210,10 @@ impl World {
         while let Some(event) = self.phone.client.event() {
             let (id, response) = match event {
                 ClientEvent::Response(RequestId(id), r) => (id, r),
+                ClientEvent::Stale(_) => {
+                    self.phone.last = "no news from the lock: state unknown".into();
+                    continue;
+                }
                 ClientEvent::TimedOut(_) => {
                     self.phone.last = "no answer, gave up".into();
                     continue;

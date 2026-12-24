@@ -18,7 +18,7 @@ def free_port(kind):
         return s.getsockname()[1]
 
 
-UDP = {n: free_port(socket.SOCK_DGRAM) for n in ("rust", "python", "node", "gw_py", "gw_node", "gw_cf")}
+UDP = {n: free_port(socket.SOCK_DGRAM) for n in ("rust", "fixed", "python", "node", "gw_py", "gw_node", "gw_cf")}
 TCP = {n: free_port(socket.SOCK_STREAM) for n in ("python", "node", "cf", "ws")}
 
 
@@ -40,6 +40,7 @@ def wrangler(tcp, *args):
 
 SERVERS = [
     ([ROOT / "target/debug/examples/udp_server", f"127.0.0.1:{UDP['rust']}"], ROOT, {}),
+    ([ROOT / "target/debug/examples/fixed_server", f"127.0.0.1:{UDP['fixed']}"], ROOT, {}),
     ([sys.executable, "main.py", str(UDP["python"])], PY, {}),
     (["node", "udp.mjs", str(UDP["node"])], TS, {}),
     ([sys.executable, "-m", "uvicorn", "main:app", "--log-level", "warning", "--port", str(TCP["python"])], PY, TOKEN),
@@ -52,6 +53,7 @@ SERVERS = [
 ]
 CHECKS = {
     "Rust, UDP": f"coap://127.0.0.1:{UDP['rust']}",
+    "Rust without a heap, UDP": f"coap://127.0.0.1:{UDP['fixed']}",
     "Python, UDP": f"coap://127.0.0.1:{UDP['python']}",
     "TypeScript, UDP": f"coap://127.0.0.1:{UDP['node']}",
     "gateway to Python ASGI": f"coap://127.0.0.1:{UDP['gw_py']}",

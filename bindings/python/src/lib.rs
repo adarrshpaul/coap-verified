@@ -141,14 +141,15 @@ struct UdpEndpoint(Endpoint<Peer>);
 #[pymethods]
 impl UdpEndpoint {
     #[new]
-    fn new(seed: u64, recognize: Vec<u16>, max_body: usize) -> Self {
+    fn new(secret: u128, recognize: Vec<u16>, max_body: usize, verify_addresses: bool) -> Self {
         let config = Config {
             policy: policy(false, recognize),
             max_body,
             max_observers: 10_000,
+            verify_addresses,
             ..Config::default()
         };
-        Self(Endpoint::new(config, seed))
+        Self(Endpoint::new(config, secret))
     }
 
     /// Returns (kind, bytes, request, id).

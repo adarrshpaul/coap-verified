@@ -1,6 +1,7 @@
 //! DTLS 1.2 server for many peers. OpenSSL does the protocol on byte buffers in memory, so
 //! this module has no socket: datagrams go in, datagrams and decrypted messages come out.
 
+use std::cmp::Reverse;
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::net::SocketAddr;
@@ -16,10 +17,11 @@ use openssl::pkey::PKey;
 use openssl::rand::rand_bytes;
 use openssl::sign::Signer;
 use openssl::ssl::{
-    ErrorCode, Ssl, SslContext, SslFiletype, SslMethod, SslMode, SslOptions, SslSessionCacheMode,
-    SslStream, SslVerifyMode, SslVersion,
+    ErrorCode, ExtensionContext, Ssl, SslAlert, SslContext, SslFiletype, SslMethod, SslMode,
+    SslOptions, SslSessionCacheMode, SslStream, SslVerifyMode, SslVersion,
 };
 
+use crate::cid::{self, Cid, Link};
 use crate::config::{is_identity, Certificates, Devices};
 
 /// Safe for IPv6 paths, which have at least 1280 bytes.
@@ -71,15 +73,56 @@ impl Handshake {
     fn verified(&self, info: Index<Ssl, PeerInfo>) -> bool {
         self.tls.ssl().ex_data(info).is_some_and(|i| i.verified)
     }
+
+    /// The device and this server agreed on connection IDs.
+    fn has_cid(&self, info: Index<Ssl, PeerInfo>) -> bool {
+        let info = self.tls.ssl().ex_data(info);
+        info.is_some_and(|i| i.client_cid.is_some())
+    }
+
+    fn link(&self, info: Index<Ssl, PeerInfo>) -> Option<Link> {
+        let ssl = self.tls.ssl();
+        let i = ssl.ex_data(info)?;
+        Link::new(ssl, i.server_cid, i.client_cid.as_ref()?)
+    }
+
+    fn output(&mut self, info: Index<Ssl, PeerInfo>) -> Vec<Vec<u8>> {
+        let datagrams = std::mem::take(&mut self.tls.get_mut().output);
+        if datagrams.is_empty() {
+            return datagrams;
+        }
+        let link = self.link(info);
+        change(link.as_ref(), datagrams)
+    }
+}
+
+fn change(link: Option<&Link>, datagrams: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+    match link {
+        Some(l) => datagrams.into_iter().map(|d| l.outgoing(d)).collect(),
+        None => datagrams,
+    }
 }
 
 struct Session {
-    id: SessionId,
     tls: SslStream<Pipe>,
+    address: SocketAddr,
+    /// The device has received something at `address`.
+    proven: bool,
+    /// With connection IDs only.
+    link: Option<(Cid, Link)>,
+    /// Number of the newest record.
+    newest: u64,
     identity: String,
     /// The key at the time of the handshake. `None` for a certificate.
     key: Option<Vec<u8>>,
     last_used: Instant,
+}
+
+impl Session {
+    fn output(&mut self) -> Vec<Vec<u8>> {
+        let datagrams = std::mem::take(&mut self.tls.get_mut().output);
+        change(self.link.as_ref().map(|l| &l.1), datagrams)
+    }
 }
 
 /// Data that the OpenSSL callbacks need for one connection.
@@ -88,6 +131,9 @@ struct PeerInfo {
     psk: Option<(String, Vec<u8>)>,
     /// The peer returned the cookie, so it receives at its address.
     verified: bool,
+    server_cid: Cid,
+    /// `Some` if the device sent the extension.
+    client_cid: Option<Vec<u8>>,
 }
 
 /// What one datagram caused.
@@ -98,6 +144,9 @@ pub struct Output {
     /// Decrypted CoAP messages.
     pub messages: Vec<(SessionId, Vec<u8>)>,
     pub handshake_failed: bool,
+    /// This session has a new address, which can be false. Do not send large answers there
+    /// before the device proves the address: then call [`Dtls::prove`].
+    pub moved: Option<SessionId>,
 }
 
 pub struct Dtls {
@@ -105,7 +154,9 @@ pub struct Dtls {
     info: Index<Ssl, PeerInfo>,
     devices: Arc<RwLock<Devices>>,
     handshakes: HashMap<SocketAddr, Handshake>,
-    sessions: HashMap<SocketAddr, Session>,
+    sessions: HashMap<SessionId, Session>,
+    by_address: HashMap<SocketAddr, SessionId>,
+    by_cid: HashMap<Cid, SessionId>,
     max_sessions: usize,
     idle_timeout: Duration,
     next_id: u64,
@@ -166,6 +217,28 @@ impl Dtls {
             ok
         });
 
+        // Only devices that ask for it get a connection ID.
+        b.add_custom_ext(
+            cid::EXTENSION,
+            ExtensionContext::DTLS_ONLY
+                | ExtensionContext::CLIENT_HELLO
+                | ExtensionContext::TLS1_2_SERVER_HELLO,
+            move |ssl, _, _| -> Result<Option<Vec<u8>>, SslAlert> {
+                let info = ssl.ex_data(info).filter(|i| i.client_cid.is_some());
+                Ok(info.map(|i| [&[cid::LEN as u8][..], &i.server_cid].concat()))
+            },
+            move |ssl, _, data, _| {
+                let (len, value) = data.split_first().ok_or(SslAlert::DECODE_ERROR)?;
+                if usize::from(*len) != value.len() {
+                    return Err(SslAlert::DECODE_ERROR);
+                }
+                if let Some(info) = ssl.ex_data_mut(info) {
+                    info.client_cid = Some(value.to_vec());
+                }
+                Ok(())
+            },
+        )?;
+
         let devices = Arc::new(RwLock::new(devices));
         let keys = devices.clone();
         b.set_psk_server_callback(move |ssl, identity, out| {
@@ -199,6 +272,8 @@ impl Dtls {
             devices,
             handshakes: HashMap::new(),
             sessions: HashMap::new(),
+            by_address: HashMap::new(),
+            by_cid: HashMap::new(),
             max_sessions,
             idle_timeout,
             next_id: 0,
@@ -210,16 +285,44 @@ impl Dtls {
     }
 
     /// The device name of an open session.
-    pub fn identity(&self, peer: SocketAddr, id: SessionId) -> Option<&str> {
-        let s = self.sessions.get(&peer).filter(|s| s.id == id)?;
-        Some(&s.identity)
+    pub fn identity(&self, id: SessionId) -> Option<&str> {
+        Some(&self.sessions.get(&id)?.identity)
+    }
+
+    /// The device has received something at its address.
+    pub fn is_proven(&self, id: SessionId) -> bool {
+        self.sessions.get(&id).is_some_and(|s| s.proven)
+    }
+
+    pub fn prove(&mut self, id: SessionId) {
+        if let Some(s) = self.sessions.get_mut(&id) {
+            s.proven = true;
+        }
+    }
+
+    fn remove(&mut self, id: SessionId) {
+        if let Some(s) = self.sessions.remove(&id) {
+            if self.by_address.get(&s.address) == Some(&id) {
+                self.by_address.remove(&s.address);
+            }
+            if let Some((cid, _)) = s.link {
+                self.by_cid.remove(&cid);
+            }
+        }
+    }
+
+    fn remove_if(&mut self, ends: impl Fn(&Session) -> bool) {
+        let ended = self.sessions.iter().filter(|(_, s)| ends(s));
+        for id in ended.map(|(id, _)| *id).collect::<Vec<_>>() {
+            self.remove(id);
+        }
     }
 
     /// Replaces the device list. Sessions of removed devices and of changed keys end.
     pub fn set_devices(&mut self, devices: Devices) {
-        self.sessions.retain(|_, s| match &s.key {
-            Some(key) => devices.get(&s.identity) == Some(key),
-            None => true,
+        self.remove_if(|s| match &s.key {
+            Some(key) => devices.get(&s.identity) != Some(key),
+            None => false,
         });
         if let Ok(mut current) = self.devices.write() {
             *current = devices;
@@ -237,11 +340,23 @@ impl Dtls {
         // old session before it is complete (RFC 6347 section 4.2.8), because a false
         // sender address could otherwise close the sessions of others.
         let pending = self.handshakes.contains_key(&peer);
-        let established = self.sessions.contains_key(&peer);
-        if hello || pending && (handshake_part || !established) {
+        if kind == cid::TLS12_CID {
+            // The ID shows the session, and the address does not matter.
+            let known = cid::of(datagram).and_then(|c| self.by_cid.get(&c).copied());
+            return match known {
+                Some(id) => self.read(id, peer, datagram, now),
+                None if pending => self.handshake(peer, datagram, now),
+                None => Output::default(),
+            };
+        }
+        // A device with a connection ID must use it (RFC 9146 section 3).
+        let established = self.by_address.get(&peer).copied();
+        let established =
+            established.filter(|id| self.sessions.get(id).is_some_and(|s| s.link.is_none()));
+        if hello || pending && (handshake_part || established.is_none()) {
             self.handshake(peer, datagram, now)
-        } else if established {
-            self.read(peer, datagram, now)
+        } else if let Some(id) = established {
+            self.read(id, peer, datagram, now)
         } else {
             Output::default()
         }
@@ -289,11 +404,24 @@ impl Dtls {
         let Some(h) = self.handshakes.get_mut(&peer) else {
             return out;
         };
-        h.tls.get_mut().input.push_back(datagram.to_vec());
-        let result = h.tls.accept();
-        out.datagrams.append(&mut h.tls.get_mut().output);
+        // The keys for a record with an ID come from the records before it.
+        let mut result = Ok(());
+        for record in cid::records(datagram, cid::LEN) {
+            let record = match (record[0] == cid::TLS12_CID, h.has_cid(info)) {
+                (true, _) => h.link(info).and_then(|l| l.incoming(record)),
+                (false, true) if record[3..5] != [0, 0] => None,
+                _ => Some(record.to_vec()),
+            };
+            h.tls.get_mut().input.extend(record);
+            result = h.tls.accept();
+            if !matches!(&result, Err(e) if e.code() == ErrorCode::WANT_READ) {
+                break;
+            }
+        }
+        out.datagrams = h.output(info);
         match result {
-            Ok(()) => {}
+            Ok(()) if h.tls.ssl().is_init_finished() => {}
+            Ok(()) => return out,
             Err(e) if e.code() == ErrorCode::WANT_READ => return out,
             Err(_) => {
                 self.handshakes.remove(&peer);
@@ -308,24 +436,62 @@ impl Dtls {
             out.handshake_failed = true;
             return out;
         };
-        if self.sessions.len() >= self.max_sessions && !self.sessions.contains_key(&peer) {
-            let oldest = self.sessions.iter().min_by_key(|(_, s)| s.last_used);
-            if let Some(address) = oldest.map(|(a, _)| *a) {
-                self.sessions.remove(&address);
+        // The operator can have removed the device after its key was read.
+        let current = |key: &Vec<u8>| {
+            let devices = self.devices.read();
+            devices.is_ok_and(|d| d.get(&identity) == Some(key))
+        };
+        if !key.as_ref().is_none_or(current) {
+            out.handshake_failed = true;
+            return out;
+        }
+        // A session with an ID stays, if its device has only lost this address to another one.
+        let before = self.by_address.get(&peer).copied();
+        let ends = |s: &Session| s.link.is_none() || s.identity == identity;
+        if let Some(id) = before.filter(|id| self.sessions.get(id).is_some_and(ends)) {
+            self.remove(id);
+        }
+        if self.sessions.len() >= self.max_sessions {
+            // The device with the most sessions loses its oldest one. So one device, or one
+            // stolen key, cannot end the sessions of all others.
+            let mut count: HashMap<&str, usize> = HashMap::new();
+            for s in self.sessions.values() {
+                *count.entry(&s.identity).or_default() += 1;
             }
+            let oldest = self
+                .sessions
+                .iter()
+                .min_by_key(|(_, s)| (Reverse(count.get(&s.identity[..])), s.last_used));
+            if let Some(id) = oldest.map(|(id, _)| *id) {
+                self.remove(id);
+            }
+        }
+        let server_cid = h.tls.ssl().ex_data(info).map(|i| i.server_cid);
+        let has_cid = h.has_cid(info);
+        let link = server_cid.zip(h.link(info));
+        if has_cid && link.is_none() {
+            out.handshake_failed = true;
+            return out;
         }
         let id = SessionId(self.next_id);
         self.next_id += 1;
+        if let Some((cid, _)) = &link {
+            self.by_cid.insert(*cid, id);
+        }
         let session = Session {
-            id,
             tls: h.tls,
+            address: peer,
+            proven: true,
+            link,
+            newest: 0,
             identity,
             key,
             last_used: now,
         };
-        self.sessions.insert(peer, session);
+        self.sessions.insert(id, session);
+        self.by_address.insert(peer, id);
         // Data can arrive in the same datagram, or before the end of the handshake.
-        let more = self.read(peer, &[], now);
+        let more = self.read(id, peer, &[], now);
         out.datagrams.extend(more.datagrams);
         out.messages = more.messages;
         out
@@ -334,24 +500,38 @@ impl Dtls {
     fn connection(&self, address: SocketAddr) -> Result<SslStream<Pipe>, ErrorStack> {
         let mut ssl = Ssl::new(&self.context)?;
         ssl.set_mtu(MTU)?;
+        let mut server_cid = [0; cid::LEN];
+        rand_bytes(&mut server_cid)?;
         ssl.set_ex_data(
             self.info,
             PeerInfo {
                 address,
                 psk: None,
                 verified: false,
+                server_cid,
+                client_cid: None,
             },
         );
         SslStream::new(ssl, Pipe::default())
     }
 
-    fn read(&mut self, peer: SocketAddr, datagram: &[u8], now: Instant) -> Output {
+    fn read(&mut self, id: SessionId, from: SocketAddr, datagram: &[u8], now: Instant) -> Output {
         let mut out = Output::default();
-        let Some(s) = self.sessions.get_mut(&peer) else {
+        let Some(s) = self.sessions.get_mut(&id) else {
             return out;
         };
-        if !datagram.is_empty() {
-            s.tls.get_mut().input.push_back(datagram.to_vec());
+        let mut newest = 0;
+        match &s.link {
+            Some((_, link)) => {
+                for r in cid::records(datagram, cid::LEN) {
+                    if let Some(changed) = link.incoming(r) {
+                        newest = newest.max(cid::number(r));
+                        s.tls.get_mut().input.push_back(changed);
+                    }
+                }
+            }
+            None if datagram.is_empty() => {}
+            None => s.tls.get_mut().input.push_back(datagram.to_vec()),
         }
         let mut buf = [0; 16 * 1024];
         let open = loop {
@@ -359,7 +539,7 @@ impl Dtls {
                 Ok(len) => {
                     // Only data that passed the integrity check keeps a session alive.
                     s.last_used = now;
-                    out.messages.push((s.id, buf[..len].to_vec()));
+                    out.messages.push((id, buf[..len].to_vec()));
                 }
                 Err(e) => break e.code() == ErrorCode::WANT_READ,
             }
@@ -367,37 +547,62 @@ impl Dtls {
         if !open {
             let _ = s.tls.shutdown();
         }
-        out.datagrams.append(&mut s.tls.get_mut().output);
+        out.datagrams = s.output();
+        // RFC 9146 section 6: only a record that is new and correct can change the address.
+        if newest > s.newest && !out.messages.is_empty() {
+            s.newest = newest;
+            if from != s.address {
+                self.change_address(id, from);
+                out.moved = Some(id);
+            }
+        }
         if !open {
-            self.sessions.remove(&peer);
+            self.remove(id);
         }
         out
     }
 
-    /// Encrypts a message. Returns nothing if the session has ended.
-    pub fn send(&mut self, peer: SocketAddr, id: SessionId, message: &[u8]) -> Vec<Vec<u8>> {
-        let Some(s) = self.sessions.get_mut(&peer).filter(|s| s.id == id) else {
+    fn change_address(&mut self, id: SessionId, to: SocketAddr) {
+        let Some(s) = self.sessions.get_mut(&id) else {
+            return;
+        };
+        let old = std::mem::replace(&mut s.address, to);
+        s.proven = false;
+        if self.by_address.get(&old) == Some(&id) {
+            self.by_address.remove(&old);
+        }
+        // The new address can be false. It must not hide the device that is really there.
+        let used = self.by_address.get(&to).and_then(|i| self.sessions.get(i));
+        if used.is_none_or(|s| s.link.is_some()) {
+            self.by_address.insert(to, id);
+        }
+    }
+
+    /// Encrypts a message for the newest address of the device. Returns nothing if the session
+    /// has ended.
+    pub fn send(&mut self, id: SessionId, message: &[u8]) -> Vec<(SocketAddr, Vec<u8>)> {
+        let Some(s) = self.sessions.get_mut(&id) else {
             return Vec::new();
         };
         if s.tls.ssl_write(message).is_err() {
-            self.sessions.remove(&peer);
+            self.remove(id);
             return Vec::new();
         }
-        std::mem::take(&mut s.tls.get_mut().output)
+        let to = s.address;
+        s.output().into_iter().map(|d| (to, d)).collect()
     }
 
     /// Ends old sessions and repeats lost handshake messages. Call it each second.
     pub fn tick(&mut self, now: Instant) -> Vec<(SocketAddr, Vec<u8>)> {
         let idle = self.idle_timeout;
-        self.sessions
-            .retain(|_, s| now.duration_since(s.last_used) < idle);
+        self.remove_if(|s| now.duration_since(s.last_used) >= idle);
         self.handshakes
             .retain(|_, h| now.duration_since(h.started) < HANDSHAKE_TIMEOUT);
         let mut out = Vec::new();
         for (peer, h) in &mut self.handshakes {
             // With no input, OpenSSL only looks at its retransmission timer.
             let _ = h.tls.accept();
-            out.extend(h.tls.get_mut().output.drain(..).map(|d| (*peer, d)));
+            out.extend(h.output(self.info).into_iter().map(|d| (*peer, d)));
         }
         out
     }
@@ -405,10 +610,13 @@ impl Dtls {
     /// Tells every device that the server stops.
     pub fn close(&mut self) -> Vec<(SocketAddr, Vec<u8>)> {
         let mut out = Vec::new();
-        for (peer, mut s) in self.sessions.drain() {
+        for (_, mut s) in self.sessions.drain() {
             let _ = s.tls.shutdown();
-            out.extend(s.tls.get_mut().output.drain(..).map(|d| (peer, d)));
+            let to = s.address;
+            out.extend(s.output().into_iter().map(|d| (to, d)));
         }
+        self.by_address.clear();
+        self.by_cid.clear();
         out
     }
 }
@@ -508,13 +716,10 @@ mod tests {
             assert!(connect(&mut s, &mut c, addr(1), now), "{cipher}");
             let d = encrypt(&mut c, b"ping");
             let (id, text) = s.receive(addr(1), &d, now).messages.remove(0);
-            assert_eq!(
-                (s.identity(addr(1), id), &text[..]),
-                (Some("a"), &b"ping"[..])
-            );
-            let reply = s.send(addr(1), id, b"pong");
-            assert!(!reply[0].windows(4).any(|w| w == b"pong"), "encrypted");
-            c.get_mut().input.extend(reply);
+            assert_eq!((s.identity(id), &text[..]), (Some("a"), &b"ping"[..]));
+            let reply = s.send(id, b"pong");
+            assert!(!reply[0].1.windows(4).any(|w| w == b"pong"), "encrypted");
+            c.get_mut().input.extend(reply.into_iter().map(|r| r.1));
             let mut buf = [0; 100];
             assert_eq!(c.ssl_read(&mut buf).unwrap(), 4);
         }
@@ -627,8 +832,8 @@ mod tests {
         let (_, second) = open(&mut s, 1, now);
         assert_ne!(first, second);
         assert_eq!(s.len(), 1);
-        assert!(s.send(addr(1), first, b"for the old session").is_empty());
-        assert_eq!(s.identity(addr(1), first), None);
+        assert!(s.send(first, b"for the old session").is_empty());
+        assert_eq!(s.identity(first), None);
     }
 
     #[test]
@@ -639,14 +844,14 @@ mod tests {
         assert_eq!(s.len(), 1, "the same key keeps the session");
         s.set_devices(Devices::from([("a".into(), vec![1; 16])]));
         assert_eq!(s.len(), 0, "a new key ends it");
-        assert!(s.send(addr(1), id, b"x").is_empty());
+        assert!(s.send(id, b"x").is_empty());
         s.set_devices(Devices::from([("a".into(), KEY.to_vec())]));
 
         for (i, port) in [1, 2, 3].into_iter().enumerate() {
             open(&mut s, port, now + Duration::from_secs(i as u64));
         }
         assert_eq!(s.len(), 2, "limit");
-        assert!(!s.sessions.contains_key(&addr(1)), "the oldest went");
+        assert!(!s.by_address.contains_key(&addr(1)), "the oldest went");
         s.tick(now + Duration::from_secs(101));
         assert_eq!(s.len(), 1);
         assert_eq!(s.close().len(), 1, "close_notify");
@@ -657,5 +862,57 @@ mod tests {
         let bye = c.get_mut().output.pop().unwrap();
         s.receive(addr(9), &bye, now);
         assert_eq!(s.len(), 0, "the device closed it");
+    }
+
+    /// A device with a connection ID uses the address of another device as its sender address.
+    #[test]
+    fn a_device_cannot_take_the_address_of_another_device() {
+        let (mut s, now) = (server(10), Instant::now());
+        let (mut victim, _) = open(&mut s, 1, now);
+        let (_c, bad) = open(&mut s, 2, now);
+        // Like a correct record with an ID from the address of the victim.
+        s.change_address(bad, addr(1));
+        let d = encrypt(&mut victim, b"alarm");
+        assert_eq!(s.receive(addr(1), &d, now).messages.len(), 1);
+    }
+
+    /// The operator removes a device while its handshake is not complete.
+    #[test]
+    fn a_removed_device_cannot_finish_its_handshake() {
+        let (mut s, now) = (server(10), Instant::now());
+        let mut c = client("a", &KEY, "PSK-AES128-CCM8");
+        for step in 0..10 {
+            let done = c.connect().is_ok();
+            let out = std::mem::take(&mut c.get_mut().output);
+            let records: Vec<Vec<u8>> = out
+                .iter()
+                .flat_map(|d| cid::records(d, cid::LEN).into_iter().map(<[u8]>::to_vec))
+                .collect();
+            for (i, d) in records.into_iter().enumerate() {
+                // The server has read the key. The last records are still on their way.
+                if step == 2 && i == 1 {
+                    s.set_devices(Devices::from([("b".into(), vec![9; 16])]));
+                }
+                let out = s.receive(addr(1), &d, now);
+                c.get_mut().input.extend(out.datagrams);
+            }
+            if done {
+                break;
+            }
+        }
+        assert_eq!(s.len(), 0, "a session of a removed device");
+    }
+
+    /// One device with a correct key opens sessions until the table is full.
+    #[test]
+    fn one_device_cannot_end_the_sessions_of_others() {
+        let (mut s, now) = (server(5), Instant::now());
+        let mut quiet = client("b", &[9; 16], "PSK-AES128-CCM8");
+        assert!(connect(&mut s, &mut quiet, addr(1), now));
+        for port in 100..120 {
+            open(&mut s, port, now + Duration::from_secs(u64::from(port)));
+        }
+        let d = encrypt(&mut quiet, b"alarm");
+        assert_eq!(s.receive(addr(1), &d, now).messages.len(), 1);
     }
 }

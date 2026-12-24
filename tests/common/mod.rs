@@ -40,6 +40,14 @@ pub fn handle(r: &Request) -> Response {
     }
 }
 
+/// Settings for tests of other rules: the peers have proved their address.
+pub fn trusted() -> Config {
+    Config {
+        verify_addresses: false,
+        ..Config::default()
+    }
+}
+
 pub struct Server {
     pub endpoint: Endpoint<Peer>,
     pub calls: usize,

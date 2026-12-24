@@ -15,6 +15,14 @@ impl BlockValue {
     /// Largest block number (20 bits).
     pub const MAX_NUM: u32 = 0x000f_ffff;
 
+    /// Block number 0 without more blocks.
+    #[cfg(feature = "alloc")]
+    pub(crate) const LAST: Self = Self {
+        num: 0,
+        more: false,
+        szx: 0,
+    };
+
     /// `szx` 0 to 6 means a block size of 16 to 1024 bytes.
     pub fn new(num: u32, more: bool, szx: u8) -> ParseResult<Self> {
         if num > Self::MAX_NUM || szx > 6 {

@@ -11,10 +11,14 @@ const SALT: [u8; 8] = hex!("9e7ca92223786340");
 
 fn context(salt: &[u8], sender: &[u8], recipient: &[u8], id: Option<&[u8]>, seq: u64) -> Context {
     let mut c = Context::new(&SECRET, salt, sender, recipient, id).unwrap();
-    c.restore(State {
-        sender_sequence: seq,
-        ..State::default()
-    });
+    if seq > 0 {
+        let state = State {
+            sender_sequence: seq,
+            ..State::default()
+        };
+        c.restore(state, [0; 8]);
+        c.reserve(1 << 20);
+    }
     c
 }
 
@@ -230,4 +234,134 @@ fn limits() {
         OscoreError::ProxyUri
     );
     assert!(!format!("{:?}", client()).contains("key"));
+}
+
+/// A program can use the AES hardware of its chip.
+#[test]
+fn the_cipher_can_be_replaced() {
+    use coap_verified::oscore::{Cipher, SoftwareAes};
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+
+    static CALLS: AtomicU32 = AtomicU32::new(0);
+    struct Chip(SoftwareAes);
+    impl Cipher for Chip {
+        fn new(key: &[u8; 16]) -> Self {
+            Self(SoftwareAes::new(key))
+        }
+        fn encrypt(&self, nonce: &[u8; 13], aad: &[u8], text: &[u8]) -> Option<Vec<u8>> {
+            CALLS.fetch_add(1, Relaxed);
+            self.0.encrypt(nonce, aad, text)
+        }
+        fn decrypt(&self, _: &[u8; 13], _: &[u8], _: &[u8]) -> Option<Vec<u8>> {
+            None
+        }
+    }
+    let request = Message::new(Type::Confirmable, Code::GET, 1).option(11, b"a");
+    let mut chip = Context::<Chip>::with_cipher(&SECRET, &[], &[1], &[2], None).unwrap();
+    let mut software = Context::new(&SECRET, &[], &[1], &[2], None).unwrap();
+    let (a, mut binding) = chip.protect_request(&request).unwrap();
+    assert_eq!(a, software.protect_request(&request).unwrap().0);
+    assert_eq!(CALLS.load(Relaxed), 1);
+    // A cipher that refuses must stop the message.
+    let answer = Message::new(Type::Acknowledgement, Code::CHANGED, 1)
+        .option(9, b"")
+        .payload(&[0; 20]);
+    let e = chip.unprotect_response(&mut binding, &answer).unwrap_err();
+    assert_eq!(e, OscoreError::DecryptionFailed);
+}
+
+/// RFC 8613 section 8.4: inner options follow the rules of CoAP too.
+#[test]
+fn an_unknown_critical_option_inside_a_response_is_refused() {
+    let request = Message::new(Type::Confirmable, Code::GET, 1);
+    for (option, accepted) in [(65001, false), (65000, true)] {
+        let mut client = Context::new(&SECRET, &[], &[1], &[2], None).unwrap();
+        let mut server = Context::new(&SECRET, &[], &[2], &[1], None).unwrap();
+        let (sent, mut binding) = client.protect_request(&request).unwrap();
+        let policy = Policy {
+            recognize: vec![N::OSCORE],
+            ..Policy::default()
+        };
+        let Incoming::Request(outer) = accept(&sent.to_vec().unwrap(), &policy) else {
+            panic!()
+        };
+        let (_, mut binding2) = server.open(&outer, &policy).unwrap();
+        let answer = Response::new(Code::CONTENT).option(option, b"x");
+        let sealed = server.seal(&mut binding2, &answer);
+        let bytes = outer.context.reply(&sealed, &policy, 1);
+        let message = Message::parse(&bytes).unwrap();
+        assert_eq!(
+            client.unprotect_response(&mut binding, &message).is_ok(),
+            accepted
+        );
+    }
+}
+
+/// A proxy can add or remove the outer Observe option. An observation needs both.
+#[test]
+fn an_observation_needs_the_option_inside_and_outside() {
+    let plain = Message::new(Type::Confirmable, Code::GET, 1).option(N::URI_PATH, b"t");
+    for (inside, outside) in [(true, true), (true, false), (false, true), (false, false)] {
+        let (mut client, mut server) = (client(), server());
+        let mut m = plain.clone();
+        if inside {
+            m = m.option(N::OBSERVE, b"");
+        }
+        let (mut m, _) = client.protect_request(&m).unwrap();
+        m.options.retain(|(n, _)| *n != N::OBSERVE);
+        if outside {
+            m = m.option(N::OBSERVE, b"");
+        }
+        let (r, _) = server
+            .open(&outer(&m.to_vec().unwrap()), &policy())
+            .unwrap();
+        let found = r.option(N::OBSERVE).is_some();
+        assert_eq!(found, inside && outside, "{inside} {outside}");
+    }
+}
+
+/// The IDs in the option of a message: missing, wrong, and at the limit of 7 bytes.
+#[test]
+fn ids_in_messages_are_checked() {
+    let get = Message::new(Type::Confirmable, Code::GET, 1);
+    let edit = |m: &Message, f: &dyn Fn(&mut Vec<u8>)| {
+        let mut m = m.clone();
+        let option = m.options.iter_mut().find(|(n, _)| *n == N::OSCORE);
+        f(&mut option.unwrap().1);
+        m
+    };
+    let (mut c, mut s) = (client(), server());
+    let (m, mut binding) = c.protect_request(&get).unwrap();
+    let text = |r: Response| String::from_utf8(r.payload).unwrap();
+    // Without an ID (flag 8), and without a sequence number.
+    for bad in [
+        edit(&m, &|o| o[0] &= !8),
+        edit(&m, &|o| {
+            let len = 1 + usize::from(o[0] & 7);
+            o[0] &= !7;
+            o.drain(1..len);
+        }),
+    ] {
+        let r = s.open(&outer(&bad.to_vec().unwrap()), &policy());
+        assert_eq!(text(r.unwrap_err()), OscoreError::InvalidOption.to_string());
+    }
+    let (_, mut b) = s.open(&outer(&m.to_vec().unwrap()), &policy()).unwrap();
+    let r = s.seal(&mut b, &Response::content(0, b"ok"));
+    let mut answer = Message::new(Type::Acknowledgement, r.code, 1).payload(&r.payload);
+    answer.options = r.options;
+    // A response can name its sender. It must be the right one.
+    let wrong = edit(&answer, &|o| *o = vec![8, 9]);
+    assert_eq!(
+        c.unprotect_response(&mut binding, &wrong),
+        Err(OscoreError::UnknownContext)
+    );
+    let right = edit(&answer, &|o| *o = vec![8, 1]);
+    let opened = c.unprotect_response(&mut binding, &right).unwrap();
+    assert_eq!(opened.payload, b"ok");
+
+    let new =
+        |id: &[u8], context: &[u8]| Context::new(b"key", b"", id, b"x", Some(context)).is_ok();
+    assert!(new(&[1; 7], &[1; 200]));
+    assert!(!new(&[1; 8], &[1; 200]));
+    assert!(!new(&[1; 7], &[1; 201]));
 }

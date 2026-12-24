@@ -59,6 +59,10 @@ fn owned(iter: OptionsIter<'_>) -> Vec<(u16, Vec<u8>)> {
 
 /// Compares every field with `coap-lite`.
 fn same_as_coap_lite(bytes: &[u8], ours: &Message) -> Result<(), TestCaseError> {
+    if cfg!(target_endian = "big") {
+        // coap-lite 0.13 reads option numbers with two extra bytes in the wrong order there.
+        return Ok(());
+    }
     let theirs = coap_lite::Packet::from_bytes(bytes);
     prop_assert!(theirs.is_ok(), "coap-lite refused {bytes:02x?}");
     let theirs = theirs.unwrap();
@@ -105,7 +109,8 @@ proptest! {
         if let Ok(m) = Message::parse(&bytes) {
             // Accepted input must survive a second trip.
             prop_assert_eq!(&Message::parse(&m.to_vec().unwrap()).unwrap(), &m);
-            if common_code(m.code) {
+            // coap-lite does not know the extended tokens of RFC 8974. `registry.rs` tests them.
+            if common_code(m.code) && m.token.len() <= 8 {
                 same_as_coap_lite(&bytes, &m)?;
             }
         }

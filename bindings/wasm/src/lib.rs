@@ -163,7 +163,16 @@ pub struct UdpEndpoint(Endpoint<String>);
 #[wasm_bindgen]
 impl UdpEndpoint {
     #[wasm_bindgen(constructor)]
-    pub fn new(seed: u32, recognize: Vec<u16>, max_body: usize) -> Self {
+    /// `secret`: 16 random bytes.
+    pub fn new(
+        secret: &[u8],
+        recognize: Vec<u16>,
+        max_body: usize,
+        verify_addresses: bool,
+    ) -> Result<UdpEndpoint, JsError> {
+        let secret = secret
+            .try_into()
+            .map_err(|_| JsError::new("16 random bytes are necessary"))?;
         let config = Config {
             policy: Policy {
                 recognize,
@@ -171,13 +180,10 @@ impl UdpEndpoint {
             },
             max_body,
             max_observers: 10_000,
+            verify_addresses,
             ..Config::default()
         };
-        // Spread 32 random bits over the 64-bit seed.
-        Self(Endpoint::new(
-            config,
-            u64::from(seed) << 32 | u64::from(!seed),
-        ))
+        Ok(Self(Endpoint::new(config, u128::from_be_bytes(secret))))
     }
 
     /// A request has an extra `id` for `complete`.

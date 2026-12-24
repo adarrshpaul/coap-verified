@@ -5,14 +5,13 @@
 //! memory: encryption, deduplication, acknowledgements, retransmission and block-wise
 //! transfer. The function gets one CoAP message in an HTTP POST body and returns one.
 
+mod cid;
 mod config;
 mod dtls;
 mod metrics;
 mod target;
 
-use std::collections::hash_map::RandomState;
 use std::collections::HashMap;
-use std::hash::{BuildHasher, Hasher};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
@@ -31,12 +30,13 @@ use dtls::{Dtls, SessionId};
 use metrics::Metrics;
 use target::Targets;
 
-/// A session is part of the key, so one device never sees the state of another device that
-/// had the same address before.
+/// A DTLS device is its session, not its address. So one device never sees the state of another
+/// device that had the same address before, and a repeated request does not run again after the
+/// address of the device changed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum Peer {
     Plain(SocketAddr),
-    Secure(SocketAddr, SessionId),
+    Secure(SessionId),
 }
 
 /// Limits datagrams for each IP address: one second of burst, then `rate` each second.
@@ -103,12 +103,12 @@ impl Gateway {
     async fn send(&mut self, peer: Peer, bytes: &[u8]) {
         match peer {
             Peer::Plain(to) => transmit(self.plain.as_ref(), bytes, to).await,
-            Peer::Secure(to, id) => {
+            Peer::Secure(id) => {
                 let records = match &mut self.dtls {
-                    Some(d) => d.send(to, id, bytes),
+                    Some(d) => d.send(id, bytes),
                     None => return,
                 };
-                for record in records {
+                for (to, record) in records {
                     transmit(self.secure.as_ref(), &record, to).await;
                 }
             }
@@ -133,14 +133,32 @@ impl Gateway {
         for datagram in out.datagrams {
             transmit(self.secure.as_ref(), &datagram, from).await;
         }
+        if let Some(id) = out.moved {
+            // Somebody on the path can change the address of a record. So large answers wait
+            // until the device returns an Echo value.
+            self.metrics.moved.fetch_add(1, Relaxed);
+            self.endpoint.distrust(&Peer::Secure(id));
+        }
         for (id, message) in out.messages {
-            self.message(Peer::Secure(from, id), &message).await;
+            self.message(Peer::Secure(id), &message).await;
         }
     }
 
     async fn message(&mut self, peer: Peer, bytes: &[u8]) {
         let now = self.metrics.now();
-        match self.endpoint.receive(peer, bytes, now) {
+        if let (Peer::Secure(id), Some(d)) = (peer, &self.dtls) {
+            if d.is_proven(id) {
+                // The DTLS handshake proved the address.
+                self.endpoint.trust(peer, now);
+            }
+        }
+        let event = self.endpoint.receive(peer, bytes, now);
+        if let (Peer::Secure(id), Some(d)) = (peer, &mut self.dtls) {
+            if !d.is_proven(id) && self.endpoint.is_trusted(&peer, now) {
+                d.prove(id);
+            }
+        }
+        match event {
             Event::None => {}
             Event::Send(reply) => self.send(peer, &reply).await,
             Event::Request(id, _) if self.draining || self.in_flight >= self.max_in_flight => {
@@ -151,9 +169,7 @@ impl Gateway {
             Event::Request(id, request) => {
                 self.in_flight += 1;
                 let identity = match (peer, &self.dtls) {
-                    (Peer::Secure(from, session), Some(d)) => {
-                        d.identity(from, session).map(String::from)
-                    }
+                    (Peer::Secure(session), Some(d)) => d.identity(session).map(String::from),
                     _ => None,
                 };
                 let (targets, done) = (self.targets.clone(), self.done.clone());
@@ -262,15 +278,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let endpoint_config = Config {
         max_body: settings.max_body,
+        verify_addresses: settings.verify_addresses,
         ..Config::default()
     };
-    let seed = RandomState::new().build_hasher().finish();
+    let mut secret = [0; 16];
+    openssl::rand::rand_bytes(&mut secret)?;
     let (done, mut results) = mpsc::unbounded_channel();
     let mut gateway = Gateway {
         plain,
         secure,
         dtls,
-        endpoint: Endpoint::new(endpoint_config, seed),
+        endpoint: Endpoint::new(endpoint_config, u128::from_be_bytes(secret)),
         limit: RateLimit {
             rate: settings.rate,
             seen: HashMap::new(),

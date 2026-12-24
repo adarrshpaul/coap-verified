@@ -12,10 +12,10 @@ use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
 
 use crate::block::BlockValue;
-use crate::endpoint::{ACK_TIMEOUT_MS, MAX_RETRANSMIT};
+use crate::endpoint::{ACK_TIMEOUT_MS, EXCHANGE_LIFETIME_MS, MAX_RETRANSMIT};
 use crate::message::{Code, MessageId, Type};
 use crate::option::{decode_uint, encode_uint, OptionNumber as N};
-use crate::owned::Message;
+use crate::owned::{understands, Message};
 use crate::server::{empty, Response};
 
 /// Time to wait for the response after an acknowledgement or a Non-confirmable request.
@@ -23,6 +23,9 @@ pub const RESPONSE_TIMEOUT_MS: u64 = 60_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RequestId(pub u64);
+
+/// A request answers at most this many address challenges.
+const MAX_CHALLENGES: u8 = 4;
 
 /// Result of a request.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,14 +36,25 @@ pub enum ClientEvent {
     Rejected(RequestId),
     /// No answer after all retransmissions.
     TimedOut(RequestId),
-    /// The body changed between two blocks, or it is above the limit.
+    /// The body changed between two blocks, it is above the limit, or the response has a
+    /// critical option that the client does not know.
     Failed(RequestId),
+    /// The last notification is older than its Max-Age (60 seconds if it has none). The state
+    /// is unknown, for example because an attacker or a fault blocks the notifications. The
+    /// observation stays open.
+    Stale(RequestId),
 }
 
 struct Pending {
     /// The request as the caller gave it, with the full payload.
     request: Message,
     mid: u16,
+    /// Each message has a fresh token, so that a late response to an earlier one does not match
+    /// (RFC 9175 section 4.2).
+    token: u64,
+    /// Notifications have the token of the registration.
+    observe_token: Option<u64>,
+    stale_at: Option<u64>,
     bytes: Vec<u8>,
     at: u64,
     timeout: u64,
@@ -48,12 +62,15 @@ struct Pending {
     acked: bool,
     /// Start and size exponent of the Block1 block on its way.
     upload: Option<(usize, u8)>,
+    /// The part of the response that the newest message asks for.
+    block2: Option<BlockValue>,
     body: Vec<u8>,
     etag: Option<Vec<u8>>,
     /// Sequence and time of the newest notification.
     observed: Option<(u32, u64)>,
     waiting: bool,
-    echoed: bool,
+    /// How often this request answered a challenge.
+    echoed: u8,
 }
 
 /// See the [module documentation](self).
@@ -61,9 +78,18 @@ pub struct Client {
     pending: BTreeMap<u64, Pending>,
     out: VecDeque<Vec<u8>>,
     events: VecDeque<ClientEvent>,
-    /// Message IDs of received Confirmable responses, to answer duplicates the same way.
-    seen: VecDeque<(u16, Type)>,
+    /// Message IDs of received Confirmable responses, to answer duplicates the same way, and when
+    /// the server can use each one again.
+    seen: VecDeque<(u16, Type, u64)>,
+    /// Confirmable requests that wait for their turn.
+    queue: VecDeque<u64>,
+    /// Proof of our address for the next request.
+    echo: Option<Vec<u8>>,
+    nstart: usize,
+    recognize: Vec<u16>,
     max_body: usize,
+    /// Size exponent of the largest block.
+    szx: u8,
     next: u64,
     next_mid: u16,
     random: u64,
@@ -77,10 +103,64 @@ impl Client {
             out: VecDeque::new(),
             events: VecDeque::new(),
             seen: VecDeque::new(),
+            queue: VecDeque::new(),
+            echo: None,
+            nstart: 1,
+            recognize: Vec::new(),
             max_body,
+            szx: 6,
             next: seed >> 8,
             next_mid: seed as u16,
             random: seed | 1,
+        }
+    }
+
+    /// Permits more Confirmable requests without an answer at the same time. The default is 1,
+    /// as RFC 7252 section 4.7 requires. Use a higher number only if you control congestion.
+    pub fn nstart(mut self, count: usize) -> Self {
+        self.nstart = count.max(1);
+        self
+    }
+
+    /// Splits bodies in both directions into blocks of at most `size` bytes: 16, 32, 64, 128,
+    /// 256, 512 or 1024 (the default). Other values become the next smaller one. Use 64 or less
+    /// for a radio link with 127-byte frames (6LoWPAN), so that the link does not have to split
+    /// a message.
+    pub fn block_size(mut self, size: usize) -> Self {
+        self.szx = (size.clamp(16, 1024).ilog2() - 4) as u8;
+        self
+    }
+
+    /// Critical options that your program reads in responses. A response with a different
+    /// critical option gives [`ClientEvent::Failed`] (RFC 7252 section 5.4.1). The client knows
+    /// Block1 and Block2, and OSCORE if the request had it.
+    pub fn recognize(mut self, options: &[u16]) -> Self {
+        self.recognize.extend(options);
+        self
+    }
+
+    fn understands(&self, id: u64, response: &Message) -> bool {
+        understands(&response.options, |number| {
+            let encrypted = || {
+                let p = self.pending.get(&id);
+                p.is_some_and(|p| p.request.options.iter().any(|(n, _)| *n == N::OSCORE))
+            };
+            matches!(number, N::BLOCK1 | N::BLOCK2)
+                || number == N::OSCORE && encrypted()
+                || self.recognize.contains(&number)
+        })
+    }
+
+    /// Sends waiting requests when there is room.
+    fn start(&mut self, now: u64) {
+        while !self.queue.is_empty() {
+            let open = self.pending.values().filter(|p| p.waiting && !p.acked);
+            if open.count() >= self.nstart {
+                return;
+            }
+            if let Some(id) = self.queue.pop_front() {
+                self.issue(id, None, now);
+            }
         }
     }
 
@@ -93,34 +173,56 @@ impl Client {
         self.events.pop_front()
     }
 
-    /// Starts a request. The client sets the message ID and the token. To observe, add an
+    /// Starts a request. A Confirmable request can wait until the one before it has an answer.
+    /// The client sets the message ID and the token. To observe, add an
     /// Observe option with value 0.
-    pub fn send(&mut self, request: Message, now: u64) -> RequestId {
+    pub fn send(&mut self, mut request: Message, now: u64) -> RequestId {
         self.next = self.next.wrapping_add(1);
         let id = self.next;
-        let upload = (request.payload.len() > 1024).then_some((0, 6));
+        let upload = (request.payload.len() > 16 << self.szx).then_some((0, self.szx));
+        let proved = request.options.iter().any(|(n, _)| *n == N::ECHO);
+        if let Some(echo) = self.echo.take().filter(|_| !proved) {
+            request = request.option(N::ECHO, &echo);
+        }
+        let tagged = request.options.iter().any(|(n, _)| *n == N::REQUEST_TAG);
+        if upload.is_some() && !tagged {
+            // The server cannot mix the blocks of two uploads (RFC 9175 section 3.5.1). The
+            // tag is also in the requests for the parts of the response.
+            request = request.option(N::REQUEST_TAG, &(id as u32).to_be_bytes());
+        }
         let pending = Pending {
             request,
             mid: 0,
+            token: 0,
+            observe_token: None,
+            stale_at: None,
             bytes: Vec::new(),
             at: 0,
             timeout: 0,
             sent: 0,
             acked: false,
             upload,
+            block2: None,
             body: Vec::new(),
             etag: None,
             observed: None,
-            waiting: true,
-            echoed: false,
+            waiting: false,
+            echoed: 0,
         };
+        let confirmable = pending.request.msg_type == Type::Confirmable;
         self.pending.insert(id, pending);
-        self.issue(id, None, now);
+        if confirmable {
+            self.queue.push_back(id);
+            self.start(now);
+        } else {
+            self.issue(id, None, now);
+        }
         RequestId(id)
     }
 
     /// Stops a request. Tells the server if it is an observation.
     pub fn cancel(&mut self, id: RequestId, now: u64) {
+        self.queue.retain(|queued| *queued != id.0);
         let Some(p) = self.pending.remove(&id.0) else {
             return;
         };
@@ -129,11 +231,11 @@ impl Client {
             request.options.retain(|(n, _)| *n != N::OBSERVE);
             request.msg_type = Type::NonConfirmable;
             request.message_id = MessageId(self.message_id());
-            request.token = id.0.to_be_bytes().to_vec();
+            request.token = p.observe_token.unwrap_or(p.token).to_be_bytes().to_vec();
             let request = request.option(N::OBSERVE, &[1]);
             self.out.extend(request.to_vec().ok());
         }
-        let _ = now;
+        self.start(now);
     }
 
     fn message_id(&mut self) -> u16 {
@@ -152,12 +254,15 @@ impl Client {
     fn issue(&mut self, id: u64, block2: Option<BlockValue>, now: u64) {
         let mid = self.message_id();
         let jitter = self.jitter();
+        self.next = self.next.wrapping_add(1);
+        let token = self.next;
         let Some(p) = self.pending.get_mut(&id) else {
             return;
         };
+        p.block2 = block2;
         let mut m = p.request.clone();
         m.message_id = MessageId(mid);
-        m.token = id.to_be_bytes().to_vec();
+        m.token = token.to_be_bytes().to_vec();
         if let Some(block) = block2 {
             m.options
                 .retain(|(n, _)| !matches!(*n, N::BLOCK2 | N::OBSERVE | N::SIZE2));
@@ -167,12 +272,24 @@ impl Client {
             let size = 16usize << szx;
             let end = m.payload.len().min(start + size);
             let block = BlockValue::new((start / size) as u32, end < m.payload.len(), szx);
-            if let Ok(block) = block {
-                if start == 0 {
-                    m = m.option_uint(N::SIZE1, p.request.payload.len() as u32);
-                }
-                m.payload = p.request.payload[start..end].to_vec();
-                m = m.option(N::BLOCK1, block.encode(&mut [0; 4]));
+            let Ok(block) = block else {
+                // More than 2^20 blocks: the server asked for blocks that are too small.
+                return self.finish(id, ClientEvent::Failed(RequestId(id)));
+            };
+            if start == 0 {
+                m = m.option_uint(N::SIZE1, p.request.payload.len() as u32);
+            }
+            m.payload = p.request.payload[start..end].to_vec();
+            m = m.option(N::BLOCK1, block.encode(&mut [0; 4]));
+        }
+        // Only the last block of an upload gets the response.
+        let gets_response = p
+            .upload
+            .is_none_or(|(start, szx)| start + (16 << szx) >= p.request.payload.len());
+        let asked = m.options.iter().any(|(n, _)| *n == N::BLOCK2);
+        if self.szx < 6 && gets_response && !asked {
+            if let Ok(block) = BlockValue::new(0, false, self.szx) {
+                m = m.option(N::BLOCK2, block.encode(&mut [0; 4]));
             }
         }
         let Ok(bytes) = m.to_vec() else {
@@ -181,6 +298,10 @@ impl Client {
             return;
         };
         p.mid = mid;
+        p.token = token;
+        if m.options.iter().any(|(n, _)| *n == N::OBSERVE) {
+            p.observe_token = Some(token);
+        }
         p.acked = p.request.msg_type != Type::Confirmable;
         p.sent = 0;
         p.waiting = true;
@@ -195,14 +316,19 @@ impl Client {
     }
 
     pub fn next_deadline(&self) -> Option<u64> {
-        let waiting = self.pending.values().filter(|p| p.waiting);
-        waiting.map(|p| p.at).min()
+        let waiting = self.pending.values().filter(|p| p.waiting).map(|p| p.at);
+        let stale = self.pending.values().filter_map(|p| p.stale_at);
+        waiting.chain(stale).min()
     }
 
     /// Retransmits and finds requests that got no answer.
     pub fn poll(&mut self, now: u64) {
         let mut lost = Vec::new();
         for (&id, p) in &mut self.pending {
+            if p.stale_at.is_some_and(|at| at <= now) {
+                p.stale_at = None;
+                self.events.push_back(ClientEvent::Stale(RequestId(id)));
+            }
             if !p.waiting || p.at > now {
                 continue;
             }
@@ -219,10 +345,16 @@ impl Client {
             self.pending.remove(&id);
             self.events.push_back(ClientEvent::TimedOut(RequestId(id)));
         }
+        self.start(now);
     }
 
     /// Processes one datagram from the server.
     pub fn receive(&mut self, bytes: &[u8], now: u64) {
+        self.process(bytes, now);
+        self.start(now);
+    }
+
+    fn process(&mut self, bytes: &[u8], now: u64) {
         let Ok(m) = Message::parse(bytes) else {
             return;
         };
@@ -248,19 +380,26 @@ impl Client {
                 return;
             }
             // A piggybacked response must also have the correct token.
-            if m.token != id.to_be_bytes() {
+            if m.token != p.token.to_be_bytes() {
                 return;
             }
         }
         if m.msg_type == Type::Confirmable {
-            if let Some(&(_, reply)) = self.seen.iter().find(|(seen, _)| *seen == mid) {
+            self.seen.retain(|(_, _, until)| *until > now);
+            if let Some(&(_, reply, _)) = self.seen.iter().find(|(seen, ..)| *seen == mid) {
                 self.out.push_back(empty(reply, mid));
                 return;
             }
         }
         let id = <[u8; 8]>::try_from(&m.token[..]).map(u64::from_be_bytes);
-        let id = id.ok().filter(|id| self.pending.contains_key(id));
+        let id = id.ok().and_then(|token| {
+            let mut all = self.pending.iter();
+            let found = all.find(|(_, p)| p.token == token || p.observe_token == Some(token));
+            found.map(|(id, _)| *id)
+        });
         let id = id.filter(|_| m.code.is_response());
+        let refused = id.filter(|id| !self.understands(*id, &m));
+        let id = id.filter(|_| refused.is_none());
         if m.msg_type == Type::Confirmable {
             // A Reset also ends an observation that we do not know (RFC 7641 section 3.6).
             let reply = if id.is_some() {
@@ -269,10 +408,14 @@ impl Client {
                 Type::Reset
             };
             self.out.push_back(empty(reply, mid));
-            self.seen.push_back((mid, reply));
+            self.seen
+                .push_back((mid, reply, now + EXCHANGE_LIFETIME_MS));
             if self.seen.len() > 64 {
                 self.seen.pop_front();
             }
+        }
+        if let Some(id) = refused {
+            self.finish(id, ClientEvent::Failed(RequestId(id)));
         }
         if let Some(id) = id {
             self.response(id, m, now);
@@ -287,12 +430,37 @@ impl Client {
             let found = m.options.iter().find(|(n, _)| *n == number);
             found.map(|(_, v)| v.as_slice())
         };
+        // A server that restarts asks again. The limit stops an endless loop.
+        let can_prove = p.echoed < MAX_CHALLENGES;
         // Prove our address and send again.
-        if let (Code::UNAUTHORIZED, Some(echo), false) = (m.code, value(N::ECHO), p.echoed) {
-            p.echoed = true;
+        if let (Code::UNAUTHORIZED, Some(echo), true) = (m.code, value(N::ECHO), can_prove) {
+            p.echoed += 1;
             p.request.options.retain(|(n, _)| *n != N::ECHO);
             p.request.options.push((N::ECHO, echo.to_vec()));
-            return self.issue(id, None, now);
+            // Between two parts of a response, the payload of the request is already gone. So
+            // ask again for the same part, and never for the full request.
+            let part = p.block2;
+            return self.issue(id, part, now);
+        }
+        // The server limits its answers until it knows our address (RFC 9175 section 2.3).
+        if let (Some(echo), true, 2) = (value(N::ECHO), can_prove, m.code.class) {
+            p.echoed += 1;
+            p.request.options.retain(|(n, _)| *n != N::ECHO);
+            p.request.options.push((N::ECHO, echo.to_vec()));
+            // An encrypted request that is sent again is a replay for the server.
+            let encrypted = p.request.options.iter().any(|(n, _)| *n == N::OSCORE);
+            if encrypted {
+                self.echo = Some(echo.to_vec());
+            }
+            let safe = matches!(p.request.code, Code::GET | Code::FETCH) && !encrypted;
+            let observe = p.request.options.iter().any(|(n, _)| *n == N::OBSERVE);
+            let refused = observe && value(N::OBSERVE).is_none();
+            let in_parts = value(N::BLOCK2)
+                .and_then(|v| BlockValue::decode(v).ok())
+                .is_some_and(|b| b.num() == 0 && b.more());
+            if safe && (refused || in_parts) {
+                return self.issue(id, None, now);
+            }
         }
         // Next part of an upload. The server can ask for smaller blocks.
         if let Some((start, szx)) = p.upload {
@@ -310,7 +478,10 @@ impl Client {
             // The first Block2 follow-up must not send the payload again.
             p.request.payload.clear();
         }
-        if let Some(sequence) = value(N::OBSERVE).and_then(decode_uint) {
+        // Without our own request to observe, the option has no meaning.
+        let asked = |(n, v): &(u16, Vec<u8>)| *n == N::OBSERVE && decode_uint(v) == Some(0);
+        let sequence = value(N::OBSERVE).filter(|_| p.request.options.iter().any(asked));
+        if let Some(sequence) = sequence.and_then(decode_uint) {
             // An older notification can arrive late (RFC 7641 section 3.4).
             if let Some((last, at)) = p.observed {
                 let newer = (last < sequence && sequence - last < 1 << 23)
@@ -346,6 +517,8 @@ impl Client {
         } else {
             p.body = m.payload;
         }
+        let max_age = m.options.iter().find(|(n, _)| *n == N::MAX_AGE);
+        let max_age = u64::from(max_age.and_then(|(_, v)| decode_uint(v)).unwrap_or(60));
         let mut response = Response::new(m.code).payload(&core::mem::take(&mut p.body));
         response.options = m.options;
         response
@@ -360,6 +533,8 @@ impl Client {
         let event = ClientEvent::Response(RequestId(id), response);
         if observing.is_some() {
             p.waiting = false;
+            p.token = p.observe_token.unwrap_or(p.token);
+            p.stale_at = Some(now + max_age * 1000);
             self.events.push_back(event);
         } else {
             self.finish(id, event);

@@ -49,7 +49,12 @@ def test_notify():
 
         t.sendto(get("plain", 1, (6, b"")))
         assert observe_number(await receive()) is None
+        # An observation needs a proof of the address (RFC 9175).
         t.sendto(get("counter", 2, (6, b"")))
+        challenge = await receive()
+        assert observe_number(challenge) is None
+        echo = dict(challenge.options)[252]
+        t.sendto(get("counter", 3, (6, b""), (252, echo)))
         first = await receive()
         state["value"] = 7
         await server.notify("/counter")

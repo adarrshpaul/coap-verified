@@ -22,6 +22,8 @@ Where requests go (one of these is required):
 Where devices connect (one of these is required):
   COAPS_LISTEN         UDP address with encryption (DTLS 1.2), for example 0.0.0.0:5684
   COAP_LISTEN          UDP address without encryption, for example 127.0.0.1:5683
+  COAP_VERIFY_ADDRESSES  false: large blocks also to clients that did not prove their address
+                       (COAP_LISTEN only; a false address can then direct data at a victim)
 
 Who can connect with encryption (one or both):
   COAP_DEVICES         JSON object, device name to key: {\"sensor-1\":\"<32 or more hex digits>\"}
@@ -92,6 +94,7 @@ pub struct Settings {
     pub devices: Option<DeviceSource>,
     pub certificates: Option<Certificates>,
     pub timeout: Duration,
+    pub verify_addresses: bool,
     pub max_in_flight: usize,
     pub max_body: usize,
     pub max_sessions: usize,
@@ -185,6 +188,11 @@ impl Settings {
         }
         routes.sort_by_key(|r| std::cmp::Reverse(r.path.len()));
 
+        let verify_addresses = match text("COAP_VERIFY_ADDRESSES").as_deref() {
+            None | Some("true") => true,
+            Some("false") => false,
+            Some(_) => fail("COAP_VERIFY_ADDRESSES must be true or false"),
+        };
         let (plain, secure) = (setting("COAP_LISTEN"), setting("COAPS_LISTEN"));
         if plain.is_none() && secure.is_none() {
             fail("set COAPS_LISTEN (encrypted) or COAP_LISTEN");
@@ -221,6 +229,7 @@ impl Settings {
             devices,
             certificates,
             timeout: seconds("COAP_TIMEOUT", 30),
+            verify_addresses,
             max_in_flight: setting("COAP_MAX_IN_FLIGHT").unwrap_or(1000),
             max_body: setting("COAP_MAX_BODY").unwrap_or(1024 * 1024),
             max_sessions: setting("COAP_MAX_SESSIONS").unwrap_or(10_000),

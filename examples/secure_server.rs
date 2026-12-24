@@ -47,16 +47,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         recognize: vec![N::OSCORE],
         ..Policy::default()
     };
-    let mut echo_secret = [0; 16];
-    echo_secret[..8].copy_from_slice(&random().to_be_bytes());
-    echo_secret[8..].copy_from_slice(&random().to_be_bytes());
     let config = Config {
         policy: policy.clone(),
-        echo_secret: std::env::var_os("REQUIRE_ECHO").map(|_| echo_secret),
+        // aiocoap does not have the Echo option for plain messages.
+        verify_addresses: std::env::var_os("NO_ADDRESS_CHECK").is_none(),
         max_observers: 100,
         ..Config::default()
     };
-    let mut endpoint = Endpoint::new(config, random());
+    let mut endpoint = Endpoint::new(config, u128::from(random()) << 64 | u128::from(random()));
     let mut bindings: HashMap<ObserverId, (Request, Binding)> = HashMap::new();
 
     let start = Instant::now();

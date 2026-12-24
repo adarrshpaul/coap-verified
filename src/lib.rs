@@ -5,14 +5,30 @@
 //! | Layer | Needs | Use it for |
 //! |---|---|---|
 //! | [`CoapPacket`], [`CoapEncoder`], [`stream`], [`BlockValue`] | `core` only | microcontrollers, custom stacks |
+//! | [`fixed`] | `core` only | a complete UDP server without a heap, for microcontrollers |
 //! | [`Message`], [`server`] | `alloc` | stateless handlers (HTTP functions, WebSockets) |
 //! | [`endpoint`] | `alloc` | UDP servers: deduplication, retransmission, block-wise bodies, Observe |
 //! | [`client`] | `alloc` | clients: retransmission, block-wise bodies, Observe |
+//! | [`qblock`] | `alloc` | fast block-wise transfers for networks that lose packets (RFC 9177) |
+//! | [`proxy`] | `alloc` | loop protection for proxies (RFC 8768) |
 //! | `oscore` | feature `oscore` | end-to-end encryption (RFC 8613) |
+//! | `edhoc` | feature `edhoc` | key exchange for OSCORE (RFC 9528, RFC 9668) |
+//! | `group` | feature `group` | multicast requests with Group OSCORE (RFC 10020, RFC 10021) |
 //!
 //! DTLS is not included in this crate; the gateway has it. See the README before you expose a server.
 #![no_std]
 #![forbid(unsafe_code)]
+// A message from the network must never stop the program.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::unreachable,
+        clippy::todo
+    )
+)]
 
 #[cfg(feature = "alloc")]
 extern crate alloc;
@@ -23,20 +39,33 @@ pub mod block;
 pub mod codec;
 pub mod content_format;
 pub mod error;
+pub mod fixed;
+mod hash;
 pub mod message;
 pub mod option;
 pub mod stream;
 
 #[cfg(feature = "alloc")]
 pub mod client;
+#[cfg(feature = "edhoc")]
+pub mod edhoc;
 #[cfg(feature = "alloc")]
 pub mod endpoint;
+#[cfg(feature = "group")]
+pub mod group;
 #[cfg(feature = "oscore")]
 pub mod oscore;
 #[cfg(feature = "alloc")]
 pub mod owned;
 #[cfg(feature = "alloc")]
+pub mod proxy;
+#[cfg(feature = "alloc")]
+pub mod qblock;
+#[cfg(feature = "alloc")]
 pub mod server;
+
+#[cfg(kani)]
+mod proofs;
 
 pub use block::BlockValue;
 pub use codec::{CoapEncoder, CoapPacket};
