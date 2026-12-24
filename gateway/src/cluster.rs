@@ -145,7 +145,7 @@ impl Cluster {
     }
 
     /// `None` for a frame that no gateway of this cluster made, or that is old.
-    pub fn unpack<'a>(&self, from: SocketAddr, bytes: &'a [u8]) -> Option<Frame<'a>> {
+    fn unpack<'a>(&self, from: SocketAddr, bytes: &'a [u8]) -> Option<Frame<'a>> {
         let (body, tag) = bytes.split_at_checked(bytes.len().checked_sub(TAG)?)?;
         let (header, rest) = body.split_at_checked(HEADER)?;
         let expected = self.tag(body).ok()?;
@@ -179,7 +179,7 @@ impl Cluster {
 
     /// Remembers a gateway. A gateway never changes its address, so a hello with the ID of a live
     /// gateway from a different address is a copy.
-    pub fn hello(&mut self, id: NodeId, from: SocketAddr, now: Instant) {
+    fn hello(&mut self, id: NodeId, from: SocketAddr, now: Instant) {
         let ok = match self.peers.get(&id) {
             Some((address, seen)) => *address == from || now.duration_since(*seen) >= SILENT,
             None => self.peers.len() < MAX_PEERS,
@@ -187,6 +187,26 @@ impl Cluster {
         if ok && id != self.id {
             self.peers.insert(id, (from, now));
         }
+    }
+
+    /// Processes one datagram from the port between gateways. Returns a frame with a datagram of a
+    /// device, if there is one.
+    pub fn receive<'a>(
+        &mut self,
+        from: SocketAddr,
+        bytes: &'a [u8],
+        list: &Addresses,
+        now: Instant,
+    ) -> Option<Frame<'a>> {
+        if !list.contains(from.ip()) {
+            return None;
+        }
+        let frame = self.unpack(from, bytes)?;
+        if let Frame::Hello(id) = frame {
+            self.hello(id, from, now);
+            return None;
+        }
+        Some(frame)
     }
 
     pub fn tick(&mut self, now: Instant) {
@@ -310,6 +330,27 @@ mod tests {
             list.update(1, Some([a].to_vec()), at(s));
         }
         assert_eq!(list.all(), HashSet::from([a, b]));
+    }
+
+    #[test]
+    fn a_copied_frame_from_another_machine_does_nothing() {
+        let (mut a, b) = (
+            Cluster::new(&[1; 32]).unwrap(),
+            Cluster::new(&[1; 32]).unwrap(),
+        );
+        let (mut list, now) = (Addresses::default(), Instant::now());
+        let real: SocketAddr = "10.0.0.2:5685".parse().unwrap();
+        let other: SocketAddr = "10.0.0.66:5685".parse().unwrap();
+        list.update(0, Some([real].to_vec()), now);
+        let hello = b.pack(&Frame::Hello(b.id())).unwrap();
+        let data = b.pack(&Frame::ToOwner(route(), b"x")).unwrap();
+        // The receiver does not know this gateway yet.
+        assert_eq!(a.receive(other, &hello, &list, now), None);
+        assert_eq!(a.len(), 0);
+        assert_eq!(a.receive(other, &data, &list, now), None);
+        assert_eq!(a.receive(real, &hello, &list, now), None);
+        assert_eq!(a.len(), 1);
+        assert!(a.receive(real, &data, &list, now).is_some());
     }
 
     #[test]

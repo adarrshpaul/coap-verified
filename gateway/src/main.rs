@@ -188,16 +188,16 @@ impl Gateway {
         let Some(n) = &mut self.neighbours else {
             return;
         };
-        if !n.addresses.lock().is_ok_and(|a| a.contains(from.ip())) {
-            return;
-        }
-        match n.cluster.unpack(from, bytes) {
-            Some(Frame::Hello(id)) => n.cluster.hello(id, from, Instant::now()),
+        let frame = match n.addresses.lock() {
+            Ok(list) => n.cluster.receive(from, bytes, &list, Instant::now()),
+            Err(_) => return,
+        };
+        match frame {
             Some(Frame::ToOwner(route, datagram)) => self.records(route, datagram).await,
             Some(Frame::ToDevice(route, datagram)) => {
                 transmit(self.secure.as_ref(), datagram, route).await;
             }
-            None => {}
+            Some(Frame::Hello(_)) | None => {}
         }
     }
 

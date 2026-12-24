@@ -14,7 +14,7 @@ watch the same attack fail.
 
 ## Try it
 
-You need [Rust](https://rustup.rs). Start a server:
+You need [Rust](https://rustup.rs) 1.88 or later. Start a server:
 
 ```bash
 cargo run --example udp_server

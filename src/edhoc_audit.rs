@@ -170,3 +170,17 @@ fn only_critical_data_ends_the_exchange() {
         assert_eq!(check(bad), Err(EdhocError::InvalidMessage), "{bad:x?}");
     }
 }
+
+/// Two wrong bytes must not cancel each other out.
+#[test]
+fn a_mac_with_two_equal_changes_is_wrong() {
+    let mac = [7; 8];
+    assert!(equal(&mac, &mac));
+    for (i, j) in (0..8).flat_map(|i| (0..8).map(move |j| (i, j))) {
+        let mut bad = mac;
+        bad[i] ^= 1;
+        bad[j] ^= if i == j { 0 } else { 1 };
+        assert!(!equal(&bad, &mac), "{i} {j}");
+    }
+    assert!(!equal(&mac[..7], &mac));
+}
