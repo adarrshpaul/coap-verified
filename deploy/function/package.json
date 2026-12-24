@@ -1,0 +1,15 @@
+{
+  "name": "coap-function",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node build.mjs"
+  },
+  "dependencies": {
+    "@azure/functions": "^4.0.0",
+    "coap-verified": "file:../../bindings/typescript"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.2"
+  }
+}

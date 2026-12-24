@@ -9,3 +9,8 @@ bindings/typescript/wasm/
 __pycache__/
 *.so
 .wrangler/
+deploy/function/dist/
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars

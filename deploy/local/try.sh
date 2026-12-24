@@ -1,0 +1,32 @@
+#!/bin/sh
+# Starts the function and the gateway on this computer, with a new random device key.
+# Needs Rust, Node 20 or later, wasm-pack and coap-client (libcoap).
+set -eu
+cd "$(dirname "$0")/../.."
+[ -f bindings/typescript/dist/index.js ] || (cd bindings/typescript && npm ci && npm run build)
+(cd deploy/function && npm install --silent --no-audit --no-fund)
+cargo build --release -p coap-gateway
+
+key=$(openssl rand -hex 16)
+COAP_TOKEN=$(openssl rand -hex 24)
+export COAP_TOKEN
+port=${PORT:-8787}
+node --input-type=module -e "
+  import { createServer } from 'node:http';
+  import { createApp } from './deploy/function/app.mjs';
+  createServer(createApp(process.env.COAP_TOKEN).node).listen($port, '127.0.0.1');
+" &
+function=$!
+trap 'kill $function 2>/dev/null' EXIT INT TERM
+cat <<EOF
+
+Send a request from another terminal:
+
+  coap-client -m get -u sensor-1 -k 0x$key coaps://127.0.0.1/me
+  coap-client -m post -u sensor-1 -k 0x$key -e 21.5 coaps://127.0.0.1/telemetry
+
+Health and metrics: http://127.0.0.1:9090/metrics     Stop: Ctrl+C
+
+EOF
+COAP_TARGET="http://127.0.0.1:$port/" COAPS_LISTEN=127.0.0.1:5684 \
+  COAP_DEVICES="{\"sensor-1\":\"$key\"}" target/release/coap-gateway

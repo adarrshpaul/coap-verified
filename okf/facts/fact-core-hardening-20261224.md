@@ -6,7 +6,7 @@ valid_from: 2026-12-24
 learned_at: 2026-12-24T19:42:00+05:30
 author: claude-code
 supersedes: [fact-coap-verified-001, fact-sansio-ffi-coap-001]
-status: implemented, committed locally, not published
+status: merged to main (PR 2), not published. DTLS came later, see fact-gateway-dtls-deploy-20261224
 ---
 # Core 0.2, gateway, TypeScript and Python packages
 

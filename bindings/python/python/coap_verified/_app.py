@@ -55,6 +55,9 @@ class Request:
     options: Tuple[Option, ...]
     payload: bytes
     params: Dict[str, str] = field(default_factory=dict)
+    identity: Optional[str] = None
+    """The device name that coap-gateway verified with DTLS. It is set only if the app has a
+    token, because without a token any caller could send a false name."""
 
     @property
     def path(self) -> str:
@@ -183,7 +186,9 @@ class App:
         body = ",".join(f"<{path}>{text}" for path, text in links.items())
         return Response(body.encode(), content_format=ContentFormat.LINK_FORMAT)
 
-    async def _dispatch(self, raw: _core.RawRequest) -> Tuple[int, List[Option], bytes]:
+    async def _dispatch(
+        self, raw: _core.RawRequest, identity: Optional[str] = None
+    ) -> Tuple[int, List[Option], bytes]:
         detail, path, query, options, payload = raw
         method = METHODS[detail]
         segments = tuple(path)
@@ -197,7 +202,7 @@ class App:
             found = True
             if route.method != method:
                 continue
-            request = Request(method, segments, fields, tuple(options), payload, params)
+            request = Request(method, segments, fields, tuple(options), payload, params, identity)
             try:
                 if inspect.iscoroutinefunction(route.handler):
                     result = await route.handler(request)
@@ -216,7 +221,9 @@ class App:
 
     # Transports
 
-    async def handle(self, message: bytes, *, http: bool = False) -> Optional[bytes]:
+    async def handle(
+        self, message: bytes, *, http: bool = False, identity: Optional[str] = None
+    ) -> Optional[bytes]:
         """Answers one CoAP message. Returns None if CoAP requires silence.
 
         This keeps no state: use ``serve_udp`` or coap-gateway for real UDP clients.
@@ -224,14 +231,18 @@ class App:
         kind, reply, raw = _core.accept(message, http, self._recognize)
         if raw is None:
             return reply if kind == "reply" else None
-        code, options, payload = await self._dispatch(raw)
+        code, options, payload = await self._dispatch(raw, identity)
         mid = secrets.randbelow(65536)
         return _core.respond(
             message, http, self._recognize, code, options, payload, mid
         )
 
     async def handle_http(
-        self, method: str, authorization: Optional[str], body: bytes
+        self,
+        method: str,
+        authorization: Optional[str],
+        body: bytes,
+        identity: Optional[str] = None,
     ) -> Tuple[int, bytes]:
         """Answers an HTTP request that carries one CoAP message. Returns (status, body)."""
         if self._token is not None:
@@ -240,7 +251,8 @@ class App:
                 return 401, b""
         if method != "POST":
             return 405, b""
-        reply = await self.handle(body, http=True)
+        trusted = identity if self._token is not None and identity else None
+        reply = await self.handle(body, http=True, identity=trusted)
         return (204, b"") if reply is None else (200, reply)
 
     def lambda_handler(self, event: Dict[str, Any], context: Any = None) -> Dict[str, Any]:
@@ -250,7 +262,11 @@ class App:
         method = http.get("method") or event.get("httpMethod", "")
         body = event.get("body") or ""
         raw = base64.b64decode(body) if event.get("isBase64Encoded") else body.encode()
-        status, reply = asyncio.run(self.handle_http(method, headers.get("authorization"), raw))
+        status, reply = asyncio.run(
+            self.handle_http(
+                method, headers.get("authorization"), raw, headers.get("coap-identity")
+            )
+        )
         return {
             "statusCode": status,
             "headers": {"content-type": "application/octet-stream"},
@@ -262,7 +278,10 @@ class App:
         """Google Cloud Run functions (functions-framework gives a Flask request)."""
         status, reply = asyncio.run(
             self.handle_http(
-                request.method, request.headers.get("Authorization"), request.get_data()
+                request.method,
+                request.headers.get("Authorization"),
+                request.get_data(),
+                request.headers.get("Coap-Identity"),
             )
         )
         return reply, status, {"content-type": "application/octet-stream"}
@@ -272,7 +291,10 @@ class App:
         import azure.functions as func
 
         status, reply = await self.handle_http(
-            request.method, request.headers.get("Authorization"), request.get_body()
+            request.method,
+            request.headers.get("Authorization"),
+            request.get_body(),
+            request.headers.get("Coap-Identity"),
         )
         return func.HttpResponse(reply, status_code=status, mimetype="application/octet-stream")
 
@@ -298,7 +320,8 @@ class App:
                 return
         headers = dict(scope["headers"])
         authorization = headers.get(b"authorization", b"").decode("latin-1")
-        status, reply = await self.handle_http(scope["method"], authorization, body)
+        identity = headers.get(b"coap-identity", b"").decode("latin-1")
+        status, reply = await self.handle_http(scope["method"], authorization, body, identity)
         await self._asgi_reply(send, status, reply)
 
     @staticmethod

@@ -1,0 +1,229 @@
+"""Checks the gateway with DTLS, limits and shutdown, with the independent libcoap client.
+
+Needs coap-client with OpenSSL or GnuTLS (Homebrew: libcoap, Debian and Ubuntu: libcoap3-bin),
+openssl, node, target/debug/coap-gateway and the installed examples/typescript.
+"""
+
+import contextlib
+import http.client
+import json
+import os
+import pathlib
+import shutil
+import signal
+import socket
+import subprocess
+import tempfile
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+CLIENT = next(
+    (
+        found
+        for name in ("coap-client-openssl", "coap-client-gnutls", "coap-client")
+        for found in [shutil.which(name) or shutil.which(name, path="/opt/homebrew/opt/libcoap/bin")]
+        if found
+    ),
+    None,
+)
+KEY, OTHER = "00112233445566778899aabbccddeeff", "ffeeddccbbaa99887766554433221100"
+BIG = "0123456789abcdef" * 300
+
+
+def free_port(kind):
+    with socket.socket(socket.AF_INET, kind) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def http_get(port, path):
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    c.request("GET", path)
+    r = c.getresponse()
+    return r.status, r.read().decode()
+
+
+def wait_until(what, check, seconds=30):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        with contextlib.suppress(OSError):
+            if check():
+                return
+        time.sleep(0.1)
+    raise AssertionError(f"timeout: {what}")
+
+
+class Gateway:
+    def __init__(self, routes, **env):
+        self.udp, self.admin = free_port(socket.SOCK_DGRAM), free_port(socket.SOCK_STREAM)
+        env = {
+            "PATH": os.environ["PATH"],
+            "COAP_ROUTES": json.dumps(routes),
+            "COAPS_LISTEN": f"127.0.0.1:{self.udp}",
+            "COAP_ADMIN_LISTEN": f"127.0.0.1:{self.admin}",
+            **{k: str(v) for k, v in env.items()},
+        }
+        self.process = subprocess.Popen(
+            [ROOT / "target/debug/coap-gateway"], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
+        )
+        wait_until("gateway is ready", lambda: http_get(self.admin, "/readyz")[0] == 200)
+
+    def metric(self, name):
+        lines = http_get(self.admin, "/metrics")[1].splitlines()
+        return float(next(v for k, _, v in (x.rpartition(" ") for x in lines) if k == name))
+
+    def command(self, path, *args, wait=10):
+        return [CLIENT, "-B", str(wait), "-v", "3", *args, f"coaps://127.0.0.1:{self.udp}/{path}"]
+
+    def ask(self, path, *args, name="sensor-1", key=KEY, wait=10):
+        psk = ("-u", name, "-k", f"0x{key}") if name else ()
+        command = self.command(path, *psk, *args, wait=wait)
+        # Error responses go to stderr, for example "5.02 function error".
+        done = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=70)
+        return done.stdout.strip()
+
+    def stop(self):
+        self.process.send_signal(signal.SIGTERM)
+        return self.process.communicate(timeout=40)[0], self.process.returncode
+
+
+def check(name, ok, detail=""):
+    print(f"{'ok  ' if ok else 'FAIL'} {name}{'' if ok else f': {detail!r}'}", flush=True)
+    assert ok, name
+
+
+def refused(output, name):
+    """The function answers each request that reaches it with a name or "unknown"."""
+    check(name, not any(word in output for word in ("sensor", "unknown", "x y")), output)
+
+
+def certificates(folder):
+    """Two CAs. Each signs one device. The first also signs the server."""
+
+    def run(*args):
+        subprocess.run(["openssl", *args], cwd=folder, check=True, capture_output=True)
+
+    def key(name):
+        run("ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", f"{name}.key")
+
+    for ca in ("ca", "other-ca"):
+        key(ca)
+        run("req", "-x509", "-new", "-key", f"{ca}.key", "-subj", f"/CN={ca}", "-days", "2", "-out", f"{ca}.pem")
+    for name, cn, ca in (
+        ("server", "localhost", "ca"),
+        ("device", "sensor-9", "ca"),
+        ("bad-name", "x y", "ca"),
+        ("stranger", "sensor-9", "other-ca"),
+    ):
+        key(name)
+        run("req", "-new", "-key", f"{name}.key", "-subj", f"/CN={cn}", "-out", f"{name}.csr")
+        run("x509", "-req", "-in", f"{name}.csr", "-CA", f"{ca}.pem", "-CAkey", f"{ca}.key", "-CAcreateserial", "-days", "2", "-out", f"{name}.pem")
+
+
+def keys(url, folder):
+    devices = folder / "devices.json"
+    devices.write_text(json.dumps({"sensor-1": KEY, "sensor-2": OTHER}))
+    routes = [
+        {"path": "/", "url": url, "token": "interop"},
+        {"path": "/me", "url": url, "token": "interop"},
+        {"path": "/large", "url": "http://127.0.0.1:9/"},
+        {"path": "/temperature", "url": url, "token": "wrong"},
+    ]
+    g = Gateway(routes, COAP_DEVICES_FILE=devices)
+    try:
+        check("the function gets the device name", g.ask("me") == "sensor-1")
+        check("another device has another name", g.ask("me", name="sensor-2", key=OTHER) == "sensor-2")
+        r = g.ask("echo", "-m", "post", "-e", BIG)
+        check("block-wise transfer both ways", r == BIG, r[:80])
+        r = g.ask("echo", "-m", "post", "-e", "lossy", "-l", "20%", wait=60)
+        check("20% packet loss", r == "lossy", r)
+        check("routes: an unreachable function gives 5.02", g.ask("large") == "5.02 function error", g.ask("large"))
+        check("routes: a refused token gives 5.02", g.ask("temperature") == "5.02 function error")
+        before = g.metric("coap_handshake_failures_total")
+        refused(g.ask("me", key=OTHER, wait=3), "wrong key")
+        refused(g.ask("me", name="sensor-3", wait=3), "unknown device")
+        check("failures are counted", g.metric("coap_handshake_failures_total") > before)
+
+        devices.write_text("{broken")
+        time.sleep(11)
+        check("a damaged device list changes nothing", g.ask("me") == "sensor-1")
+        devices.write_text(json.dumps({"sensor-2": OTHER}))
+        wait_until("removed device is refused", lambda: "sensor-1" not in g.ask("me", wait=2), 20)
+        check("a removed device is refused without a restart", True)
+        check("the others continue", g.ask("me", name="sensor-2", key=OTHER) == "sensor-2")
+        check("unknown admin path", http_get(g.admin, "/x")[0] == 404)
+    finally:
+        output, code = g.stop()
+    check("clean stop", code == 0 and "stopped" in output, output)
+    check("no key in the log", KEY not in output and OTHER not in output and "interop" not in output)
+
+
+def limits(url):
+    routes = [{"path": "/", "url": url, "token": "interop"}]
+    devices = json.dumps({"sensor-1": KEY})
+    g = Gateway(routes, COAP_DEVICES=devices, COAP_RATE=20, COAP_DRAIN=10)
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            for _ in range(500):
+                s.sendto(b"\x16junk", ("127.0.0.1", g.udp))
+        wait_until("rate limit", lambda: g.metric("coap_rate_limited_total") > 300)
+        check("a flood is limited", True)
+        time.sleep(1.1)
+        check("service continues after the flood", g.ask("me") == "sensor-1")
+        psk = ("-u", "sensor-1", "-k", f"0x{KEY}")
+        slow = subprocess.Popen(g.command("slow", *psk), stdout=subprocess.PIPE, text=True)
+        wait_until("request runs", lambda: g.metric("coap_in_flight") == 1)
+    finally:
+        output, code = g.stop()
+    answer = slow.communicate(timeout=30)[0].strip()
+    check("SIGTERM waits for the running request", answer == "done" and code == 0, (answer, output))
+
+
+def pki(url, folder):
+    certificates(folder)
+    g = Gateway(
+        [{"path": "/", "url": url, "token": "interop"}],
+        COAP_TLS_CERT=folder / "server.pem",
+        COAP_TLS_KEY=folder / "server.key",
+        COAP_TLS_CLIENT_CA=folder / "ca.pem",
+        COAP_DEVICES=json.dumps({"sensor-1": KEY}),
+    )
+
+    def ask(name, wait=3):
+        files = ("-c", folder / f"{name}.pem", "-j", folder / f"{name}.key", "-C", folder / "ca.pem")
+        return g.ask("me", *map(str, files), name=None, wait=wait)
+
+    try:
+        r = ask("device", wait=10)
+        check("certificate: the name comes from the CN", r == "sensor-9", r)
+        refused(ask("stranger"), "certificate: another CA is refused")
+        refused(ask("bad-name"), "certificate: a CN with bad characters is refused")
+        r = g.ask("me", "-C", str(folder / "ca.pem"), name=None, wait=3)
+        refused(r, "certificate: a client without one is refused")
+        check("keys and certificates work together", g.ask("me") == "sensor-1")
+    finally:
+        g.stop()
+
+
+def main():
+    if not CLIENT:
+        raise SystemExit("coap-client is not installed")
+    port = free_port(socket.SOCK_STREAM)
+    env = {**os.environ, "COAP_TOKEN": "interop", "PORT": str(port)}
+    function = subprocess.Popen(["node", "server.mjs"], cwd=ROOT / "examples/typescript", env=env)
+    try:
+        wait_until("function is ready", lambda: socket.create_connection(("127.0.0.1", port), 1).close() is None)
+        url = f"http://127.0.0.1:{port}/"
+        with tempfile.TemporaryDirectory() as folder, ThreadPoolExecutor() as pool:
+            path = pathlib.Path(folder)
+            groups = [pool.submit(keys, url, path), pool.submit(limits, url), pool.submit(pki, url, path)]
+            for group in groups:
+                group.result()
+    finally:
+        function.terminate()
+        function.wait(10)
+    print("all passed")
+
+
+main()

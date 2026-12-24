@@ -33,6 +33,12 @@ def slow(request):
     return "done"
 
 
+@app.get("/me")
+def me(request):
+    """The device name that the gateway verified with DTLS."""
+    return request.identity or "unknown"
+
+
 @app.post("/echo")
 async def echo(request):
     return request.payload

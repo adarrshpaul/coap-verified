@@ -38,11 +38,12 @@ Lambda, Cloud Run, Azure Functions and Workers do not accept UDP from devices. A
 the UDP work and calls your function over HTTPS:
 
 ```text
-device ──CoAP/UDP──▶ coap-gateway ──HTTPS POST──▶ your function
+device ──CoAPs/UDP─▶ coap-gateway ──HTTPS POST──▶ your function
                      deduplication                one CoAP message in,
                      acknowledgements             one CoAP message out
                      retransmission               no state
                      block-wise transfer
+                     DTLS, device identity
 ```
 
 The gateway keeps its state in memory. Packets of one device must reach the same gateway instance,
@@ -61,11 +62,25 @@ so use a UDP load balancer with source-address affinity if you run more than one
 Nothing in this table has run in a real cloud account yet. Complete examples:
 [TypeScript](examples/typescript), [Python](examples/python).
 
-### Run the gateway
+### Try it on your computer
+
+This starts a function and an encrypted gateway, and prints a `coap-client` command to call it:
 
 ```bash
-COAP_TARGET=https://your-function.example COAP_TOKEN=your-secret cargo run --release -p coap-gateway
+deploy/local/try.sh
 ```
+
+### Deploy it
+
+[`deploy`](deploy) has one OpenTofu module each for AWS, Google Cloud and Azure, and a Worker for
+Cloudflare. You choose the cloud of the gateway and the cloud of each function separately.
+
+### The gateway
+
+- DTLS 1.2 with a different key for each device, or with X.509 certificates.
+- Your function gets the verified device name as `request.identity`.
+- Routes: send `/telemetry` to one cloud and `/alerts` to another.
+- `/healthz`, `/readyz` and Prometheus `/metrics`. Limits for each address. SIGTERM finishes running requests.
 
 `coap-gateway --help` lists all settings. There is a [Dockerfile](gateway/Dockerfile).
 
@@ -99,16 +114,19 @@ The core has no dependencies, no `unsafe`, no sockets and no clock.
 
 ## Security
 
-- **No DTLS and no OSCORE.** CoAP over UDP is plain text and the sender address can be false. Use a
-  private network or a VPN between the devices and the gateway.
+- **Use `COAPS_LISTEN` (DTLS) for each network that you do not control.** `COAP_LISTEN` is plain text and
+  the sender address can be false.
+- The DTLS code is OpenSSL. The part that connects it to many devices is ours. Nobody outside this
+  project has reviewed it.
+- OSCORE is not implemented. The gateway decrypts the messages, so it is a trusted part of the system.
+- `request.identity` is empty if the app has no token, because anyone could then send a false name.
 - Give the gateway and the function the same `COAP_TOKEN`. Without it, anyone can call the function.
-- A response block has at most 1024 bytes, but a false sender address can still direct responses at a
-  victim. The Echo option (RFC 9175) that prevents this is not implemented. Do not open the gateway to
-  the internet without a rate limit.
+- With DTLS, a false sender address gets one answer that is smaller than its request. Without DTLS it can
+  direct responses of up to 1024 bytes at a victim, because the Echo option (RFC 9175) is not implemented.
 
 ## Not implemented
 
-Observe (RFC 7641), a client API, DTLS, OSCORE, EDHOC, Echo, multicast, proxying, Q-Block and CoAP over TCP
+Observe (RFC 7641), a client API, OSCORE, DTLS 1.3, DTLS Connection IDs (RFC 9146), EDHOC, Echo, multicast, proxying, Q-Block and CoAP over TCP
 connections (only the framing). A request for Observe gets one normal response, which the RFC permits.
 
 If you need these today, look at [aiocoap](https://github.com/chrysn/aiocoap),
@@ -124,6 +142,9 @@ If you need these today, look at [aiocoap](https://github.com/chrysn/aiocoap),
 | Simulated networks with 25% loss, duplicates and reordering: a request never runs two times | [`network_scenarios`](tests/network_scenarios.rs) |
 | Floods, limits, bad uploads, expiry | [`network_scenarios`](tests/network_scenarios.rs), [`server_rules`](tests/server_rules.rs) |
 | The independent aiocoap client against seven server setups | [`tests/interop`](tests/interop) |
+| The independent libcoap client with DTLS: wrong keys, false certificates, removed devices, loss, floods, shutdown | [`secure.py`](tests/interop/secure.py) |
+| DTLS attacks: false addresses, replay, damaged records, handshake floods | [`dtls.rs`](gateway/src/dtls.rs) |
+| Cloud modules with mock APIs, and each function package as its platform calls it | [`deploy`](deploy) |
 | Wireshark's dissector reads our messages (CI) | [`check_tshark.sh`](scripts/check_tshark.sh) |
 
 ```bash

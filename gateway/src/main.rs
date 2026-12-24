@@ -1,195 +1,381 @@
-//! Receives CoAP over UDP and sends each complete request to an HTTPS function.
+//! Receives CoAP over UDP, with or without DTLS, and sends each complete request to an HTTPS
+//! function.
 //!
 //! Serverless platforms do not accept UDP. This process does the parts that need UDP and
-//! memory: deduplication, acknowledgements, retransmission and block-wise transfer. The
-//! function gets one CoAP message in an HTTP POST body and returns one CoAP message.
+//! memory: encryption, deduplication, acknowledgements, retransmission and block-wise
+//! transfer. The function gets one CoAP message in an HTTP POST body and returns one.
+
+mod config;
+mod dtls;
+mod metrics;
+mod target;
 
 use std::collections::hash_map::RandomState;
+use std::collections::HashMap;
 use std::hash::{BuildHasher, Hasher};
-use std::net::SocketAddr;
-use std::process::exit;
+use std::io;
+use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
+use std::sync::atomic::Ordering::Relaxed;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use coap_verified::endpoint::{Config, Endpoint, Event, ExchangeId};
-use coap_verified::server::{Request, Response};
-use coap_verified::{Code, Message};
-use reqwest::{redirect, Client, Url};
+use coap_verified::server::Response;
+use coap_verified::Code;
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 
-const USAGE: &str = "\
-coap-gateway: forward CoAP over UDP to an HTTPS function
+use config::{fail, parse_devices, DeviceSource, Devices, Settings};
+use dtls::{Dtls, SessionId};
+use metrics::Metrics;
+use target::Targets;
 
-Settings (environment variables):
-  COAP_TARGET        URL of the function (required)
-  COAP_LISTEN        UDP address, default 0.0.0.0:5683
-  COAP_TOKEN         secret, sent as 'Authorization: Bearer ...'
-  COAP_TIMEOUT       seconds to wait for the function, default 30
-  COAP_MAX_IN_FLIGHT requests at the same time, default 1000
-  COAP_MAX_BODY      largest request or response body in bytes, default 1048576";
+/// A session is part of the key, so one device never sees the state of another device that
+/// had the same address before.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Peer {
+    Plain(SocketAddr),
+    Secure(SocketAddr, SessionId),
+}
 
-fn setting<T: std::str::FromStr>(name: &str, default: Option<T>) -> T {
-    match (std::env::var(name).ok().map(|v| v.parse()), default) {
-        (Some(Ok(value)), _) | (None, Some(value)) => value,
-        (Some(Err(_)), _) => fail(&format!("{name} has an invalid value")),
-        (None, None) => fail(&format!("{name} is not set")),
+/// Limits datagrams for each IP address: one second of burst, then `rate` each second.
+struct RateLimit {
+    rate: u32,
+    seen: HashMap<IpAddr, (Instant, u32)>,
+}
+
+impl RateLimit {
+    const MAX_ADDRESSES: usize = 100_000;
+
+    fn allow(&mut self, address: IpAddr, now: Instant) -> bool {
+        if self.rate == 0 {
+            return true;
+        }
+        if self.seen.len() >= Self::MAX_ADDRESSES && !self.seen.contains_key(&address) {
+            // Many false addresses. To forget all counts is better than to refuse new clients.
+            self.seen.clear();
+        }
+        let (since, count) = self.seen.entry(address).or_insert((now, 0));
+        if now.duration_since(*since) >= Duration::from_secs(1) {
+            (*since, *count) = (now, 0);
+        }
+        *count = count.saturating_add(1);
+        *count <= self.rate
     }
 }
 
-fn fail(message: &str) -> ! {
-    eprintln!("{message}\n\n{USAGE}");
-    exit(2)
+/// Time to repeat the last response one time if it was lost (RFC 7252 ACK_TIMEOUT * 1.5).
+const LINGER: Duration = Duration::from_secs(3);
+
+struct Gateway {
+    plain: Option<UdpSocket>,
+    secure: Option<UdpSocket>,
+    dtls: Option<Dtls>,
+    endpoint: Endpoint<Peer>,
+    limit: RateLimit,
+    targets: Arc<Targets>,
+    metrics: Arc<Metrics>,
+    done: mpsc::UnboundedSender<(ExchangeId, Response, Duration)>,
+    max_in_flight: u64,
+    in_flight: u64,
+    draining: bool,
 }
 
-struct Target {
-    client: Client,
-    url: Url,
-    token: Option<String>,
-    max_body: usize,
+/// Waits for a datagram, or for ever if there is no socket.
+async fn receive(socket: Option<&UdpSocket>, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+    match socket {
+        Some(s) => s.recv_from(buf).await,
+        None => std::future::pending().await,
+    }
 }
 
-impl Target {
-    /// Maps each failure to the CoAP gateway codes of RFC 7252 section 5.9.3.
-    async fn call(&self, request: &Request) -> Response {
-        match self.exchange(request).await {
-            Ok(response) => response,
-            Err(Failure::Timeout) => Response::error(Code::GATEWAY_TIMEOUT, "function timeout"),
-            Err(Failure::Bad(reason)) => {
-                eprintln!("function error: {reason}");
-                Response::error(Code::BAD_GATEWAY, "function error")
+async fn transmit(socket: Option<&UdpSocket>, bytes: &[u8], to: SocketAddr) {
+    if let Some(s) = socket {
+        // The protocol repeats lost messages, so an error is not fatal.
+        if let Err(e) = s.send_to(bytes, to).await {
+            eprintln!("error: send failed: {}", e.kind());
+        }
+    }
+}
+
+impl Gateway {
+    async fn send(&mut self, peer: Peer, bytes: &[u8]) {
+        match peer {
+            Peer::Plain(to) => transmit(self.plain.as_ref(), bytes, to).await,
+            Peer::Secure(to, id) => {
+                let records = match &mut self.dtls {
+                    Some(d) => d.send(to, id, bytes),
+                    None => return,
+                };
+                for record in records {
+                    transmit(self.secure.as_ref(), &record, to).await;
+                }
             }
         }
     }
 
-    async fn exchange(&self, request: &Request) -> Result<Response, Failure> {
-        let body = request.to_message().to_vec().map_err(Failure::bad)?;
-        let mut post = self
-            .client
-            .post(self.url.clone())
-            .header("content-type", "application/octet-stream")
-            .body(body);
-        if let Some(token) = &self.token {
-            post = post.bearer_auth(token);
+    fn allow(&mut self, from: SocketAddr) -> bool {
+        self.metrics.datagrams.fetch_add(1, Relaxed);
+        let ok = self.limit.allow(from.ip(), Instant::now());
+        if !ok {
+            self.metrics.rate_limited.fetch_add(1, Relaxed);
         }
-        let mut reply = post.send().await?;
-        if reply.status() != 200 {
-            return Err(Failure::Bad(format!("HTTP status {}", reply.status())));
+        ok
+    }
+
+    async fn secure_datagram(&mut self, from: SocketAddr, bytes: &[u8]) {
+        let Some(dtls) = &mut self.dtls else { return };
+        let out = dtls.receive(from, bytes, Instant::now());
+        if out.handshake_failed {
+            self.metrics.handshake_failures.fetch_add(1, Relaxed);
         }
-        let mut bytes = Vec::new();
-        while let Some(chunk) = reply.chunk().await? {
-            // The message header and options add little to the body.
-            if bytes.len() + chunk.len() > self.max_body + 4096 {
-                return Err(Failure::Bad("response is too large".into()));
+        for datagram in out.datagrams {
+            transmit(self.secure.as_ref(), &datagram, from).await;
+        }
+        for (id, message) in out.messages {
+            self.message(Peer::Secure(from, id), &message).await;
+        }
+    }
+
+    async fn message(&mut self, peer: Peer, bytes: &[u8]) {
+        let now = self.metrics.now();
+        match self.endpoint.receive(peer, bytes, now) {
+            Event::None => {}
+            Event::Send(reply) => self.send(peer, &reply).await,
+            Event::Request(id, _) if self.draining || self.in_flight >= self.max_in_flight => {
+                self.metrics.overloaded.fetch_add(1, Relaxed);
+                self.complete(id, &Response::new(Code::SERVICE_UNAVAILABLE))
+                    .await;
             }
-            bytes.extend_from_slice(&chunk);
-        }
-        Ok(Message::parse(&bytes).map_err(Failure::bad)?.into())
-    }
-}
-
-enum Failure {
-    Timeout,
-    Bad(String),
-}
-
-impl Failure {
-    fn bad(error: impl std::fmt::Display) -> Self {
-        Self::Bad(error.to_string())
-    }
-}
-
-impl From<reqwest::Error> for Failure {
-    fn from(e: reqwest::Error) -> Self {
-        if e.is_timeout() {
-            Self::Timeout
-        } else {
-            // The URL can contain a secret. Keep it out of the log.
-            Self::bad(e.without_url())
+            Event::Request(id, request) => {
+                self.in_flight += 1;
+                let identity = match (peer, &self.dtls) {
+                    (Peer::Secure(from, session), Some(d)) => {
+                        d.identity(from, session).map(String::from)
+                    }
+                    _ => None,
+                };
+                let (targets, done) = (self.targets.clone(), self.done.clone());
+                tokio::spawn(async move {
+                    let start = Instant::now();
+                    let response = targets.call(&request, identity.as_deref()).await;
+                    let _ = done.send((id, response, start.elapsed()));
+                });
+            }
         }
     }
+
+    async fn complete(&mut self, id: ExchangeId, response: &Response) {
+        let sent = self.endpoint.complete(id, response, self.metrics.now());
+        if let Some((peer, bytes)) = sent {
+            self.send(peer, &bytes).await;
+        }
+    }
+
+    async fn timers(&mut self) {
+        for (peer, bytes) in self.endpoint.poll(self.metrics.now()) {
+            self.send(peer, &bytes).await;
+        }
+    }
+
+    async fn tick(&mut self) {
+        let Some(dtls) = &mut self.dtls else { return };
+        for (to, bytes) in dtls.tick(Instant::now()) {
+            transmit(self.secure.as_ref(), &bytes, to).await;
+        }
+    }
+
+    fn publish(&self) {
+        let m = &self.metrics;
+        m.beat();
+        m.in_flight.store(self.in_flight, Relaxed);
+        m.exchanges.store(self.endpoint.len() as u64, Relaxed);
+        let sessions = self.dtls.as_ref().map_or(0, Dtls::len);
+        m.sessions.store(sessions as u64, Relaxed);
+    }
+}
+
+fn read_devices(path: &PathBuf) -> Result<Devices, String> {
+    let json = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    parse_devices(&json)
+}
+
+async fn stop_signal() -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut terminate = signal(SignalKind::terminate())?;
+        tokio::select! {
+            _ = terminate.recv() => Ok(()),
+            r = tokio::signal::ctrl_c() => r,
+        }
+    }
+    #[cfg(not(unix))]
+    tokio::signal::ctrl_c().await
 }
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    if std::env::args().len() > 1 {
-        println!("{USAGE}");
-        return Ok(());
+    match std::env::args().nth(1).as_deref() {
+        None => {}
+        Some("--version") => {
+            println!("coap-gateway {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        Some(_) => {
+            println!("{}", config::USAGE);
+            return Ok(());
+        }
     }
-    let url: Url = setting("COAP_TARGET", None);
-    let listen: SocketAddr = setting("COAP_LISTEN", Some(([0, 0, 0, 0], 5683).into()));
-    let timeout = setting("COAP_TIMEOUT", Some(30));
-    let max_in_flight: usize = setting("COAP_MAX_IN_FLIGHT", Some(1000));
-    let max_body = setting("COAP_MAX_BODY", Some(1024 * 1024));
-    let token = std::env::var("COAP_TOKEN").ok().filter(|t| !t.is_empty());
-    let local = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
-    if token.is_some() && url.scheme() != "https" && !local {
-        fail("COAP_TOKEN needs an https URL");
-    }
-    if token.is_none() {
-        eprintln!("warning: COAP_TOKEN is not set, so anyone can call the function directly");
-    }
-    let target: &'static Target = Box::leak(Box::new(Target {
-        client: Client::builder()
-            .timeout(Duration::from_secs(timeout))
-            .redirect(redirect::Policy::none())
-            .build()?,
-        url,
-        token,
-        max_body,
-    }));
+    let settings = Settings::from_env();
+    let metrics = Arc::new(Metrics::new());
+    let targets = Targets::new(settings.routes, settings.timeout, settings.max_body)?;
 
-    let socket = UdpSocket::bind(listen).await?;
-    println!("coap-gateway listens on {}", socket.local_addr()?);
+    let (devices, devices_file) = match settings.devices {
+        Some(DeviceSource::Fixed(d)) => (d, None),
+        Some(DeviceSource::File(path)) => {
+            (read_devices(&path).unwrap_or_else(|e| fail(&e)), Some(path))
+        }
+        None => (Devices::new(), None),
+    };
+    let mut known = devices.clone();
+    let (mut plain, mut secure, mut dtls) = (None, None, None);
+    if let Some(address) = settings.plain {
+        let socket = UdpSocket::bind(address).await?;
+        println!("listening for coap on {}", socket.local_addr()?);
+        plain = Some(socket);
+    }
+    if let Some(address) = settings.secure {
+        dtls = Some(Dtls::new(
+            devices,
+            settings.certificates.as_ref(),
+            settings.max_sessions,
+            settings.idle_timeout,
+        )?);
+        let socket = UdpSocket::bind(address).await?;
+        println!("listening for coaps on {}", socket.local_addr()?);
+        secure = Some(socket);
+    }
+    metrics.beat();
+    metrics::serve(settings.admin, metrics.clone()).await?;
 
-    let config = Config {
-        max_body,
+    let endpoint_config = Config {
+        max_body: settings.max_body,
         ..Config::default()
     };
     let seed = RandomState::new().build_hasher().finish();
-    let mut endpoint: Endpoint<SocketAddr> = Endpoint::new(config, seed);
-    let (done, mut results) = mpsc::unbounded_channel::<(ExchangeId, Response)>();
-    let start = Instant::now();
-    let now = || start.elapsed().as_millis() as u64;
-    let mut in_flight = 0;
-    let mut buf = vec![0; 65536];
+    let (done, mut results) = mpsc::unbounded_channel();
+    let mut gateway = Gateway {
+        plain,
+        secure,
+        dtls,
+        endpoint: Endpoint::new(endpoint_config, seed),
+        limit: RateLimit {
+            rate: settings.rate,
+            seen: HashMap::new(),
+        },
+        targets: Arc::new(targets),
+        metrics: metrics.clone(),
+        done,
+        max_in_flight: settings.max_in_flight as u64,
+        in_flight: 0,
+        draining: false,
+    };
+    metrics.ready.store(true, Relaxed);
+
+    let mut stop = std::pin::pin!(stop_signal());
+    let mut stop_at: Option<Instant> = None;
+    let mut last_busy = Instant::now();
+    let mut second = tokio::time::interval(Duration::from_secs(1));
+    let mut seconds = 0u64;
+    let (mut plain_buf, mut secure_buf) = (vec![0; 65536], vec![0; 65536]);
     loop {
-        let wait = endpoint
+        let wait = gateway
+            .endpoint
             .next_deadline()
-            .map_or(60_000, |at| at.saturating_sub(now()).max(1));
-        let mut out = Vec::new();
+            .map_or(1000, |at| at.saturating_sub(metrics.now()).clamp(1, 1000));
         tokio::select! {
-            received = socket.recv_from(&mut buf) => {
-                // Some systems report an ICMP error of an earlier send here.
-                let Ok((len, peer)) = received else { continue };
-                match endpoint.receive(peer, &buf[..len], now()) {
-                    Event::None => {}
-                    Event::Send(bytes) => out.push((peer, bytes)),
-                    Event::Request(id, _) if in_flight >= max_in_flight => {
-                        let busy = Response::new(Code::SERVICE_UNAVAILABLE);
-                        out.extend(endpoint.complete(id, &busy, now()));
-                    }
-                    Event::Request(id, request) => {
-                        in_flight += 1;
-                        let done = done.clone();
-                        tokio::spawn(async move {
-                            let response = target.call(&request).await;
-                            let _ = done.send((id, response));
-                        });
+            // Some systems report an ICMP error of an earlier send as a receive error.
+            r = receive(gateway.plain.as_ref(), &mut plain_buf) => if let Ok((len, from)) = r {
+                if gateway.allow(from) {
+                    gateway.message(Peer::Plain(from), &plain_buf[..len]).await;
+                }
+            },
+            r = receive(gateway.secure.as_ref(), &mut secure_buf) => if let Ok((len, from)) = r {
+                if gateway.allow(from) {
+                    gateway.secure_datagram(from, &secure_buf[..len]).await;
+                }
+            },
+            Some((id, response, latency)) = results.recv() => {
+                gateway.in_flight -= 1;
+                metrics.response(response.code.class, latency);
+                gateway.complete(id, &response).await;
+            }
+            () = tokio::time::sleep(Duration::from_millis(wait)) => {}
+            _ = second.tick() => {
+                gateway.tick().await;
+                seconds += 1;
+                if let (Some(path), true) = (&devices_file, seconds.is_multiple_of(10)) {
+                    match read_devices(path) {
+                        Ok(new) if new != known => {
+                            println!("device list changed: {} devices", new.len());
+                            known.clone_from(&new);
+                            if let Some(d) = &mut gateway.dtls {
+                                d.set_devices(new);
+                            }
+                        }
+                        Ok(_) => {}
+                        // Keep the last good list.
+                        Err(e) => eprintln!("error: device list not changed: {e}"),
                     }
                 }
             }
-            Some((id, response)) = results.recv() => {
-                in_flight -= 1;
-                out.extend(endpoint.complete(id, &response, now()));
-            }
-            () = tokio::time::sleep(Duration::from_millis(wait)) => {}
-            _ = tokio::signal::ctrl_c() => return Ok(()),
-        }
-        out.extend(endpoint.poll(now()));
-        for (peer, bytes) in out {
-            if let Err(e) = socket.send_to(&bytes, peer).await {
-                eprintln!("send failed: {e}");
+            r = &mut stop, if stop_at.is_none() => {
+                r?;
+                println!("stopping: {} requests in progress", gateway.in_flight);
+                metrics.ready.store(false, Relaxed);
+                gateway.draining = true;
+                stop_at = Some(Instant::now() + settings.drain);
             }
         }
+        gateway.timers().await;
+        gateway.publish();
+        if gateway.in_flight > 0 {
+            last_busy = Instant::now();
+        }
+        if stop_at.is_some_and(|at| last_busy.elapsed() >= LINGER || Instant::now() >= at) {
+            break;
+        }
+    }
+    if let Some(d) = &mut gateway.dtls {
+        for (to, bytes) in d.close() {
+            transmit(gateway.secure.as_ref(), &bytes, to).await;
+        }
+    }
+    println!("stopped");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rate_limit() {
+        let mut l = RateLimit {
+            rate: 3,
+            seen: HashMap::new(),
+        };
+        let (a, b) = (IpAddr::from([1, 1, 1, 1]), IpAddr::from([2, 2, 2, 2]));
+        let t = Instant::now();
+        let burst: Vec<bool> = (0..5).map(|_| l.allow(a, t)).collect();
+        assert_eq!(burst, [true, true, true, false, false]);
+        assert!(l.allow(b, t), "clients do not share a limit");
+        assert!(l.allow(a, t + Duration::from_secs(1)));
+        for i in 0..200_000u32 {
+            l.allow(IpAddr::from(i.to_be_bytes()), t);
+        }
+        assert!(l.seen.len() <= RateLimit::MAX_ADDRESSES);
     }
 }
