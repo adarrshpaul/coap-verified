@@ -1,0 +1,5 @@
+target
+.git
+.venv
+**/node_modules
+okf

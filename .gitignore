@@ -1,6 +1,11 @@
 target/
 .venv/
-Cargo.lock
 *.log
 *.pcap
 .DS_Store
+node_modules/
+bindings/typescript/dist/
+bindings/typescript/wasm/
+__pycache__/
+*.so
+.wrangler/

@@ -1,0 +1,12 @@
+# Fact: GitHub Repository Created & Pushed
+id: fact-github-repo-coap-001
+layer: current
+valid_from: 2026-10-20T05:28:00Z
+valid_to: infinity
+description: Standalone GitHub repository adarrshpaul/coap-verified initialized and published with CI and verification suite.
+repo_url: "https://github.com/adarrshpaul/coap-verified"
+branches:
+  main: "Production default branch with 5-gate test harness and CI workflow"
+  feat/sansio-python-node-engine: "Development branch for sans-IO engine and PyO3/napi bindings"
+ci_workflow: "https://github.com/adarrshpaul/coap-verified/actions"
+status: verified

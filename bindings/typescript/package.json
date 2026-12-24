@@ -1,0 +1,51 @@
+{
+  "name": "coap-verified",
+  "version": "0.2.0",
+  "description": "CoAP server handlers for UDP, AWS Lambda, Cloud Run, Azure Functions and Cloudflare Workers, on a Rust core",
+  "license": "MIT OR Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/adarrshpaul/coap-verified.git",
+    "directory": "bindings/typescript"
+  },
+  "keywords": [
+    "coap",
+    "iot",
+    "serverless",
+    "lambda",
+    "cloudflare-workers"
+  ],
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "files": [
+    "dist",
+    "wasm"
+  ],
+  "imports": {
+    "#wasm": {
+      "types": "./wasm/coap.d.ts",
+      "workerd": "./wasm/init.workerd.js",
+      "default": "./wasm/init.node.js"
+    }
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./udp": {
+      "types": "./dist/udp.d.ts",
+      "default": "./dist/udp.js"
+    }
+  },
+  "scripts": {
+    "build": "node scripts/build-wasm.mjs && tsc",
+    "test": "node --test test/*.test.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "typescript": "^7.1.2"
+  }
+}

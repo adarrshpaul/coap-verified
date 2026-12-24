@@ -1,0 +1,20 @@
+[build-system]
+requires = ["maturin>=1.9,<2"]
+build-backend = "maturin"
+
+[project]
+name = "coap-verified"
+version = "0.2.0"
+description = "CoAP server handlers for UDP, AWS Lambda, Cloud Run and Azure Functions, on a Rust core"
+readme = "README.md"
+requires-python = ">=3.9"
+license = "MIT OR Apache-2.0"
+keywords = ["coap", "iot", "serverless", "lambda", "rfc7252"]
+
+[project.urls]
+Repository = "https://github.com/adarrshpaul/coap-verified"
+
+[tool.maturin]
+python-source = "python"
+module-name = "coap_verified._core"
+features = ["pyo3/extension-module"]

@@ -1,113 +1,145 @@
-# coap-verified 🦀
+# coap-verified
 
-A `#![no_std]`, zero-copy, zero-allocation implementation of the Constrained Application Protocol (**CoAP**, [RFC 7252](https://datatracker.ietf.org/doc/html/rfc7252)) in Rust, engineered with a **sans-I/O** architecture; Python and Node.js bindings are planned.
+Strict CoAP ([RFC 7252](https://www.rfc-editor.org/rfc/rfc7252)) for devices, servers and
+serverless functions. One Rust core, with packages for TypeScript and Python.
 
-[![Verification Status](https://img.shields.io/badge/RFC%207252-Verified%20(8%2F8)-brightgreen)]()
-[![ETSI Plugtest](https://img.shields.io/badge/ETSI%20Plugtest-Passed-blue)]()
-[![Fuzzing](https://img.shields.io/badge/Property%20Fuzzing-0%20Panics-success)]()
-[![License](https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-blue)]()
+[![CI](https://github.com/adarrshpaul/coap-verified/actions/workflows/ci.yml/badge.svg)](https://github.com/adarrshpaul/coap-verified/actions/workflows/ci.yml)
 
----
+Write a CoAP handler one time. Run it on UDP, AWS Lambda, Google Cloud Run, Azure Functions or
+Cloudflare Workers.
 
-## Key Highlights
+```ts
+import { CoapApp } from 'coap-verified';
 
-- **`#![no_std]` Core**: 0 heap allocations during packet parsing and serialization. Runs bare-metal on ARM Cortex-M, RISC-V, and ESP32.
-- **Zero-Copy Parsing**: Messages are borrowed views (`&'a [u8]`) over network datagrams. 
-- **Lazy Delta Decoding**: CoAP options use an iterator (`OptionsIter<'a>`) that decodes delta values on-demand with zero allocations.
-- **Sans-I/O Architecture**: Protocol state machine decoupled from network sockets and timers, so bindings can bring their own I/O.
-- **Five test gates in CI**: RFC test vectors, property fuzzing, Wireshark dissectors, ETSI plugtests, and live `aiocoap` interoperability.
+const app = new CoapApp({ token: process.env.COAP_TOKEN })
+  .get('/sensors/:id', (req) => ({ id: req.params.id, celsius: 22.3 }));
 
----
+export const handler = app.lambda;
+```
 
-## Verification Gates (Passing)
+```python
+from coap_verified import App
 
-| Gate | Scope | Test Runner | Result |
-| :--- | :--- | :--- | :--- |
-| **1. RFC Unit Tests** | RFC 7252 Section 8 golden hex vectors, token limits, payload markers, out-of-order delta validation | `cargo test --test rfc7252_unit_tests` | **8/8 PASSED** |
-| **2. Differential Fuzzing** | `proptest` zero-panic invariant on arbitrary byte streams & bidirectional round-trip serialization | `cargo test --test property_fuzz_tests` | **PASSED** (512 iterations) |
-| **3. Packet Inspection** | Synthetic PCAP trace generation with Ethernet/IP/UDP headers for automated Wireshark dissection | `cargo test --test wireshark_dissector_tests` | **PASSED** |
-| **4. Interoperability** | Live UDP loopback handshake against the standard Python `aiocoap` reference client | `python3 tests/run_aiocoap_interop.py` | **PASSED** (`2.05 Content`) |
-| **5. ETSI Plugtest** | Conformance matrix for ETSI CoAP Plugtest specification (`TD_COAP_CORE_01`, `03`, `14`) | `cargo test --test plugtest_etsi_suite` | **3/3 PASSED** |
+app = App(token=os.environ["COAP_TOKEN"])
 
----
+@app.get("/sensors/{id}")
+def read(req):
+    return {"id": req.params["id"], "celsius": 22.3}
 
-## Quickstart
+handler = app.lambda_handler
+```
 
-### 1. Build and Run Tests
+> **Status: 0.2, not published to crates.io, npm or PyPI yet.** Build from source (below).
+> "Verified" means tested as listed under [Tests](#tests). It is not a formal proof or a certificate.
+
+## How it works on serverless platforms
+
+Lambda, Cloud Run, Azure Functions and Workers do not accept UDP from devices. A small gateway does
+the UDP work and calls your function over HTTPS:
+
+```text
+device ──CoAP/UDP──▶ coap-gateway ──HTTPS POST──▶ your function
+                     deduplication                one CoAP message in,
+                     acknowledgements             one CoAP message out
+                     retransmission               no state
+                     block-wise transfer
+```
+
+The gateway keeps its state in memory. Packets of one device must reach the same gateway instance,
+so use a UDP load balancer with source-address affinity if you run more than one.
+
+| Platform | TypeScript | Python | Checked with |
+|---|---|---|---|
+| UDP server | `serveUdp(app)` | `app.run_udp()` | aiocoap client |
+| Google Cloud Run, containers | `createServer(app.node)` | `uvicorn main:app` | aiocoap through the gateway |
+| Cloudflare Workers | `{ fetch: app.fetch }` | not available | aiocoap, local `workerd` runtime |
+| Workers, CoAP over WebSockets ([RFC 8323](https://www.rfc-editor.org/rfc/rfc8323)) | `{ fetch: app.fetch }` | not available | aiocoap, local `workerd` runtime |
+| AWS Lambda | `app.lambda` | `app.lambda_handler` | unit tests with sample events |
+| Azure Functions | `app.azure` | `app.azure_function` | unit tests (TypeScript only) |
+| Google Cloud Run functions | `app.node` | `app.cloud_function` | unit tests with sample requests |
+
+Nothing in this table has run in a real cloud account yet. Complete examples:
+[TypeScript](examples/typescript), [Python](examples/python).
+
+### Run the gateway
+
+```bash
+COAP_TARGET=https://your-function.example COAP_TOKEN=your-secret cargo run --release -p coap-gateway
+```
+
+`coap-gateway --help` lists all settings. There is a [Dockerfile](gateway/Dockerfile).
+
+## Rust
+
+```rust
+use coap_verified::server::{accept, Incoming, Policy, Response};
+
+fn answer(datagram: &[u8]) -> Option<Vec<u8>> {
+    let policy = Policy::default();
+    match accept(datagram, &policy) {
+        Incoming::Request(request) => {
+            let response = Response::content(0, b"22.3 C");
+            Some(request.context.reply(&response, &policy, 1))
+        }
+        Incoming::Reply(bytes) => Some(bytes),
+        _ => None,
+    }
+}
+```
+
+The core has no dependencies, no `unsafe`, no sockets and no clock.
+
+| Layer | Needs | Contents |
+|---|---|---|
+| `CoapPacket`, `CoapEncoder`, `stream`, `BlockValue` | `core` only | zero-copy codec for UDP, TCP and WebSockets |
+| `server` | `alloc` | stateless rules: critical options, Reset, Accept, Block2 |
+| `endpoint` | `alloc` | UDP server state: deduplication, separate responses, retransmission, Block1 and Block2, memory limits |
+
+[`examples/udp_server.rs`](examples/udp_server.rs) is a full server that uses only the standard library.
+
+## Security
+
+- **No DTLS and no OSCORE.** CoAP over UDP is plain text and the sender address can be false. Use a
+  private network or a VPN between the devices and the gateway.
+- Give the gateway and the function the same `COAP_TOKEN`. Without it, anyone can call the function.
+- A response block has at most 1024 bytes, but a false sender address can still direct responses at a
+  victim. The Echo option (RFC 9175) that prevents this is not implemented. Do not open the gateway to
+  the internet without a rate limit.
+
+## Not implemented
+
+Observe (RFC 7641), a client API, DTLS, OSCORE, EDHOC, Echo, multicast, proxying, Q-Block and CoAP over TCP
+connections (only the framing). A request for Observe gets one normal response, which the RFC permits.
+
+If you need these today, look at [aiocoap](https://github.com/chrysn/aiocoap),
+[libcoap](https://libcoap.net) and [coap-rs](https://github.com/Covertness/coap-rs).
+
+## Tests
+
+| What | Where |
+|---|---|
+| RFC examples, and messages that version 0.1 handled wrongly | [`rfc7252_unit_tests`](tests/rfc7252_unit_tests.rs), [`parser_regressions`](tests/parser_regressions.rs) |
+| Random and damaged messages, compared field by field with the `coap-lite` parser | [`codec_properties`](tests/codec_properties.rs) |
+| Server side of 28 scenarios from the ETSI CoAP#4 list, our own reading | [`etsi_scenarios`](tests/etsi_scenarios.rs) |
+| Simulated networks with 25% loss, duplicates and reordering: a request never runs two times | [`network_scenarios`](tests/network_scenarios.rs) |
+| Floods, limits, bad uploads, expiry | [`network_scenarios`](tests/network_scenarios.rs), [`server_rules`](tests/server_rules.rs) |
+| The independent aiocoap client against seven server setups | [`tests/interop`](tests/interop) |
+| Wireshark's dissector reads our messages (CI) | [`check_tshark.sh`](scripts/check_tshark.sh) |
+
 ```bash
 cargo test
 ```
 
-### 2. Zero-Copy Packet Parsing Example
-```rust
-use coap_verified::{CoapPacket, Type, Code};
+Packages (needs Node 20 or later, `wasm-pack` and `maturin`):
 
-let raw_bytes: &[u8] = &[0x40, 0x01, 0x12, 0x34, 0xbb, b't', b'e', b'm', b'p', b'e', b'r', b'a', b't', b'u', b'r', b'e'];
-
-let packet = CoapPacket::parse(raw_bytes).expect("Valid CoAP message");
-assert_eq!(packet.msg_type, Type::Confirmable);
-assert_eq!(packet.code, Code::GET);
-
-// Lazily iterate options with zero heap allocations
-for opt in packet.options() {
-    let opt = opt.expect("Valid option");
-    println!("Option {}: {:?}", opt.number, core::str::from_utf8(opt.value));
-}
-```
-
-### 3. Run Live aiocoap Interoperability Verification
 ```bash
-# Start the verified CoAP Tokio server
-cargo run --bin interop_server --features tokio &
-SERVER_PID=$!
-
-# Run the Python test client
-python3 tests/run_aiocoap_interop.py
-
-kill -9 $SERVER_PID
+cd bindings/typescript && npm ci && npm run build && npm test
 ```
 
----
-
-## Repository Structure
-
-```text
-coap-verified/
-├── Cargo.toml
-├── src/
-│   ├── lib.rs              # #![no_std] exports
-│   ├── error.rs            # Protocol error taxonomy
-│   ├── message.rs          # Type (CON, NON, ACK, RST), Code (class.detail), MessageId
-│   ├── option.rs           # Zero-alloc OptionsIter and option definition table
-│   ├── codec.rs            # Zero-copy CoapPacket parser & CoapEncoder
-│   └── bin/
-│       └── interop_server.rs # Async Tokio UDP server for live standard testing
-└── tests/
-    ├── rfc7252_unit_tests.rs        # Exact RFC 7252 Section 8 golden test vectors
-    ├── property_fuzz_tests.rs       # Proptest-driven differential fuzzing
-    ├── wireshark_dissector_tests.rs # PCAP trace synthesis
-    ├── plugtest_etsi_suite.rs       # ETSI TD_COAP_CORE test matrix
-    └── run_aiocoap_interop.py       # Live client test script using Python aiocoap
+```bash
+pip install ./bindings/python pytest && pytest bindings/python/tests
 ```
-
----
-
-## Specification Roadmap (`coap.space`)
-
-- [x] **RFC 7252**: Core CoAP Protocol (Message header, Options delta, Tokens, Codes)
-- [x] **IANA Registry**: CoRE Parameters & Option classification (Critical / Unsafe bitmasks)
-- [ ] **RFC 6690**: CoRE Link-Format (`/.well-known/core`) discovery parser
-- [ ] **RFC 7390**: Multicast CoAP & Group Communication
-- [ ] **Python Bindings**: `coap-py` (`PyO3` / `maturin`) with Sans-I/O `asyncio` integration
-- [ ] **Node.js Bindings**: `coap-node` (`napi-rs`) with Sans-I/O `node:dgram` integration
-- [ ] **coap.space upstream**: Listing on [coap.space/impls.html](http://coap.space/impls.html)
-
----
 
 ## License
 
-Dual-licensed under either of:
-- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
-- MIT license ([LICENSE-MIT](LICENSE-MIT))
-
-at your option.
+[MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.

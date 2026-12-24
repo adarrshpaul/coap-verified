@@ -1,0 +1,388 @@
+import * as core from '#wasm';
+import { ContentFormat, parseCode, uint, type Method, type Option } from './message.js';
+
+const METHODS = ['', 'GET', 'POST', 'PUT', 'DELETE', 'FETCH', 'PATCH', 'IPATCH'] as const;
+const CONTENT_FORMAT = 12;
+const MAX_HTTP_BODY = 2 * 1024 * 1024;
+const HTTP = 1;
+const WEBSOCKET = 2;
+
+/** The shape that the Rust core returns for a request. */
+export interface RawRequest {
+  kind: 'request';
+  method: number;
+  path: string[];
+  query: string[];
+  options: Option[];
+  payload: Uint8Array;
+}
+
+type Decision =
+  | RawRequest
+  | { kind: 'reply'; bytes: Uint8Array }
+  | { kind: 'ignore' }
+  | { kind: 'close' };
+
+export class CoapRequest {
+  readonly method: Method;
+  /** Decoded path segments. A segment can contain `/`. */
+  readonly segments: readonly string[];
+  readonly query: Readonly<Record<string, string>>;
+  readonly options: readonly Option[];
+  readonly payload: Uint8Array;
+
+  constructor(
+    raw: RawRequest,
+    readonly params: Readonly<Record<string, string>>,
+  ) {
+    this.method = METHODS[raw.method] as Method;
+    this.segments = raw.path;
+    this.options = raw.options;
+    this.payload = raw.payload;
+    const query: Record<string, string> = Object.create(null);
+    for (const item of raw.query) {
+      const at = item.indexOf('=');
+      query[at < 0 ? item : item.slice(0, at)] = at < 0 ? '' : item.slice(at + 1);
+    }
+    this.query = query;
+  }
+
+  get path(): string {
+    return `/${this.segments.join('/')}`;
+  }
+
+  get contentFormat(): number | undefined {
+    return this.option(CONTENT_FORMAT)?.reduce((n, b) => n * 256 + b, 0);
+  }
+
+  option(number: number): Uint8Array | undefined {
+    return this.options.find(([n]) => n === number)?.[1];
+  }
+
+  text(): string {
+    return new TextDecoder().decode(this.payload);
+  }
+
+  json(): unknown {
+    return JSON.parse(this.text());
+  }
+}
+
+export interface ResponseInit {
+  /** For example `2.05` or `4.04`. */
+  code?: string;
+  contentFormat?: number;
+  options?: Option[];
+}
+
+export class CoapResponse {
+  readonly code: string;
+  readonly options: Option[];
+  readonly payload: Uint8Array;
+
+  constructor(body?: string | Uint8Array | null, init: ResponseInit = {}) {
+    this.payload = typeof body === 'string' ? new TextEncoder().encode(body) : (body ?? new Uint8Array());
+    this.code = init.code ?? '2.05';
+    if (!/^[245]/.test(this.code)) throw new TypeError(`not a response code: ${this.code}`);
+    parseCode(this.code);
+    this.options = [...(init.options ?? [])];
+    if (init.contentFormat !== undefined) {
+      this.options.push([CONTENT_FORMAT, uint(init.contentFormat)]);
+    }
+  }
+}
+
+/** A string is sent as text, bytes as octet-stream, and other values as JSON. */
+export type Result = CoapResponse | string | Uint8Array | object | null | undefined | void;
+export type Handler = (request: CoapRequest) => Result | Promise<Result>;
+
+interface Route {
+  method: Method;
+  pattern: string[];
+  handler: Handler;
+  attributes: Record<string, string>;
+}
+
+export interface CoapAppOptions {
+  /**
+   * If set, HTTP and WebSocket callers must send `Authorization: Bearer <token>`.
+   * Workers can pass a function to read the secret from `env`. If the function returns
+   * nothing, every call is refused.
+   */
+  token?: string | ((env: any) => string | undefined);
+  /**
+   * Extra critical option numbers that your handlers process, for example 1 (If-Match) and
+   * 5 (If-None-Match). Requests with other critical options get 4.02.
+   */
+  recognize?: number[];
+}
+
+/** The parts of a Lambda event that are necessary (function URL, API Gateway 1.0 and 2.0). */
+export interface LambdaEvent {
+  headers?: Record<string, string | undefined> | null;
+  body?: string | null;
+  isBase64Encoded?: boolean;
+  httpMethod?: string;
+  requestContext?: { http?: { method?: string } };
+}
+
+export interface LambdaResult {
+  statusCode: number;
+  headers: Record<string, string>;
+  body: string;
+  isBase64Encoded: true;
+}
+
+const BINARY = { 'content-type': 'application/octet-stream' };
+
+function match(pattern: string[], path: string[]): Record<string, string> | undefined {
+  if (pattern.length !== path.length) return undefined;
+  const params: Record<string, string> = Object.create(null);
+  for (const [i, want] of pattern.entries()) {
+    if (want.startsWith(':')) params[want.slice(1)] = path[i]!;
+    else if (want !== path[i]) return undefined;
+  }
+  return params;
+}
+
+function toResponse(result: Result, method: Method): CoapResponse {
+  if (result instanceof CoapResponse) return result;
+  const code = method === 'GET' || method === 'FETCH' ? '2.05' : method === 'DELETE' ? '2.02' : '2.04';
+  if (result === undefined || result === null) return new CoapResponse(null, { code });
+  if (typeof result === 'string') {
+    return new CoapResponse(result, { code, contentFormat: ContentFormat.Text });
+  }
+  if (result instanceof Uint8Array) {
+    return new CoapResponse(result, { code, contentFormat: ContentFormat.OctetStream });
+  }
+  return new CoapResponse(JSON.stringify(result), { code, contentFormat: ContentFormat.Json });
+}
+
+/** Compares in a time that does not depend on the position of the first difference. */
+function sameSecret(a: string, b: string): boolean {
+  const [x, y] = [new TextEncoder().encode(a), new TextEncoder().encode(b)];
+  let diff = x.length ^ y.length;
+  for (let i = 0; i < x.length; i++) diff |= x[i]! ^ (y[i % y.length] ?? 0);
+  return diff === 0;
+}
+
+/**
+ * Routes CoAP requests to functions, on any platform:
+ *
+ * - Cloudflare Workers, Deno, Bun: `export default { fetch: app.fetch }`
+ * - AWS Lambda: `export const handler = app.lambda`
+ * - Azure Functions v4: `app.http('coap', { methods: ['POST'], handler: coap.azure })`
+ * - Cloud Run, Express, node:http: `createServer(app.node)`
+ * - UDP: `serveUdp(app)` from `coap-verified/udp`
+ */
+export class CoapApp {
+  readonly recognize: Uint16Array;
+  readonly #token: CoapAppOptions['token'];
+  readonly #routes: Route[] = [];
+
+  constructor(options: CoapAppOptions = {}) {
+    if (options.token === '') throw new TypeError('token is empty');
+    this.#token = options.token;
+    this.recognize = Uint16Array.from(options.recognize ?? []);
+  }
+
+  /** `attributes`, such as `{ rt: 'temperature' }`, go to `/.well-known/core`. */
+  route(method: Method, path: string, handler: Handler, attributes: Record<string, string> = {}): this {
+    const pattern = path.split('/').filter(Boolean);
+    this.#routes.push({ method, pattern, handler, attributes });
+    return this;
+  }
+
+  get(path: string, handler: Handler, attributes?: Record<string, string>): this {
+    return this.route('GET', path, handler, attributes);
+  }
+
+  post(path: string, handler: Handler, attributes?: Record<string, string>): this {
+    return this.route('POST', path, handler, attributes);
+  }
+
+  put(path: string, handler: Handler, attributes?: Record<string, string>): this {
+    return this.route('PUT', path, handler, attributes);
+  }
+
+  delete(path: string, handler: Handler, attributes?: Record<string, string>): this {
+    return this.route('DELETE', path, handler, attributes);
+  }
+
+  #links(): CoapResponse {
+    const links = new Map<string, string>();
+    for (const { pattern, attributes } of this.#routes) {
+      if (pattern.some((s) => s.startsWith(':'))) continue;
+      const path = `/${pattern.join('/')}`;
+      const text = Object.entries(attributes)
+        .filter(([, v]) => !/["\\]/.test(v))
+        .map(([k, v]) => `;${k}="${v}"`)
+        .join('');
+      links.set(path, (links.get(path) ?? '') + text);
+    }
+    const body = [...links].map(([path, text]) => `<${path}>${text}`).join(',');
+    return new CoapResponse(body, { contentFormat: ContentFormat.LinkFormat });
+  }
+
+  /** Runs the handler for a request that the Rust core accepted. */
+  async dispatch(raw: RawRequest): Promise<CoapResponse> {
+    const method = METHODS[raw.method] as Method;
+    let found = false;
+    for (const route of this.#routes) {
+      const params = match(route.pattern, raw.path);
+      if (!params) continue;
+      found = true;
+      if (route.method !== method) continue;
+      try {
+        return toResponse(await route.handler(new CoapRequest(raw, params)), method);
+      } catch (error) {
+        console.error(`handler for ${method} /${raw.path.join('/')} failed`, error);
+        return new CoapResponse(null, { code: '5.00' });
+      }
+    }
+    if (!found && raw.path.join('/') === '.well-known/core') {
+      return method === 'GET' ? this.#links() : new CoapResponse(null, { code: '4.05' });
+    }
+    return new CoapResponse(null, { code: found ? '4.05' : '4.04' });
+  }
+
+  async #answer(message: Uint8Array, mode: number): Promise<Uint8Array | 'close' | undefined> {
+    const decision = core.accept(message, mode, this.recognize) as Decision;
+    if (decision.kind === 'reply') return decision.bytes;
+    if (decision.kind === 'close') return 'close';
+    if (decision.kind === 'ignore') return undefined;
+    const r = await this.dispatch(decision);
+    const id = Math.floor(Math.random() * 65536);
+    return core.respond(message, mode, this.recognize, parseCode(r.code), r.options, r.payload, id);
+  }
+
+  /**
+   * Answers one datagram. Returns `undefined` if CoAP requires silence.
+   * This keeps no state: use `serveUdp` or coap-gateway for real UDP clients.
+   */
+  async handle(message: Uint8Array): Promise<Uint8Array | undefined> {
+    return (await this.#answer(message, 0)) as Uint8Array | undefined;
+  }
+
+  #allowed(authorization: string | null | undefined, env: unknown): boolean {
+    if (this.#token === undefined) return true;
+    const token = typeof this.#token === 'function' ? this.#token(env) : this.#token;
+    return Boolean(token) && sameSecret(authorization ?? '', `Bearer ${token}`);
+  }
+
+  async #http(
+    method: string | undefined,
+    authorization: string | null | undefined,
+    read: () => Uint8Array | Promise<Uint8Array | undefined>,
+    env?: unknown,
+  ): Promise<{ status: number; body: Uint8Array }> {
+    const empty = new Uint8Array();
+    if (!this.#allowed(authorization, env)) return { status: 401, body: empty };
+    if (method !== 'POST') return { status: 405, body: empty };
+    const message = await read();
+    if (!message || message.length > MAX_HTTP_BODY) return { status: 413, body: empty };
+    const reply = await this.#answer(message, HTTP);
+    return reply instanceof Uint8Array ? { status: 200, body: reply } : { status: 204, body: empty };
+  }
+
+  /** Workers, Deno and Bun. On Workers it also accepts CoAP over WebSockets (RFC 8323). */
+  readonly fetch = async (request: Request, env?: unknown): Promise<Response> => {
+    const authorization = request.headers.get('authorization');
+    if (request.headers.get('upgrade')?.toLowerCase() === 'websocket') {
+      if (!this.#allowed(authorization, env)) return new Response(null, { status: 401 });
+      return this.#upgrade(request);
+    }
+    const read = async () => new Uint8Array(await request.arrayBuffer());
+    const { status, body } = await this.#http(request.method, authorization, read, env);
+    return new Response(status === 200 ? (body as BodyInit) : null, { status, headers: BINARY });
+  };
+
+  #upgrade(request: Request): Response {
+    const Pair = (globalThis as any).WebSocketPair;
+    const protocols = request.headers.get('sec-websocket-protocol')?.split(',') ?? [];
+    if (!Pair) return new Response('WebSockets need Cloudflare Workers', { status: 501 });
+    if (!protocols.some((p) => p.trim() === 'coap')) {
+      return new Response('the subprotocol must be "coap"', { status: 400 });
+    }
+    const { 0: client, 1: server } = new Pair();
+    server.binaryType = 'arraybuffer';
+    server.accept();
+    server.send(core.ws_hello());
+    server.addEventListener('message', async (event: MessageEvent) => {
+      if (typeof event.data === 'string') return server.close(1003, 'binary messages only');
+      try {
+        const reply = await this.#answer(new Uint8Array(event.data), WEBSOCKET);
+        if (reply === 'close') server.close(1000);
+        else if (reply) server.send(reply);
+      } catch (error) {
+        console.error('WebSocket reply failed', error);
+      }
+    });
+    return new Response(null, {
+      status: 101,
+      headers: { 'sec-websocket-protocol': 'coap' },
+      webSocket: client,
+    } as globalThis.ResponseInit);
+  }
+
+  readonly lambda = async (event: LambdaEvent): Promise<LambdaResult> => {
+    const headers = Object.entries(event.headers ?? {});
+    const authorization = headers.find(([k]) => k.toLowerCase() === 'authorization')?.[1];
+    const method = event.requestContext?.http?.method ?? event.httpMethod;
+    const encoding = event.isBase64Encoded ? 'base64' : 'utf8';
+    const read = () => new Uint8Array(Buffer.from(event.body ?? '', encoding));
+    const { status, body } = await this.#http(method, authorization, read);
+    return {
+      statusCode: status,
+      headers: BINARY,
+      body: Buffer.from(body).toString('base64'),
+      isBase64Encoded: true,
+    };
+  };
+
+  /** Handler for the Azure Functions v4 programming model. */
+  readonly azure = async (request: {
+    method: string;
+    headers: { get(name: string): string | null };
+    arrayBuffer(): Promise<ArrayBuffer>;
+  }): Promise<{ status: number; headers: Record<string, string>; body: Uint8Array }> => {
+    const read = async () => new Uint8Array(await request.arrayBuffer());
+    const reply = await this.#http(request.method, request.headers.get('authorization'), read);
+    return { ...reply, headers: BINARY };
+  };
+
+  /** Listener for `node:http`, Express and the Google functions-framework. */
+  readonly node = async (
+    request: AsyncIterable<Uint8Array> & {
+      method?: string | undefined;
+      headers: { authorization?: string | undefined };
+      rawBody?: Uint8Array;
+    },
+    response: {
+      writeHead(status: number, headers: Record<string, string>): unknown;
+      end(body?: Uint8Array): unknown;
+    },
+  ): Promise<void> => {
+    const read = async () => {
+      // functions-framework reads the stream first and keeps the bytes here.
+      if (request.rawBody) return new Uint8Array(request.rawBody);
+      const chunks: Uint8Array[] = [];
+      let size = 0;
+      for await (const chunk of request) {
+        size += chunk.length;
+        if (size > MAX_HTTP_BODY) return undefined;
+        chunks.push(chunk);
+      }
+      return new Uint8Array(Buffer.concat(chunks));
+    };
+    let reply: { status: number; body: Uint8Array };
+    try {
+      reply = await this.#http(request.method, request.headers.authorization, read);
+    } catch (error) {
+      console.error('HTTP request failed', error);
+      reply = { status: 400, body: new Uint8Array() };
+    }
+    response.writeHead(reply.status, BINARY);
+    response.end(reply.body);
+  };
+}

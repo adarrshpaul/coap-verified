@@ -1,8 +1,8 @@
 # Fact: Sans-IO FFI Architecture Blueprint (Python & Node.js)
 id: fact-sansio-ffi-coap-001
-layer: current
+layer: history
 valid_from: 2026-10-20T05:13:00Z
-valid_to: infinity
+valid_to: 2026-12-24T19:42:00+05:30
 description: Architectural design for wrapping zero-copy no_std CoAP Rust core into high-performance Python and Node.js libraries.
 key_architectural_decisions:
   pattern: "Sans-IO State Machine (Host language owns the socket & event loop clock)"
@@ -16,4 +16,6 @@ workspace_crates:
   - coap-host: "std glue containing OwnedMessage, PeerTable, and Layout types without PyO3/N-API dependencies"
   - bindings/python: "PyO3 cdylib"
   - bindings/node: "napi-rs cdylib"
-status: verified
+status: superseded
+superseded_by: fact-core-hardening-20261224
+superseded_reason: "Node uses WebAssembly, not napi-rs, because Workers cannot load native modules."
