@@ -1,6 +1,6 @@
 //! Small WebAssembly interface. The TypeScript package gives it a friendly shape.
 
-use coap_verified::endpoint::{Config, Endpoint, Event, ExchangeId};
+use coap_verified::endpoint::{Config, Endpoint, Event, ExchangeId, ObserverId};
 use coap_verified::server::{self, Incoming, Policy, Request, Response};
 use coap_verified::{Code, Message, MessageId, Type};
 use js_sys::{Array, Object, Reflect, Uint8Array};
@@ -170,6 +170,7 @@ impl UdpEndpoint {
                 ..Policy::default()
             },
             max_body,
+            max_observers: 10_000,
             ..Config::default()
         };
         // Spread 32 random bits over the 64-bit seed.
@@ -205,6 +206,30 @@ impl UdpEndpoint {
         let sent = self
             .0
             .complete(ExchangeId(id as u64), &response, now as u64);
+        Ok(sent.map_or(JsValue::UNDEFINED, |(peer, b)| datagram(&peer, &b)))
+    }
+
+    /// Returns the request of each open observation, with an `id` for `notify`.
+    pub fn observers(&self) -> Array {
+        let requests = self.0.observers().map(|(id, _, r)| {
+            let o = request_to_js(r);
+            set(&o, "id", id.0 as f64);
+            JsValue::from(o)
+        });
+        requests.collect()
+    }
+
+    /// Returns `{ peer, bytes }`, or `undefined` if there is nothing to send now.
+    pub fn notify(
+        &mut self,
+        id: f64,
+        code: u8,
+        options: &Array,
+        payload: Vec<u8>,
+        now: f64,
+    ) -> Result<JsValue, JsError> {
+        let response = response(code, options, payload)?;
+        let sent = self.0.notify(ObserverId(id as u64), &response, now as u64);
         Ok(sent.map_or(JsValue::UNDEFINED, |(peer, b)| datagram(&peer, &b)))
     }
 

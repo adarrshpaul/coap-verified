@@ -7,12 +7,15 @@
 //!   response and retransmits it with exponential back-off (sections 4.2 and 5.2.2);
 //! - joins Block1 uploads into one body (RFC 7959);
 //! - keeps a large response to POST, PUT, PATCH or DELETE so that later blocks do not run
-//!   the request again.
+//!   the request again;
+//! - keeps observers and sends them notifications (RFC 7641): see [`Endpoint::notify`];
+//! - can ask a new peer to prove its address before it runs a request (RFC 9175).
 //!
 //! All memory has a limit. Call [`Endpoint::poll`] when [`Endpoint::next_deadline`] passes.
 
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::vec::Vec;
+use core::hash::{Hash, Hasher};
 
 use crate::block::BlockValue;
 use crate::codec::CoapPacket;
@@ -45,6 +48,13 @@ pub struct Config {
     pub ack_delay_ms: u64,
     /// How long an idle block-wise transfer stays in memory.
     pub transfer_lifetime_ms: u64,
+    /// Open observations (RFC 7641). The default is 0: set it only if your program calls
+    /// [`Endpoint::notify`], or clients wait for changes that never come.
+    pub max_observers: usize,
+    /// A random secret. With it, a new peer first gets 4.01 with an Echo option and must
+    /// repeat the request (RFC 9175 section 2.4). Use it without DTLS, so that a false
+    /// sender address cannot direct large responses at a victim.
+    pub echo_secret: Option<[u8; 16]>,
 }
 
 impl Default for Config {
@@ -57,6 +67,8 @@ impl Default for Config {
             max_transfer_bytes: 32 * 1024 * 1024,
             ack_delay_ms: 1_000,
             transfer_lifetime_ms: EXCHANGE_LIFETIME_MS,
+            max_observers: 0,
+            echo_secret: None,
         }
     }
 }
@@ -64,6 +76,10 @@ impl Default for Config {
 /// Identifies a request between [`Endpoint::receive`] and [`Endpoint::complete`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ExchangeId(pub u64);
+
+/// Identifies one observation (RFC 7641).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ObserverId(pub u64);
 
 /// Result of [`Endpoint::receive`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,8 +93,15 @@ pub enum Event {
 }
 
 enum State {
-    Processing { context: ReplyContext, acked: bool },
-    Done { reply: Option<Vec<u8>> },
+    Processing {
+        context: ReplyContext,
+        acked: bool,
+        /// Kept if the client wants to observe.
+        observe: Option<Request>,
+    },
+    Done {
+        reply: Option<Vec<u8>>,
+    },
 }
 
 struct Exchange<P> {
@@ -98,6 +121,13 @@ struct Outgoing<P> {
     at: u64,
     timeout: u64,
     sent: u8,
+}
+
+struct Observer<P> {
+    peer: P,
+    request: Request,
+    /// The newest state, if an earlier notification has no acknowledgement yet.
+    next: Option<Response>,
 }
 
 /// Peer, method and all options that select the resource (RFC 7959 section 2.4).
@@ -177,12 +207,17 @@ pub struct Endpoint<P> {
     timers: BTreeSet<(u64, Timer)>,
     uploads: Transfers<P, Vec<u8>>,
     responses: Transfers<P, Response>,
+    observers: BTreeMap<u64, Observer<P>>,
+    observer_by_token: BTreeMap<(P, Vec<u8>), u64>,
+    /// Peers that proved their address, and until when.
+    verified: BTreeMap<P, u64>,
+    observe_seq: u32,
     next_id: u64,
     next_mid: u16,
     random: u64,
 }
 
-impl<P: Ord + Clone> Endpoint<P> {
+impl<P: Ord + Clone + Hash> Endpoint<P> {
     /// `seed` sets the first message ID and the timer jitter. Use a random number.
     pub fn new(config: Config, seed: u64) -> Self {
         Self {
@@ -195,6 +230,10 @@ impl<P: Ord + Clone> Endpoint<P> {
             timers: BTreeSet::new(),
             uploads: Transfers::new(),
             responses: Transfers::new(),
+            observers: BTreeMap::new(),
+            observer_by_token: BTreeMap::new(),
+            verified: BTreeMap::new(),
+            observe_seq: 0,
             next_id: 0,
             next_mid: (seed >> 16) as u16,
             random: seed | 1,
@@ -216,10 +255,18 @@ impl<P: Ord + Clone> Endpoint<P> {
         if let Some(p) = &header {
             let key = (peer.clone(), p.message_id.0);
             if matches!(p.msg_type, Type::Acknowledgement | Type::Reset) {
-                if let Some(&id) = self.outgoing_by_mid.get(&key) {
-                    self.drop_outgoing(id);
+                let Some(&id) = self.outgoing_by_mid.get(&key) else {
+                    return Event::None;
+                };
+                self.drop_outgoing(id);
+                if p.msg_type == Type::Reset {
+                    self.cancel(ObserverId(id));
                 }
-                return Event::None;
+                // Send the state that changed while the last notification was on its way.
+                let next = self.observers.get_mut(&id).and_then(|o| o.next.take());
+                return next
+                    .and_then(|r| self.notify(ObserverId(id), &r, now))
+                    .map_or(Event::None, |(_, bytes)| Event::Send(bytes));
             }
             if let Some(event) = self.duplicate(&key, now) {
                 return event;
@@ -245,7 +292,7 @@ impl<P: Ord + Clone> Endpoint<P> {
         Some(match &mut exchange.state {
             State::Done { reply: Some(reply) } => Event::Send(reply.clone()),
             State::Done { reply: None } => Event::None,
-            State::Processing { context, acked } => {
+            State::Processing { context, acked, .. } => {
                 if !context.is_confirmable() {
                     return Some(Event::None);
                 }
@@ -260,6 +307,16 @@ impl<P: Ord + Clone> Endpoint<P> {
     }
 
     fn admit(&mut self, peer: P, mid: u16, mut request: Request, now: u64) -> Event {
+        if let Some(challenge) = self.challenge(&peer, &request, now) {
+            return challenge;
+        }
+        // Cancel, or replace an observation with the same token (RFC 7641 section 4.1).
+        if request.context.observe.is_some() {
+            let key = (peer.clone(), request.context.token().to_vec());
+            if let Some(&id) = self.observer_by_token.get(&key) {
+                self.cancel(ObserverId(id));
+            }
+        }
         let block1 = request.context.block1;
         let block2 = request.context.block2;
         let key = transfer_key(&peer, &request);
@@ -299,6 +356,9 @@ impl<P: Ord + Clone> Endpoint<P> {
         let state = State::Processing {
             context: request.context.clone(),
             acked: false,
+            observe: (request.context.observe == Some(0)
+                && matches!(request.method, Code::GET | Code::FETCH))
+            .then(|| request.clone()),
         };
         match self.remember(peer, mid, confirmable, ack_at, Some(key), state, now) {
             Some(id) => Event::Request(ExchangeId(id), request),
@@ -374,9 +434,12 @@ impl<P: Ord + Clone> Endpoint<P> {
         let bytes = context.reply(response, &self.config.policy, fresh);
         let confirmable = context.is_confirmable();
         let state = State::Done {
-            reply: confirmable.then(|| bytes.clone()),
+            reply: (confirmable && !bytes.is_empty()).then(|| bytes.clone()),
         };
         self.remember(peer, mid, confirmable, None, None, state, now);
+        if bytes.is_empty() {
+            return Event::None;
+        }
         Event::Send(bytes)
     }
 
@@ -442,7 +505,12 @@ impl<P: Ord + Clone> Endpoint<P> {
 
     /// Finishes a request. Returns the peer and the bytes to send.
     ///
-    /// Returns `None` if the request is unknown, already finished or expired.
+    /// Returns `None` if the request is unknown, already finished or expired, or if the client
+    /// does not want this response (RFC 7967).
+    ///
+    /// To accept an observation, put an Observe option with any value in a 2.xx response. The
+    /// endpoint writes the correct value. Then use [`Endpoint::observers`] and
+    /// [`Endpoint::notify`].
     pub fn complete(
         &mut self,
         id: ExchangeId,
@@ -451,9 +519,34 @@ impl<P: Ord + Clone> Endpoint<P> {
     ) -> Option<(P, Vec<u8>)> {
         let fresh = self.message_id();
         let exchange = self.exchanges.get_mut(&id.0)?;
-        let State::Processing { context, acked } = &exchange.state else {
+        let State::Processing {
+            context,
+            acked,
+            observe,
+        } = &mut exchange.state
+        else {
             return None;
         };
+        let accepted = response.code.class == 2
+            && response.options.iter().any(|(n, _)| *n == N::OBSERVE)
+            && self.observers.len() < self.config.max_observers;
+        let observe = observe.take().filter(|_| accepted);
+        let mut response = response.clone();
+        response.options.retain(|(n, _)| *n != N::OBSERVE);
+        if let Some(request) = observe {
+            self.observe_seq = (self.observe_seq + 1) & 0x00ff_ffff;
+            response = response.option_uint(N::OBSERVE, self.observe_seq);
+            let observer = Observer {
+                peer: exchange.peer.clone(),
+                next: None,
+                request,
+            };
+            let key = (exchange.peer.clone(), context.token().to_vec());
+            self.observer_by_token.insert(key, self.next_id);
+            self.observers.insert(self.next_id, observer);
+            self.next_id += 1;
+        }
+        let response = &response;
         let separate = *acked;
         let peer = exchange.peer.clone();
         let policy = &self.config.policy;
@@ -463,7 +556,7 @@ impl<P: Ord + Clone> Endpoint<P> {
             (bytes, Some(empty(Type::Acknowledgement, exchange.mid)))
         } else {
             let bytes = context.reply(response, policy, fresh);
-            let reply = context.is_confirmable().then(|| bytes.clone());
+            let reply = (context.is_confirmable() && !bytes.is_empty()).then(|| bytes.clone());
             (bytes, reply)
         };
         if let Some(at) = exchange.ack_at.take() {
@@ -481,24 +574,113 @@ impl<P: Ord + Clone> Endpoint<P> {
             self.responses.insert(key, transfer, &self.config, now);
         }
         self.finished.push_back(id.0);
+        if bytes.is_empty() {
+            return None;
+        }
         if separate {
-            let timeout = ACK_TIMEOUT_MS + self.jitter();
-            let at = now + timeout;
-            self.timers.insert((at, Timer::Retransmit(id.0)));
-            self.outgoing_by_mid.insert((peer.clone(), fresh), id.0);
-            self.outgoing.insert(
-                id.0,
-                Outgoing {
-                    peer: peer.clone(),
-                    mid: fresh,
-                    bytes: bytes.clone(),
-                    at,
-                    timeout,
-                    sent: 0,
-                },
-            );
+            self.send_reliably(id.0, peer.clone(), fresh, bytes.clone(), now);
         }
         Some((peer, bytes))
+    }
+
+    fn send_reliably(&mut self, id: u64, peer: P, mid: u16, bytes: Vec<u8>, now: u64) {
+        let timeout = ACK_TIMEOUT_MS + self.jitter();
+        let at = now + timeout;
+        self.timers.insert((at, Timer::Retransmit(id)));
+        self.outgoing_by_mid.insert((peer.clone(), mid), id);
+        let outgoing = Outgoing {
+            peer,
+            mid,
+            bytes,
+            at,
+            timeout,
+            sent: 0,
+        };
+        self.outgoing.insert(id, outgoing);
+    }
+
+    /// Open observations with the request that started each one.
+    pub fn observers(&self) -> impl Iterator<Item = (ObserverId, &P, &Request)> {
+        self.observers
+            .iter()
+            .map(|(id, o)| (ObserverId(*id), &o.peer, &o.request))
+    }
+
+    /// Ends an observation without a message to the client.
+    pub fn cancel(&mut self, id: ObserverId) {
+        if let Some(o) = self.observers.remove(&id.0) {
+            let key = (o.peer, o.request.context.token().to_vec());
+            self.observer_by_token.remove(&key);
+            self.drop_outgoing(id.0);
+        }
+    }
+
+    /// Sends a new state to one observer. Returns the peer and the bytes to send.
+    ///
+    /// Each notification is Confirmable, so a client that has gone is found. Only one is on
+    /// its way at a time (RFC 7641 section 4.5.1). If the state changes before the
+    /// acknowledgement, this returns `None`, and the newest state follows by itself. A
+    /// response that is not 2.xx ends the observation.
+    pub fn notify(
+        &mut self,
+        id: ObserverId,
+        response: &Response,
+        now: u64,
+    ) -> Option<(P, Vec<u8>)> {
+        let observer = self.observers.get_mut(&id.0)?;
+        if self.outgoing.contains_key(&id.0) {
+            observer.next = Some(response.clone());
+            return None;
+        }
+        let mut response = response.clone();
+        response.options.retain(|(n, _)| *n != N::OBSERVE);
+        let last = response.code.class != 2;
+        if !last {
+            self.observe_seq = (self.observe_seq + 1) & 0x00ff_ffff;
+            response = response.option_uint(N::OBSERVE, self.observe_seq);
+        }
+        let peer = observer.peer.clone();
+        let context = observer.request.context.clone();
+        let mid = self.message_id();
+        let bytes = context.reply_as(&response, &self.config.policy, Type::Confirmable, mid);
+        if last {
+            self.cancel(id);
+        }
+        if bytes.is_empty() {
+            return None;
+        }
+        self.send_reliably(id.0, peer.clone(), mid, bytes.clone(), now);
+        Some((peer, bytes))
+    }
+
+    /// The answer to a peer that did not prove its address yet. It uses no memory, so a flood
+    /// with false addresses costs nothing.
+    fn challenge(&mut self, peer: &P, request: &Request, now: u64) -> Option<Event> {
+        const VERIFIED_MS: u64 = 300_000;
+        let secret = self.config.echo_secret?;
+        if self.verified.get(peer).is_some_and(|until| *until > now) {
+            return None;
+        }
+        // The value changes each 65 seconds. The value before it is also valid.
+        let period = now >> 16;
+        let given = request.option(N::ECHO);
+        let valid = |period: u64| given == Some(&echo_value(&secret, peer, period)[..]);
+        if valid(period) || period > 0 && valid(period - 1) {
+            if self.verified.len() >= self.config.max_exchanges {
+                self.verified.retain(|_, until| *until > now);
+            }
+            if self.verified.len() < self.config.max_exchanges {
+                self.verified.insert(peer.clone(), now + VERIFIED_MS);
+            }
+            return None;
+        }
+        let mut context = request.context.clone();
+        context.no_response = 0;
+        context.block1 = None;
+        let r =
+            Response::new(Code::UNAUTHORIZED).option(N::ECHO, &echo_value(&secret, peer, period));
+        let mid = self.message_id();
+        Some(Event::Send(context.reply(&r, &self.config.policy, mid)))
     }
 
     /// The time at which [`Endpoint::poll`] has work.
@@ -531,6 +713,7 @@ impl<P: Ord + Clone> Endpoint<P> {
                     };
                     if o.sent == MAX_RETRANSMIT {
                         self.drop_outgoing(id);
+                        self.cancel(ObserverId(id));
                         continue;
                     }
                     o.sent += 1;
@@ -572,12 +755,30 @@ impl<P: Ord + Clone> Endpoint<P> {
     }
 }
 
+/// SipHash-2-4 of the peer and the period, with a secret key.
+fn echo_value<P: Hash>(secret: &[u8; 16], peer: &P, period: u64) -> [u8; 8] {
+    let word = |i: usize| {
+        let mut w = [0; 8];
+        w.copy_from_slice(&secret[i..i + 8]);
+        u64::from_le_bytes(w)
+    };
+    // The replacement in `std` has no keys, and this crate has no dependencies.
+    #[allow(deprecated)]
+    let mut h = core::hash::SipHasher::new_with_keys(word(0), word(8));
+    peer.hash(&mut h);
+    period.hash(&mut h);
+    h.finish().to_be_bytes()
+}
+
 fn transfer_key<P: Clone>(peer: &P, request: &Request) -> TransferKey<P> {
     let options = request
         .options
         .iter()
         .filter(|(n, _)| {
-            !matches!(*n, N::BLOCK1 | N::BLOCK2 | N::OBSERVE) && !N::is_no_cache_key(*n)
+            !matches!(
+                *n,
+                N::BLOCK1 | N::BLOCK2 | N::OBSERVE | N::ECHO | N::NO_RESPONSE
+            ) && !N::is_no_cache_key(*n)
         })
         .cloned()
         .collect();

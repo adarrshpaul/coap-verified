@@ -28,6 +28,43 @@ pub(crate) fn split_body(body: &[u8]) -> ParseResult<(&[u8], &[u8])> {
     }
 }
 
+/// Size of the extended token length field (RFC 8974 section 2.1).
+pub(crate) fn token_ext_len(first: u8) -> ParseResult<usize> {
+    match first & 0x0f {
+        0..=8 => Ok(0),
+        13 => Ok(1),
+        14 => Ok(2),
+        n => Err(CoapError::InvalidTokenLength(usize::from(n))),
+    }
+}
+
+pub(crate) fn token_len(first: u8, ext: &[u8]) -> usize {
+    match ext {
+        [a] => usize::from(*a) + 13,
+        [a, b] => usize::from(u16::from_be_bytes([*a, *b])) + 269,
+        _ => usize::from(first & 0x0f),
+    }
+}
+
+/// Splits `[extended length] token rest`.
+pub(crate) fn split_token(first: u8, bytes: &[u8]) -> ParseResult<(&[u8], &[u8])> {
+    let ext = token_ext_len(first)?;
+    let (ext, rest) = bytes
+        .split_at_checked(ext)
+        .ok_or(CoapError::UnexpectedEof)?;
+    rest.split_at_checked(token_len(first, ext))
+        .ok_or(CoapError::UnexpectedEof)
+}
+
+/// The 4-bit token length and its extension bytes. `check_message` has checked the length.
+fn token_field(len: usize) -> (u8, [u8; 2], usize) {
+    match len {
+        0..=8 => (len as u8, [0; 2], 0),
+        9..=268 => (13, (len.saturating_sub(13) as u16).to_be_bytes(), 1),
+        _ => (14, ((len - 269) as u16).to_be_bytes(), 2),
+    }
+}
+
 impl<'a> CoapPacket<'a> {
     pub fn parse(buf: &'a [u8]) -> ParseResult<Self> {
         let Some((header, rest)) = buf.split_first_chunk::<4>() else {
@@ -43,18 +80,11 @@ impl<'a> CoapPacket<'a> {
             2 => Type::Acknowledgement,
             _ => Type::Reset,
         };
-        let tkl = usize::from(header[0] & 0x0f);
-        if tkl > 8 {
-            return Err(CoapError::InvalidTokenLength(tkl));
-        }
         let code = Code::from_u8(header[1]);
         if code.is_empty() && buf.len() > 4 {
             return Err(CoapError::EmptyMessageWithContent);
         }
-        if rest.len() < tkl {
-            return Err(CoapError::UnexpectedEof);
-        }
-        let (token, body) = rest.split_at(tkl);
+        let (token, body) = split_token(header[0], rest)?;
         let (options_slice, payload) = split_body(body)?;
 
         Ok(Self {
@@ -113,6 +143,15 @@ impl<'a> Writer<'a> {
             .copy_from_slice(bytes);
         self.len = end;
         Ok(())
+    }
+
+    /// Writes the byte with the 4-bit token length, `middle`, and then the token.
+    pub(crate) fn token(&mut self, high: u8, middle: &[u8], token: &[u8]) -> ParseResult<()> {
+        let (tkl, ext, ext_len) = token_field(token.len());
+        self.put(&[high | tkl])?;
+        self.put(middle)?;
+        self.put(&ext[2 - ext_len..])?;
+        self.put(token)
     }
 
     pub(crate) fn body(&mut self, options: &[CoapOption<'_>], payload: &[u8]) -> ParseResult<()> {
@@ -177,7 +216,8 @@ pub(crate) fn check_message(
     options: &[CoapOption<'_>],
     payload: &[u8],
 ) -> ParseResult<()> {
-    if token.len() > 8 {
+    // 9 to 12 bytes have no encoding (RFC 8974 section 2.1).
+    if matches!(token.len(), 9..=12 | 65805..) {
         return Err(CoapError::InvalidTokenLength(token.len()));
     }
     if Code::new(code.class, code.detail).is_none() {
@@ -210,15 +250,14 @@ impl CoapEncoder {
         check_message(code, token, options, payload)?;
         let mut w = Writer::new(out);
         let mid = message_id.0.to_be_bytes();
-        let first = 1 << 6 | (msg_type as u8) << 4 | token.len() as u8;
-        w.put(&[first, code.to_u8(), mid[0], mid[1]])?;
-        w.put(token)?;
+        let first = 1 << 6 | (msg_type as u8) << 4;
+        w.token(first, &[code.to_u8(), mid[0], mid[1]], token)?;
         w.body(options, payload)?;
         Ok(w.len)
     }
 
     /// Exact buffer size that [`CoapEncoder::encode`] needs for this content.
     pub fn encoded_len(token: &[u8], options: &[CoapOption<'_>], payload: &[u8]) -> usize {
-        4 + token.len() + body_len(options, payload)
+        4 + token_field(token.len()).2 + token.len() + body_len(options, payload)
     }
 }

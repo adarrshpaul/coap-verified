@@ -5,7 +5,7 @@ layer: current
 valid_from: 2026-12-24
 learned_at: 2026-12-24T20:40:00+05:30
 author: claude-code
-status: implemented on branch claude/enterprise-gateway, not published
+status: on main (PR 3), not published
 ---
 # Gateway 0.3: DTLS, device identity and cloud modules
 
@@ -24,4 +24,4 @@ status: implemented on branch claude/enterprise-gateway, not published
 - Not run: a real cloud account, the container image, and the new CI jobs.
 
 ## Not implemented
-OSCORE, Observe, DTLS Connection IDs, certificate revocation, automatic scaling. The Azure module has 1 gateway instance.
+Observe in the gateway, DTLS Connection IDs, certificate revocation, automatic scaling. The Azure module has 1 gateway instance.

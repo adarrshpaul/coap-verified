@@ -19,7 +19,9 @@ jobs:
           targets: thumbv6m-none-eabi, wasm32-unknown-unknown
       - run: cargo fmt --all --check
       - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo clippy --all-targets --features oscore -- -D warnings
       - run: cargo test
+      - run: cargo test --features oscore
       - name: More property test cases
         run: cargo test --release --test codec_properties
         env:
@@ -27,7 +29,9 @@ jobs:
       - name: Bare metal, no allocator
         run: cargo build --no-default-features --target thumbv6m-none-eabi
       - name: Bare metal, with allocator
-        run: cargo build --no-default-features --features alloc --target thumbv6m-none-eabi
+        run: |
+          cargo build --no-default-features --features alloc --target thumbv6m-none-eabi
+          cargo build --no-default-features --features oscore --target thumbv6m-none-eabi
       - name: Wireshark dissector
         run: |
           sudo apt-get update
@@ -39,7 +43,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.82
-      - run: cargo check --lib
+      - run: cargo check --lib --features oscore
 
   packages:
     name: gateway, TypeScript, Python, interop
@@ -64,7 +68,7 @@ jobs:
         run: npm ci && npm run build && npm test
       - name: Python
         run: |
-          pip install pytest uvicorn "aiocoap[ws]" ./bindings/python
+          pip install pytest uvicorn "aiocoap[ws,oscore]" ./bindings/python
           pytest bindings/python/tests
       - name: aiocoap against every server
         run: |
@@ -78,6 +82,15 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libcoap3-bin
           python tests/interop/secure.py
+      - name: OSCORE, Observe and our client with aiocoap and libcoap
+        run: |
+          cargo build --examples --features oscore
+          python tests/interop/oscore.py
+      - name: Demo page
+        run: |
+          cargo clippy -p coap-demo --all-targets -- -D warnings
+          cargo test -p coap-demo
+          node demo/build.mjs
       - uses: opentofu/setup-opentofu@v1
       - name: Cloud deployments, with mock cloud APIs
         run: |

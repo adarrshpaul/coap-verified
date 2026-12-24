@@ -13,6 +13,11 @@ export interface UdpOptions {
 
 export interface UdpServer {
   readonly port: number;
+  /**
+   * Runs the handler again for each client that observes `path`, and sends the new state.
+   * The route must have the attribute `obs: true`.
+   */
+  notify(path: string): Promise<void>;
   close(): void;
 }
 
@@ -46,12 +51,28 @@ export async function serveUdp(app: CoapApp, options: UdpOptions = {}): Promise<
     }, Math.max(at - now(), 1));
   };
   const run = async (raw: RawRequest & { id: number }) => {
-    const r = await app.dispatch(raw);
+    const r = await app.dispatch(raw, undefined, true);
     if (closed) return;
     const code = parseCode(r.code);
     const sent = endpoint.complete(raw.id, code, r.options, r.payload, now()) as Datagram | undefined;
     if (sent) send(sent);
     schedule();
+  };
+
+  const notify = async (path: string) => {
+    const wanted = JSON.stringify(path.split('/').filter(Boolean));
+    const open = endpoint.observers() as (RawRequest & { id: number })[];
+    const changed = open.filter((raw) => JSON.stringify(raw.path) === wanted);
+    await Promise.all(
+      changed.map(async (raw) => {
+        const r = await app.dispatch(raw, undefined, true);
+        if (closed) return;
+        const code = parseCode(r.code);
+        const sent = endpoint.notify(raw.id, code, r.options, r.payload, now()) as Datagram | undefined;
+        if (sent) send(sent);
+      }),
+    );
+    if (!closed) schedule();
   };
 
   socket.on('message', (bytes, from) => {
@@ -76,6 +97,7 @@ export async function serveUdp(app: CoapApp, options: UdpOptions = {}): Promise<
   });
   return {
     port: socket.address().port,
+    notify,
     close() {
       closed = true;
       clearTimeout(timer);

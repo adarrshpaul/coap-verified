@@ -17,16 +17,62 @@ pub mod OptionNumber {
     pub const URI_QUERY: u16 = 15;
     pub const HOP_LIMIT: u16 = 16;
     pub const ACCEPT: u16 = 17;
+    /// RFC 9177
+    pub const Q_BLOCK1: u16 = 19;
     pub const LOCATION_QUERY: u16 = 20;
+    /// RFC 9668
+    pub const EDHOC: u16 = 21;
     pub const BLOCK2: u16 = 23;
     pub const BLOCK1: u16 = 27;
     pub const SIZE2: u16 = 28;
+    /// RFC 9177
+    pub const Q_BLOCK2: u16 = 31;
     pub const PROXY_URI: u16 = 35;
     pub const PROXY_SCHEME: u16 = 39;
     pub const SIZE1: u16 = 60;
     pub const ECHO: u16 = 252;
     pub const NO_RESPONSE: u16 = 258;
     pub const REQUEST_TAG: u16 = 292;
+
+    /// The name in the IANA CoAP Option Numbers registry.
+    pub const fn name(number: u16) -> Option<&'static str> {
+        Some(match number {
+            1 => "If-Match",
+            3 => "Uri-Host",
+            4 => "ETag",
+            5 => "If-None-Match",
+            6 => "Observe",
+            7 => "Uri-Port",
+            8 => "Location-Path",
+            9 => "OSCORE",
+            11 => "Uri-Path",
+            12 => "Content-Format",
+            14 => "Max-Age",
+            15 => "Uri-Query",
+            16 => "Hop-Limit",
+            17 => "Accept",
+            19 => "Q-Block1",
+            20 => "Location-Query",
+            21 => "EDHOC",
+            23 => "Block2",
+            27 => "Block1",
+            28 => "Size2",
+            31 => "Q-Block2",
+            35 => "Proxy-Uri",
+            39 => "Proxy-Scheme",
+            60 => "Size1",
+            235 => "Proxy-Cri",
+            239 => "Proxy-Scheme-Number",
+            252 => "Echo",
+            258 => "No-Response",
+            292 => "Request-Tag",
+            2049 => "OCF-Accept-Content-Format-Version",
+            2053 => "OCF-Content-Format-Version",
+            2055 => "SCP82-Params",
+            2056 => "X-Admin-Protocol",
+            _ => return None,
+        })
+    }
 
     /// Bit 0 set: the receiver must understand the option (RFC 7252 section 5.4.1).
     pub const fn is_critical(number: u16) -> bool {
@@ -47,7 +93,14 @@ pub mod OptionNumber {
     pub const fn is_repeatable(number: u16) -> bool {
         matches!(
             number,
-            IF_MATCH | ETAG | LOCATION_PATH | URI_PATH | URI_QUERY | LOCATION_QUERY | REQUEST_TAG
+            IF_MATCH
+                | ETAG
+                | LOCATION_PATH
+                | URI_PATH
+                | URI_QUERY
+                | LOCATION_QUERY
+                | REQUEST_TAG
+                | Q_BLOCK2
         )
     }
 
@@ -64,7 +117,9 @@ pub mod OptionNumber {
             CONTENT_FORMAT | ACCEPT => (0, 2),
             MAX_AGE | SIZE1 | SIZE2 => (0, 4),
             HOP_LIMIT => (1, 1),
-            BLOCK1 | BLOCK2 => (0, 3),
+            BLOCK1 | BLOCK2 | Q_BLOCK1 | Q_BLOCK2 => (0, 3),
+            OSCORE => (0, 255),
+            EDHOC => (0, 0),
             PROXY_URI => (1, 1034),
             PROXY_SCHEME => (1, 255),
             ECHO => (1, 40),

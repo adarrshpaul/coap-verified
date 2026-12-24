@@ -1,0 +1,434 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Break this lock: a CoAP demo</title>
+<meta name="description" content="You own the network between a phone and a door lock. Lose packets, replay them, change them. The protocol code is the real coap-verified library in WebAssembly.">
+<style>
+:root {
+  color-scheme: light dark;
+  --bg: light-dark(#f4f6f8, #101316); --surface: light-dark(#fff, #191d21);
+  --text: light-dark(#14181c, #eef1f4); --muted: light-dark(#525b65, #a2acb7);
+  --line: light-dark(#cfd5db, #333a42); --wire: light-dark(#1f5fae, #7db4f5);
+  --you: light-dark(#a33104, #ff8a5c); --safe: light-dark(#0c6332, #4ade80);
+  --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text); font: 15px/1.5 system-ui, sans-serif; }
+main, footer { max-width: 1160px; margin: 0 auto; padding: 0 20px; }
+h1 { font-size: clamp(32px, 5vw, 56px); line-height: 1.05; letter-spacing: -.02em; margin: 40px 0 12px; text-wrap: balance; }
+h2 { font-size: 24px; line-height: 1.2; margin: 0 0 8px; text-wrap: balance; }
+h3 { font-size: 15px; margin: 0; }
+p { margin: 0; max-width: 68ch; }
+a { color: inherit; text-underline-offset: 3px; }
+.lead { font-size: 18px; color: var(--muted); }
+button, input, select { font: inherit; color: inherit; }
+button { min-height: 44px; padding: 8px 16px; border: 1px solid var(--line); border-radius: 6px; background: var(--surface); cursor: pointer; }
+button:hover { border-color: var(--text); }
+button:disabled { opacity: .5; cursor: default; }
+button.primary { background: var(--text); color: var(--bg); border-color: var(--text); }
+button.attack { border-color: var(--you); color: var(--you); }
+:focus-visible { outline: 3px solid var(--wire); outline-offset: 2px; }
+
+.tries { display: flex; flex-wrap: wrap; gap: 8px; margin: 24px 0 0; }
+#story { margin: 12px 0 20px; min-height: 3em; font-size: 18px; }
+.controls { display: flex; flex-wrap: wrap; gap: 8px 32px; align-items: center; margin-bottom: 12px; }
+.controls label { display: flex; align-items: center; gap: 10px; min-height: 44px; }
+input[type=range] { width: 150px; accent-color: var(--you); }
+output { font-variant-numeric: tabular-nums; min-width: 4ch; }
+.switch { appearance: none; width: 44px; height: 24px; margin: 0; border-radius: 12px; border: 1px solid var(--muted); background: var(--surface); position: relative; cursor: pointer; }
+.switch::before { content: ""; position: absolute; width: 16px; height: 16px; left: 3px; top: 3px; border-radius: 50%; background: var(--muted); transition: transform .15s; }
+.switch:checked { background: var(--safe); border-color: var(--safe); }
+.switch:checked::before { transform: translateX(20px); background: var(--bg); }
+
+.stage { display: grid; grid-template-columns: 3fr 2fr; gap: 20px; align-items: start; }
+.panel { background: var(--surface); border: 1px solid var(--line); border-radius: 6px; min-width: 0; }
+.ends { display: grid; grid-template-columns: 1fr 1fr 1fr; padding: 16px; border-bottom: 1px solid var(--line); gap: 12px; }
+.ends > div:nth-child(2) { text-align: center; color: var(--you); }
+.ends > div:nth-child(3) { text-align: right; }
+.state { font-size: 24px; line-height: 1.2; font-weight: 600; }
+.state[data-locked=true] { color: var(--safe); }
+.state[data-locked=false] { color: var(--you); }
+.small { font-size: 13px; color: var(--muted); }
+.actions { display: flex; gap: 8px; margin-top: 8px; }
+.log { list-style: none; margin: 0; padding: 8px 16px 16px; height: clamp(280px, calc(100vh - 560px), 560px); overflow-y: auto; position: relative; }
+.log:empty::before { content: "Loading the library"; color: var(--muted); }
+.packet { display: block; width: 100%; min-height: 48px; padding: 4px 0; border: 0; border-radius: 0; background: none; text-align: left; position: relative; }
+.packet .name { font: 13px/1.4 var(--mono); display: flex; justify-content: space-between; gap: 12px; }
+.packet .note { color: var(--muted); font-family: system-ui, sans-serif; white-space: nowrap; }
+.packet[aria-pressed=true] { background: var(--bg); }
+.track { display: block; height: 14px; position: relative; margin-top: 2px; border-inline: 1px solid var(--line); }
+.track::before { content: ""; position: absolute; left: 50%; top: 0; bottom: 0; border-left: 1px dashed var(--line); }
+.wire { position: absolute; left: 0; width: 100%; top: 6px; height: 2px; background: var(--wire); transform-origin: left; }
+.tip { position: absolute; top: 3px; width: 8px; height: 8px; border-top: 2px solid var(--wire); border-right: 2px solid var(--wire); }
+.left .wire { transform-origin: right; }
+.half .wire { width: 50%; }
+.from-you .wire { left: 50%; }
+.right .tip { right: 1px; transform: rotate(45deg); }
+.left .tip { left: 1px; transform: rotate(-135deg); }
+.half.left.to-you .tip { left: calc(50% + 1px); }
+.lost .wire { width: 50%; background: var(--you); }
+.lost.left .wire { left: 50%; }
+.lost .tip { border: 0; left: calc(50% - 5px); right: auto; top: -5px; width: auto; height: auto; transform: none; font: 700 16px/20px system-ui, sans-serif; color: var(--you); }
+.lost .tip::before { content: "×"; }
+.mine .wire { background: var(--you); }
+.mine .tip { border-color: var(--you); }
+.fly .wire { animation: fly 700ms linear; }
+.fly .tip { visibility: hidden; }
+@keyframes fly { from { transform: scaleX(0); } }
+
+.inspect { padding: 16px; position: sticky; top: 12px; }
+.bytes { font: 15px/1.9 var(--mono); margin: 12px 0; overflow-wrap: anywhere; }
+.bytes span { padding: 2px 3px; border-bottom: 2px solid var(--line); }
+.bytes span.on { background: var(--text); color: var(--bg); border-color: var(--text); }
+.fields { list-style: none; margin: 0 0 12px; padding: 0; font-size: 13px; max-height: 250px; overflow-y: auto; }
+.fields li { display: grid; grid-template-columns: 10.5em 1fr; gap: 8px; padding: 4px; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
+.fields li.on { background: var(--bg); }
+.fields span + span { color: var(--muted); }
+.inside { border-left: 3px solid var(--safe); padding-left: 10px; margin-bottom: 12px; }
+.inside b { font-family: var(--mono); font-weight: 600; }
+
+.use { margin: 64px 0 0; display: grid; grid-template-columns: 2fr 3fr; gap: 32px; }
+.use > * { min-width: 0; }
+.use p + p { margin-top: 12px; }
+.tabs { display: flex; gap: 8px; margin-bottom: 8px; }
+.tabs [aria-selected=true] { background: var(--text); color: var(--bg); }
+pre { margin: 0; padding: 16px; overflow-x: auto; font: 13px/1.6 var(--mono); }
+footer { margin-top: 48px; padding-bottom: 48px; color: var(--muted); font-size: 13px; }
+footer p + p { margin-top: 8px; }
+@media (max-width: 860px) {
+  .stage, .use { grid-template-columns: minmax(0, 1fr); }
+  .log { height: 340px; }
+  .inspect { position: static; }
+  h1 { margin-top: 24px; }
+  .state { font-size: 18px; }
+  .ends { padding: 12px; }
+  .ends button { padding: 8px 10px; }
+  .actions { flex-wrap: wrap; }
+}
+@media (prefers-reduced-motion: reduce) { .fly .wire { animation: none; } .switch::before { transition: none; } }
+</style>
+</head>
+<body>
+<main>
+  <h1>Try to break this lock</h1>
+  <p class="lead">A phone controls a door lock over CoAP, and you own the network between them. Lose packets, replay them, change them.</p>
+
+  <div class="tries" role="group" aria-label="Attacks that run by themselves">
+    <button id="try-loss">Lose the lock’s answer</button>
+    <button id="try-replay" class="attack">Record “unlock”, play it later</button>
+    <button id="try-secure" class="attack">Same attack, encryption on</button>
+  </div>
+  <p id="story" role="status">Pick an attack, or use the phone and click any packet.</p>
+
+  <div class="controls">
+    <label>Packets lost <input id="loss" type="range" min="0" max="80" step="10" value="0"><output id="loss-value" for="loss">0%</output></label>
+    <label><input id="secure" class="switch" type="checkbox" role="switch"> Encryption (OSCORE)</label>
+    <button id="reset">Start again</button>
+  </div>
+
+  <div class="stage">
+    <section class="panel" aria-label="Network">
+      <div class="ends">
+        <div>
+          <h3>Phone</h3>
+          <div class="state" id="phone-state">…</div>
+          <div class="small" id="phone-last">&nbsp;</div>
+          <div class="actions"><button id="open" class="primary">Unlock</button><button id="close">Lock</button></div>
+        </div>
+        <div><h3>You</h3><div class="small">the network</div></div>
+        <div>
+          <h3>Door lock</h3>
+          <div class="state" id="lock-state">…</div>
+          <div class="small" id="lock-count">&nbsp;</div>
+        </div>
+      </div>
+      <ol class="log" id="log" aria-label="Packets, oldest first" tabindex="0"></ol>
+    </section>
+    <section class="panel inspect" aria-label="Packet inspector">
+      <h2 id="title">Click a packet</h2>
+      <div id="detail"><p class="small">You see its bytes and what each one means. Then you can send it again or change it.</p></div>
+    </section>
+  </div>
+
+  <section class="use">
+    <div>
+      <h2>You write the handler</h2>
+      <p>The library does what you just watched: repeats, duplicates, large bodies, notifications and encryption.</p>
+      <p>Request handlers also run on AWS Lambda, Cloud Run and Azure Functions, and in TypeScript on Cloudflare Workers. Cloud functions cannot receive UDP, so a small gateway goes in front. Notifications need the UDP server.</p>
+      <p><a href="https://github.com/adarrshpaul/coap-verified">Code, setup and the list of supported RFCs on GitHub</a></p>
+    </div>
+    <div>
+      <div class="tabs" role="tablist" aria-label="Language">
+        <button role="tab" id="tab-ts" aria-controls="code" aria-selected="true">TypeScript</button>
+        <button role="tab" id="tab-py" aria-controls="code" aria-selected="false" tabindex="-1">Python</button>
+        <button role="tab" id="tab-rs" aria-controls="code" aria-selected="false" tabindex="-1">Rust</button>
+      </div>
+      <pre class="panel" id="code" role="tabpanel" tabindex="0" aria-labelledby="tab-ts"></pre>
+    </div>
+  </section>
+</main>
+<footer>
+  <p>The phone, the lock and the network are simulated in this page, and each packet takes 0.7 seconds so that you can see it. The protocol code on both ends is the real library, compiled to WebAssembly. Nothing is sent to a server.</p>
+  <p>OSCORE is available in the Rust library. The TypeScript and Python packages do not have it yet. No independent expert has reviewed the encryption code.</p>
+</footer>
+<template id="code-ts">import { CoapApp } from 'coap-verified';
+import { serveUdp } from 'coap-verified/udp';
+
+let locked = true;
+const app = new CoapApp()
+  .get('/lock', () => (locked ? '1' : '0'), { obs: true })
+  .put('/lock', async (request) => {
+    locked = request.text() === '1';
+    await server.notify('/lock');
+  });
+
+const server = await serveUdp(app);</template>
+<template id="code-py">import asyncio
+from coap_verified import App
+
+app = App()
+locked = True
+
+@app.get("/lock", obs=True)
+def read(request):
+    return "1" if locked else "0"
+
+@app.put("/lock")
+async def write(request):
+    global locked
+    locked = request.text() == "1"
+    await server.notify("/lock")
+
+async def main():
+    global server
+    server = await app.serve_udp()
+    await asyncio.Event().wait()
+
+asyncio.run(main())</template>
+<template id="code-rs">fn handle(&amp;mut self, request: &amp;Request) -> Response {
+    match (request.method, request.path().join("/").as_str()) {
+        (Code::GET, "lock") => Response::content(0, self.state())
+            .option(N::OBSERVE, &amp;[]),
+        (Code::PUT, "lock") => {
+            self.locked = request.payload == b"1";
+            Response::new(Code::CHANGED)
+        }
+        _ => Response::error(Code::NOT_FOUND, "only /lock is here"),
+    }
+}
+// With a socket and encryption: examples/secure_server.rs</template>
+<script type="module">
+/*LIBRARY*/
+const DELAY = 700;
+const $ = (id) => document.getElementById(id);
+const hex = (b) => b.toString(16).padStart(2, '0');
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const el = (tag, className, text) => Object.assign(document.createElement(tag), { className, textContent: text ?? '' });
+
+let world, timer, packets, selected, dropAnswers = 0, run = 0;
+const now = () => performance.now();
+
+function start(secure) {
+  run++;
+  clearTimeout(timer);
+  world?.free();
+  world = new World(crypto.getRandomValues(new Uint8Array(40)), secure);
+  $('secure').checked = secure;
+  packets = [];
+  dropAnswers = 0;
+  selected = undefined;
+  $('log').replaceChildren();
+  $('title').textContent = 'Click a packet';
+  $('detail').replaceChildren(el('p', 'small', 'You see its bytes and what each one means. Then you can send it again or change it.'));
+  world.watch(now());
+  pump();
+}
+
+/** Puts everything on the wire that either side wants to send. */
+function pump() {
+  for (const p of world.outbox()) carry(p);
+  const s = world.status();
+  const show = (id, locked) => {
+    $(id).textContent = locked === null ? 'Unknown' : locked ? 'Locked' : 'Open';
+    $(id).dataset.locked = locked ?? '';
+  };
+  show('lock-state', s.locked);
+  show('phone-state', s.phoneSees);
+  $('phone-last').textContent = s.phoneLast || 'watches the lock';
+  $('lock-count').textContent = `${s.runs} command${s.runs === 1 ? '' : 's'} run` + (s.refused ? `, ${s.refused} refused` : '');
+  clearTimeout(timer);
+  const at = world.nextDeadline();
+  if (at !== undefined) timer = setTimeout(() => { world.poll(now()); pump(); }, Math.max(at - now(), 1));
+}
+
+function carry(p, mine = false) {
+  const caught = dropAnswers > 0 && p.to === 'phone';
+  if (caught) dropAnswers--;
+  const lost = caught || (!mine && p.to !== 'you' && Math.random() * 100 < $('loss').value);
+  const key = p.from + p.bytes.join();
+  const again = !mine && packets.some((q) => q.key === key);
+  const packet = { ...p, key, lost, mine: mine || p.to === 'you', info: world.explain(p.bytes) };
+  packets.push(packet);
+
+  const right = p.to === 'lock';
+  const row = el('button', ['packet', right ? 'right' : 'left', lost && 'lost', packet.mine && 'mine half',
+    p.from === 'you' && 'from-you', p.to === 'you' && 'from-you to-you', 'fly'].filter(Boolean).join(' '));
+  row.type = 'button';
+  row.setAttribute('aria-pressed', 'false');
+  const name = el('span', 'name');
+  const note = lost ? 'you lost it' : p.to === 'you' ? 'reply to you' : mine ? 'sent by you' : again ? 'sent again' : '';
+  name.append(el('span', '', packet.info.title), el('span', 'note', note));
+  const track = el('span', 'track');
+  track.append(el('span', 'wire'), el('span', 'tip'));
+  row.append(name, track);
+  row.setAttribute('aria-label', `${p.from} to ${p.to}: ${packet.info.title}${note && `, ${note}`}`);
+  row.addEventListener('click', () => select(packet));
+  packet.row = row;
+  const item = el('li', '');
+  item.append(row);
+  const log = $('log');
+  const atEnd = log.scrollHeight - log.scrollTop - log.clientHeight < 80;
+  log.append(item);
+  if (atEnd) log.scrollTop = log.scrollHeight;
+
+  const mineRun = run;
+  setTimeout(() => {
+    row.classList.remove('fly');
+    if (lost || p.to === 'you' || mineRun !== run) return;
+    world.deliver(p.from, p.to, p.bytes, now());
+    pump();
+  }, DELAY);
+  return packet;
+}
+
+const send = (bytes) => { const p = carry({ from: 'you', to: 'lock', bytes }, true); $('log').scrollTop = $('log').scrollHeight; return p; };
+
+function select(packet) {
+  selected?.row.setAttribute('aria-pressed', 'false');
+  selected = packet;
+  packet.row.setAttribute('aria-pressed', 'true');
+  const { title, fields, inside } = packet.info;
+  $('title').textContent = title;
+  const bytes = el('div', 'bytes');
+  const list = el('ul', 'fields');
+  for (const f of fields) {
+    const span = el('span', '', [...packet.bytes.slice(f.start, f.end)].map(hex).join(' '));
+    const item = el('li', '');
+    item.append(el('span', '', f.name), el('span', '', f.text));
+    for (const e of [span, item]) {
+      e.addEventListener('pointerenter', () => { span.classList.add('on'); item.classList.add('on'); });
+      e.addEventListener('pointerleave', () => { span.classList.remove('on'); item.classList.remove('on'); });
+    }
+    bytes.append(span, ' ');
+    list.append(item);
+  }
+  const parts = [el('p', 'small', `${packet.bytes.length} bytes, from ${packet.from} to ${packet.to}`), bytes];
+  if (inside) {
+    const p = el('p', 'inside', 'You cannot read this. Phone and lock see: ');
+    p.append(el('b', '', inside));
+    parts.push(p);
+  }
+  parts.push(list);
+  if (packet.to === 'lock') {
+    const actions = el('div', 'actions');
+    const replay = el('button', 'attack', 'Replay it');
+    replay.addEventListener('click', () => send(packet.bytes));
+    const change = el('button', 'attack', 'Change one bit');
+    change.addEventListener('click', () => {
+      const copy = packet.bytes.slice();
+      copy[copy.length - 1] ^= 1;
+      select(send(copy));
+    });
+    actions.append(replay, change);
+    parts.push(actions);
+  }
+  $('detail').replaceChildren(...parts);
+}
+
+/** Waits for a real result. Returns false if the visitor started something else. */
+async function until(test, id, limit = 40000) {
+  for (const end = now() + limit; now() < end; await sleep(50)) {
+    if (id !== run) return false;
+    if (test(world.status())) return true;
+  }
+  return false;
+}
+const say = (text) => { $('story').textContent = text; };
+const loss = (value) => { $('loss').value = value; $('loss-value').textContent = `${value}%`; };
+const command = (locked) => {
+  world.setLock(locked, now());
+  const before = packets.length;
+  pump();
+  return packets.slice(before).find((p) => p.from === 'phone');
+};
+
+async function replay(secure) {
+  loss(0);
+  start(secure);
+  const id = run;
+  say('You record everything. The owner unlocks the door.');
+  if (!(await until((s) => s.phoneSees !== null, id))) return;
+  const recorded = command(false);
+  select(recorded);
+  if (!(await until((s) => s.phoneSees === false && s.phoneLast.includes('confirmed'), id))) return;
+  await sleep(600);
+  if (id !== run) return;
+  say('The owner locks it again and leaves.');
+  command(true);
+  if (!(await until((s) => s.phoneSees === true && s.phoneLast.includes('confirmed'), id))) return;
+  await sleep(900);
+  if (id !== run) return;
+  say('Now you send the recorded packet.');
+  send(recorded.bytes);
+  const done = await until((s) => (secure ? s.refused === 1 : !s.locked), id, 5000);
+  if (!done) return;
+  say(secure
+    ? 'Refused. The lock has seen that sequence number, and you cannot make a new one without the key.'
+    : 'The door is open. The lock cannot tell your copy from the owner’s command. Now try it with encryption on.');
+}
+
+$('try-replay').addEventListener('click', () => replay(false));
+$('try-secure').addEventListener('click', () => replay(true));
+$('try-loss').addEventListener('click', async () => {
+  loss(0);
+  start($('secure').checked);
+  const id = run;
+  say('The owner unlocks the door. The command arrives, but you lose the answers.');
+  if (!(await until((s) => s.phoneSees !== null, id))) return;
+  // The confirmation and the notification about the new state.
+  dropAnswers = 2;
+  command(false);
+  if (!(await until((s) => s.runs === 1, id))) return;
+  await sleep(900);
+  if (id !== run) return;
+  say('The phone heard nothing. It waits two to three seconds, then sends the same command again.');
+  if (!(await until((s) => s.phoneLast.includes('confirmed') && s.phoneSees === false, id))) return;
+  const { runs } = world.status();
+  say(`The lock knew the message ID and repeated its answer. The command arrived twice and ran ${runs === 1 ? 'one time' : `${runs} times`}.`);
+});
+$('open').addEventListener('click', () => command(false));
+$('close').addEventListener('click', () => command(true));
+$('loss').addEventListener('input', (e) => loss(e.target.value));
+$('secure').addEventListener('change', (e) => { start(e.target.checked); say(e.target.checked ? 'New keys. Every command and answer is now encrypted between phone and lock.' : 'Encryption is off. You can read and forge everything.'); });
+$('reset').addEventListener('click', () => { loss(0); start($('secure').checked); say('Pick an attack, or use the phone and click any packet.'); });
+
+const tabs = [...document.querySelectorAll('[role=tab]')];
+const showTab = (tab) => {
+  for (const t of tabs) { t.setAttribute('aria-selected', t === tab); t.tabIndex = t === tab ? 0 : -1; }
+  $('code').setAttribute('aria-labelledby', tab.id);
+  $('code').textContent = $(tab.id.replace('tab', 'code')).content.textContent;
+};
+for (const [i, tab] of tabs.entries()) {
+  tab.addEventListener('click', () => showTab(tab));
+  tab.addEventListener('keydown', (e) => {
+    const step = { ArrowRight: 1, ArrowLeft: -1 }[e.key];
+    if (step) { const next = tabs.at((i + step) % tabs.length); next.focus(); showTab(next); }
+  });
+}
+showTab(tabs[0]);
+start(false);
+</script>
+</body>
+</html>

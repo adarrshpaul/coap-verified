@@ -1,6 +1,6 @@
 //! Small native interface. The Python package gives it a friendly shape.
 
-use coap_verified::endpoint::{Config, Endpoint, Event, ExchangeId};
+use coap_verified::endpoint::{Config, Endpoint, Event, ExchangeId, ObserverId};
 use coap_verified::server::{self, Incoming, Policy, Request, Response};
 use coap_verified::{Code, Message, MessageId, Type};
 use pyo3::exceptions::PyValueError;
@@ -145,6 +145,7 @@ impl UdpEndpoint {
         let config = Config {
             policy: policy(false, recognize),
             max_body,
+            max_observers: 10_000,
             ..Config::default()
         };
         Self(Endpoint::new(config, seed))
@@ -187,6 +188,32 @@ impl UdpEndpoint {
             payload,
         };
         let (peer, b) = self.0.complete(ExchangeId(id), &response, now)?;
+        Some((peer, PyBytes::new(py, &b)))
+    }
+
+    /// Returns the (id, request) of each open observation.
+    fn observers<'py>(&self, py: Python<'py>) -> Vec<(u64, PyRequest<'py>)> {
+        let open = self.0.observers();
+        open.map(|(id, _, r)| (id.0, request_to_py(py, r)))
+            .collect()
+    }
+
+    /// Returns (peer, bytes), or None if there is nothing to send now.
+    fn notify<'py>(
+        &mut self,
+        py: Python<'py>,
+        id: u64,
+        code: u8,
+        options: Options,
+        payload: Vec<u8>,
+        now: u64,
+    ) -> Option<(Peer, Bound<'py, PyBytes>)> {
+        let response = Response {
+            code: Code::from_u8(code),
+            options,
+            payload,
+        };
+        let (peer, b) = self.0.notify(ObserverId(id), &response, now)?;
         Some((peer, PyBytes::new(py, &b)))
     }
 

@@ -2,7 +2,9 @@
 //!
 //! These transports have no message type and no message ID.
 
-use crate::codec::{body_len, check_message, split_body, Writer};
+use crate::codec::{
+    body_len, check_message, split_body, split_token, token_ext_len, token_len, Writer,
+};
 use crate::error::{CoapError, ParseResult};
 use crate::message::Code;
 use crate::option::{CoapOption, OptionsIter};
@@ -18,12 +20,9 @@ pub struct StreamPacket<'a> {
 
 impl<'a> StreamPacket<'a> {
     /// Reads the content after the length field: code, token, options, payload.
-    fn parse_content(tkl: usize, content: &'a [u8]) -> ParseResult<Self> {
+    fn parse_content(first: u8, content: &'a [u8]) -> ParseResult<Self> {
         let (&code, rest) = content.split_first().ok_or(CoapError::UnexpectedEof)?;
-        if rest.len() < tkl {
-            return Err(CoapError::UnexpectedEof);
-        }
-        let (token, body) = rest.split_at(tkl);
+        let (token, body) = split_token(first, rest)?;
         let (options_slice, payload) = split_body(body)?;
         Ok(Self {
             code: Code::from_u8(code),
@@ -39,7 +38,7 @@ impl<'a> StreamPacket<'a> {
         if first >> 4 != 0 {
             return Err(CoapError::TooLong(usize::from(first >> 4)));
         }
-        Self::parse_content(token_length(first)?, content)
+        Self::parse_content(first, content)
     }
 
     /// Parses the first message of a TCP stream.
@@ -51,7 +50,7 @@ impl<'a> StreamPacket<'a> {
         let Some((&first, rest)) = buf.split_first() else {
             return Ok(None);
         };
-        let tkl = token_length(first)?;
+        let token_ext = token_ext_len(first)?;
         let (ext, base) = match first >> 4 {
             13 => (1, 13),
             14 => (2, 269),
@@ -63,32 +62,31 @@ impl<'a> StreamPacket<'a> {
         }
         let (ext_bytes, content) = rest.split_at(ext);
         let body = ext_bytes.iter().fold(0, |n, &b| n << 8 | u64::from(b)) + base;
-        let content_len = 1 + tkl as u64 + body;
+        // The extended token length comes after the code (RFC 8974 section 2.1).
+        // Without it, the total is a lower limit, which is enough to refuse a huge message.
+        let token_ext_bytes = content.get(1..1 + token_ext);
+        let token = token_ext + token_len(first, token_ext_bytes.unwrap_or_default());
+        let content_len = 1 + token as u64 + body;
         let total = 1 + ext as u64 + content_len;
         if total > max_len as u64 {
             return Err(CoapError::TooLong(
                 usize::try_from(total).unwrap_or(usize::MAX),
             ));
         }
+        if token_ext > 0 && token_ext_bytes.is_none() {
+            return Ok(None);
+        }
         let content_len = content_len as usize;
         if content.len() < content_len {
             return Ok(None);
         }
-        let packet = Self::parse_content(tkl, &content[..content_len])?;
+        let packet = Self::parse_content(first, &content[..content_len])?;
         Ok(Some((packet, total as usize)))
     }
 
     pub fn options(&self) -> OptionsIter<'a> {
         OptionsIter::new(self.options_slice)
     }
-}
-
-fn token_length(first: u8) -> ParseResult<usize> {
-    let tkl = usize::from(first & 0x0f);
-    if tkl > 8 {
-        return Err(CoapError::InvalidTokenLength(tkl));
-    }
-    Ok(tkl)
 }
 
 /// Writes one WebSocket message and returns its length.
@@ -101,8 +99,7 @@ pub fn encode_ws(
 ) -> ParseResult<usize> {
     check_message(code, token, options, payload)?;
     let mut w = Writer::new(out);
-    w.put(&[token.len() as u8, code.to_u8()])?;
-    w.put(token)?;
+    w.token(0, &[code.to_u8()], token)?;
     w.body(options, payload)?;
     Ok(w.len)
 }
@@ -125,15 +122,15 @@ pub fn encode_tcp(
     };
     let ext = u32::try_from(ext).map_err(|_| CoapError::TooLong(len))?;
     let mut w = Writer::new(out);
-    w.put(&[nibble << 4 | token.len() as u8])?;
-    w.put(&ext.to_be_bytes()[4 - ext_len..])?;
-    w.put(&[code.to_u8()])?;
-    w.put(token)?;
+    let mut middle = [0; 5];
+    middle[..ext_len].copy_from_slice(&ext.to_be_bytes()[4 - ext_len..]);
+    middle[ext_len] = code.to_u8();
+    w.token(nibble << 4, &middle[..=ext_len], token)?;
     w.body(options, payload)?;
     Ok(w.len)
 }
 
 /// Buffer size that is always enough for [`encode_ws`] and [`encode_tcp`].
 pub fn max_encoded_len(token: &[u8], options: &[CoapOption<'_>], payload: &[u8]) -> usize {
-    6 + token.len() + body_len(options, payload)
+    8 + token.len() + body_len(options, payload)
 }

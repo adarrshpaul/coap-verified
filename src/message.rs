@@ -177,6 +177,11 @@ impl Code {
         class: 5,
         detail: 5,
     };
+    /// RFC 8768
+    pub const HOP_LIMIT_REACHED: Self = Code {
+        class: 5,
+        detail: 8,
+    };
 
     // 7.xx Signaling, only on TCP and WebSockets (RFC 8323)
     pub const CSM: Self = Code {
@@ -207,6 +212,52 @@ impl Code {
         } else {
             None
         }
+    }
+
+    /// The name in the IANA CoAP Codes registry.
+    pub const fn name(self) -> Option<&'static str> {
+        Some(match (self.class, self.detail) {
+            (0, 1) => "GET",
+            (0, 2) => "POST",
+            (0, 3) => "PUT",
+            (0, 4) => "DELETE",
+            (0, 5) => "FETCH",
+            (0, 6) => "PATCH",
+            (0, 7) => "iPATCH",
+            (2, 1) => "Created",
+            (2, 2) => "Deleted",
+            (2, 3) => "Valid",
+            (2, 4) => "Changed",
+            (2, 5) => "Content",
+            (2, 31) => "Continue",
+            (4, 0) => "Bad Request",
+            (4, 1) => "Unauthorized",
+            (4, 2) => "Bad Option",
+            (4, 3) => "Forbidden",
+            (4, 4) => "Not Found",
+            (4, 5) => "Method Not Allowed",
+            (4, 6) => "Not Acceptable",
+            (4, 8) => "Request Entity Incomplete",
+            (4, 9) => "Conflict",
+            (4, 12) => "Precondition Failed",
+            (4, 13) => "Request Entity Too Large",
+            (4, 15) => "Unsupported Content-Format",
+            (4, 22) => "Unprocessable Entity",
+            (4, 29) => "Too Many Requests",
+            (5, 0) => "Internal Server Error",
+            (5, 1) => "Not Implemented",
+            (5, 2) => "Bad Gateway",
+            (5, 3) => "Service Unavailable",
+            (5, 4) => "Gateway Timeout",
+            (5, 5) => "Proxying Not Supported",
+            (5, 8) => "Hop Limit Reached",
+            (7, 1) => "CSM",
+            (7, 2) => "Ping",
+            (7, 3) => "Pong",
+            (7, 4) => "Release",
+            (7, 5) => "Abort",
+            _ => return None,
+        })
     }
 
     pub fn to_u8(self) -> u8 {

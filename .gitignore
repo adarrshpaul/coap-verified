@@ -14,3 +14,5 @@ deploy/function/dist/
 *.tfstate
 *.tfstate.*
 *.tfvars
+demo/dist/
+demo/pkg/
