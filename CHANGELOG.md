@@ -12,7 +12,7 @@ No version is on crates.io, npm or PyPI yet.
 - Test packets for other CoAP libraries in `vectors`.
 
 ### Changed
-- **Rust 1.85 is necessary** (before: 1.82). The elliptic curve crate `p256` 0.14 needs it.
+- **Rust 1.88 is necessary** (before: 1.82). The crates below `p256` 0.14 need it.
 - Servers send only small answers until a client proves its address. `verify_addresses` changes that.
 
 ### Security

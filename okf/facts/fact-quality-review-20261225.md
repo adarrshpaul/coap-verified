@@ -11,7 +11,7 @@ author: claude-code
 
 - Decision (user, 2026-12-25): the public pages must say that Adarrsh Paul started and directs the project. They also say that Claude wrote much of the code.
 - Six faults are repaired. `docs/EVIDENCE.md` lists them under "Third round".
-- `p256` is 0.14 because of RUSTSEC-2026-0387. The minimum Rust version is 1.85. This replaces the 1.82 note in `fact-rfc-coverage-demo-20261224`.
+- `p256` is 0.14 because of RUSTSEC-2026-0387. The minimum Rust version is 1.88. This replaces the 1.82 note in `fact-rfc-coverage-demo-20261224`.
 - A gateway accepts cluster frames only from the addresses in `COAP_CLUSTER_PEERS`. The AWS module permits 4 gateways.
 
 ## Recommendations that we tested

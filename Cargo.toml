@@ -2,7 +2,7 @@
 name = "coap-verified"
 version = "0.2.0"
 edition = "2021"
-rust-version = "1.85"
+rust-version = "1.88"
 description = "Strict, sans-I/O CoAP (RFC 7252) codec and server core for devices, servers and serverless functions"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/adarrshpaul/coap-verified"

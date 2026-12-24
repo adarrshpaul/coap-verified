@@ -19,7 +19,7 @@ It takes about a minute. GitHub runs the long tests on your pull request.
 - A repair comes with a test that fails without it. Say in the pull request that you saw it fail.
 - Library code has no `unsafe`, `unwrap`, `expect` or `panic!`, because one packet must never stop a server. CI refuses them.
 - If you must silence a lint, use `#[expect(..., reason = "...")]`.
-- The core has no sockets, no clock and no dependencies without a feature. Rust 1.85 must build it.
+- The core has no sockets, no clock and no dependencies without a feature. Rust 1.88 must build it.
 - A number in the documentation needs a command that reproduces it. If something isn't tested, write that.
 
 You may use AI tools. You're still responsible for each line, so read it, test it and be ready to explain it.

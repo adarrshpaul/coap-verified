@@ -15,7 +15,7 @@ status: implemented on branch claude/rfc-coverage-and-demo, not published
 - OSCORE runs above the endpoint. The endpoint removes duplicates before `Context::open`. If it did not, a retransmission would look like a replay.
 - The first response uses the nonce of the request. Each later response uses its own nonce. `Binding` has no `Clone`, so that a nonce is not used twice.
 - The inner block size is 512 bytes. An encrypted block of 1024 bytes does not fit in one outer block.
-- OSCORE uses `aes` 0.8, `ccm` 0.5, `hkdf` 0.12 and `sha2` 0.10. They support Rust 1.82. Since 2026-12-25 the minimum is 1.85, see `fact-quality-review-20261225`.
+- OSCORE uses `aes` 0.8, `ccm` 0.5, `hkdf` 0.12 and `sha2` 0.10. They support Rust 1.82. Since 2026-12-25 the minimum is 1.88, see `fact-quality-review-20261225`.
 - The demo is a door lock. The visitor is the network. Both ends run the real library in WebAssembly.
 
 ## Evidence (2026-12-24, this Mac)
