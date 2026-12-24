@@ -1,6 +1,6 @@
 # coap-verified 🦀
 
-An ultra-high performance, `#![no_std]`, zero-copy, zero-allocation implementation of the Constrained Application Protocol (**CoAP**, [RFC 7252](https://datatracker.ietf.org/doc/html/rfc7252)) in Rust, engineered with a **sans-I/O** architecture for effortless, zero-copy FFI bindings into Python and Node.js.
+A `#![no_std]`, zero-copy, zero-allocation implementation of the Constrained Application Protocol (**CoAP**, [RFC 7252](https://datatracker.ietf.org/doc/html/rfc7252)) in Rust, engineered with a **sans-I/O** architecture; Python and Node.js bindings are planned.
 
 [![Verification Status](https://img.shields.io/badge/RFC%207252-Verified%20(8%2F8)-brightgreen)]()
 [![ETSI Plugtest](https://img.shields.io/badge/ETSI%20Plugtest-Passed-blue)]()
@@ -14,8 +14,8 @@ An ultra-high performance, `#![no_std]`, zero-copy, zero-allocation implementati
 - **`#![no_std]` Core**: 0 heap allocations during packet parsing and serialization. Runs bare-metal on ARM Cortex-M, RISC-V, and ESP32.
 - **Zero-Copy Parsing**: Messages are borrowed views (`&'a [u8]`) over network datagrams. 
 - **Lazy Delta Decoding**: CoAP options use an iterator (`OptionsIter<'a>`) that decodes delta values on-demand with zero allocations.
-- **Sans-I/O Architecture**: Protocol state machine decoupled from network sockets and timers, enabling seamless integration into Python `asyncio` (`PyO3`) and Node.js `node:dgram` (`napi-rs`) without threading overhead.
-- **5-Gate Formal Verification**: Continuous validation against RFC test vectors, property fuzzing, Wireshark dissectors, ETSI plugtests, and live `aiocoap` interoperability.
+- **Sans-I/O Architecture**: Protocol state machine decoupled from network sockets and timers, so bindings can bring their own I/O.
+- **Five test gates in CI**: RFC test vectors, property fuzzing, Wireshark dissectors, ETSI plugtests, and live `aiocoap` interoperability.
 
 ---
 
