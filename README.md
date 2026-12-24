@@ -1,12 +1,35 @@
 # coap-verified
 
-Strict CoAP ([RFC 7252](https://www.rfc-editor.org/rfc/rfc7252)) for devices, servers and
-serverless functions. One Rust core, with packages for TypeScript and Python.
-
 [![CI](https://github.com/adarrshpaul/coap-verified/actions/workflows/ci.yml/badge.svg)](https://github.com/adarrshpaul/coap-verified/actions/workflows/ci.yml)
+[![Mutation testing](https://github.com/adarrshpaul/coap-verified/actions/workflows/mutation.yml/badge.svg)](https://github.com/adarrshpaul/coap-verified/actions/workflows/mutation.yml)
 
-Write a CoAP handler one time. Run it on UDP, AWS Lambda, Google Cloud Run, Azure Functions or
-Cloudflare Workers.
+CoAP is the small UDP cousin of HTTP that sensors, locks and meters speak. This is a Rust implementation with packages
+for TypeScript and Python, so you can write a handler once and run it on a microcontroller, a server, AWS Lambda, Google
+Cloud Run, Azure Functions or Cloudflare Workers.
+
+[![The demo: a recorded "unlock" is replayed against a simulated door lock](docs/images/demo.png)](demo)
+
+The [demo](demo) puts you between a phone and a door lock. Record an "unlock", replay it, then switch on encryption and
+watch the same attack fail.
+
+## Try it
+
+You need [Rust](https://rustup.rs). Start a server:
+
+```bash
+cargo run --example udp_server
+```
+
+Then ask it for something from another terminal:
+
+```bash
+cargo run --example client -- 127.0.0.1:5683 get temperature
+```
+
+It answers `2.05 Content` and `22.3 C`. For the full setup with DTLS, a gateway and a function on your own computer, run
+`deploy/local/try.sh`.
+
+## A handler
 
 ```ts
 import { CoapApp } from 'coap-verified';
@@ -29,59 +52,54 @@ def read(req):
 handler = app.lambda_handler
 ```
 
-> **Status: 0.2, not published to crates.io, npm or PyPI yet.** Build from source (below).
-> "Verified" means that judges outside this project check it: libcoap reads the same bytes as our parser, the
-> Kani model checker proves 7 properties, and independent clients use it over a bad network.
-> [**Evidence**](docs/EVIDENCE.md) has the results, the faults that they found, and what is still open. It is not a
-> certificate, and no independent person has reviewed the code yet.
+## What "verified" means here, and what it doesn't
 
-## Tests that try to break it
+Programs that we didn't write check this code. libcoap reads the same random bytes as our parser, the Kani model checker
+proves 7 properties, Eclipse Californium runs its 46 ETSI tests, and clients such as aiocoap, lakers and Mbed TLS talk to
+our servers. Everything runs on GitHub, where you can read the logs.
 
-[![Mutation testing](https://github.com/adarrshpaul/coap-verified/actions/workflows/mutation.yml/badge.svg)](https://github.com/adarrshpaul/coap-verified/actions/workflows/mutation.yml)
-
-All of these run on GitHub, so you can read the logs and do not have to trust us:
-
-- **Fuzzing:** libcoap and our parser read the same random bytes. Nine targets, each with and without debug checks. One of
-  them gets behind the encryption, where random bytes never come.
-- **Proofs:** Kani checks 7 properties for all inputs of a limited size.
-- **A second, simple server:** random conversations must give the same result on both.
-- **Bad networks:** loss, restarts, new addresses, and 120 simulated days with crashes and damaged memory.
-- **Other programs:** aiocoap, libcoap, lakers, Mbed TLS, Wireshark and the 46 ETSI tests of Eclipse Californium.
-- **Other processors:** emulated big-endian and 32-bit.
-- **Mutation testing:** each week we break the code on purpose and look if a test notices.
-
-| When | What runs | Where |
-|---|---|---|
-| Before a commit, about a minute | format, lint, all Rust tests with fewer random cases | your computer: `scripts/check.sh` |
-| Each pull request | everything above, with a short fuzz run | [GitHub](.github/workflows/ci.yml) |
-| Each night | 9 fuzz targets for 25 minutes in each of 2 modes, 1.2 million random conversations, as many networks and 120,000 simulated clusters | [GitHub](.github/workflows/nightly.yml) |
-| Each Sunday | mutation testing of all lines | [GitHub](.github/workflows/mutation.yml) |
-
-`scripts/check.sh clean` deletes the build output.
+It is **not** formally verified as a whole. The proofs cover parsing of short messages, number encoding and the OSCORE
+replay window; [the evidence page](docs/EVIDENCE.md#what-the-proofs-cover) says exactly which inputs. No independent
+expert has reviewed the code, it hasn't run in a real cloud account, and we know of nobody who uses it in production.
+Version 0.2 isn't on crates.io, npm or PyPI yet, so you build it from source.
 
 **We found and repaired many faults in our own code this way.** [All 33 entries](docs/EVIDENCE.md#what-the-judges-found)
-say what was wrong and what found it, including the serious ones: a replayed "unlock" that worked after a power loss, and
-a flood that made a command run two times. [What is still open](docs/EVIDENCE.md#still-open) is there too.
+say what was wrong and what found it. Some were serious: a recorded "unlock" worked again after a power loss, and a flood
+of messages could make a command run twice.
 
-## How it works on serverless platforms
+### Kinds of faults we test for
 
-Lambda, Cloud Run and Azure Functions do not accept UDP from devices. A small gateway does
-the UDP work and calls your function over HTTPS. It also works for Workers:
+Published faults in CoAP software told us where to look. If you maintain a CoAP library, the packets in
+[`vectors`](vectors) may save you time; they're plain CSV.
 
-```text
-device ──CoAPs/UDP─▶ coap-gateway ──HTTPS POST──▶ your function
-                     deduplication                one CoAP message in,
-                     acknowledgements             one CoAP message out
-                     retransmission               no state
-                     block-wise transfer
-                     DTLS, device identity
+| Fault | What stops it here | Where to check |
+|---|---|---|
+| An option number overflows and becomes a different option | Checked sums, proven for all inputs of the parser step | [`proofs.rs`](src/proofs.rs) |
+| One damaged packet ends the requests of other devices | A parse error touches no state | [`attacks.rs`](tests/attacks.rs) |
+| Blocks of two uploads mix into a new command | Uploads are kept apart by Request-Tag | [`attacks.rs`](tests/attacks.rs) |
+| A small request with a false address sends a large answer to a victim | Small answers until the client proves its address (Echo) | [`attacks.rs`](tests/attacks.rs) |
+| A restart makes the encryption use a number twice | Numbers are reserved in storage before use | [`simulation.rs`](tests/simulation.rs) |
+| Two servers run the same command | A claim in the shared store before the handler runs | [`cluster.rs`](tests/cluster.rs) |
+
+[The security page](docs/SECURITY.md) has the full list, including the attacks that **still work**.
+
+## How it fits together
+
+```mermaid
+flowchart LR
+  D[Device] -- "CoAP over DTLS, UDP" --> G[coap-gateway]
+  G -- "HTTPS, one CoAP message" --> F["Your function<br/>Lambda, Cloud Run, Azure, Workers"]
+  D -- "CoAP with OSCORE, UDP" --> W["Cloudflare Worker<br/>(beta)"]
+  W --> O["Durable Object<br/>one for each device"]
 ```
 
-The gateway keeps its state in memory. If you run more than one, they send packets to each other, so a device with
-Connection IDs keeps its session when its address changes. Other devices need a load balancer with source-address affinity.
+Lambda, Cloud Run and Azure Functions don't accept UDP. The gateway does that part: encryption, duplicates,
+acknowledgements, retransmission and large bodies. Your function gets one CoAP message in an HTTPS POST and returns one.
+Workers can receive UDP themselves, and that's what we recommend if you want no servers at all.
+[Which cloud to choose](docs/CLOUD.md) explains why, and lists what we haven't built.
 
-**[Which cloud to choose](docs/CLOUD.md):** for UDP without servers we recommend Cloudflare Workers with one Durable Object
-for each device. For AWS, Azure and Google Cloud, use the gateway. The page also lists what we did not build.
+[`deploy`](deploy) has an OpenTofu module each for AWS, Google Cloud and Azure, and a Worker for Cloudflare. If you try one
+in a real account, [please send the result](docs/CLOUD.md), good or bad.
 
 | Platform | TypeScript | Python | Checked with |
 |---|---|---|---|
@@ -124,21 +142,6 @@ await server.notify('/door');
 ```
 
 In Python: `@app.get("/door", obs=True)`, `server = await app.serve_udp()` and `await server.notify("/door")`.
-
-### Try it on your computer
-
-[`demo`](demo) is a page in which you attack a door lock: lose, replay and change real CoAP packets.
-
-This starts a function and an encrypted gateway, and prints a `coap-client` command to call it:
-
-```bash
-deploy/local/try.sh
-```
-
-### Deploy it
-
-[`deploy`](deploy) has one OpenTofu module each for AWS, Google Cloud and Azure, and a Worker for
-Cloudflare. You choose the cloud of the gateway and the cloud of each function separately.
 
 ### The gateway
 
@@ -218,59 +221,27 @@ App(token=token, authorize=lambda r: r.method == "GET" or r.identity == "admin")
 
 ## Which RFCs work
 
-[**RFC coverage**](docs/RFC-COVERAGE.md) lists each CoAP RFC with its status. The largest gaps are proxying,
-CoAP over TCP connections, DTLS 1.3 and key distribution for groups. The client and end-to-end encryption are in Rust only.
+[RFC coverage](docs/RFC-COVERAGE.md) lists each CoAP RFC with its status. The largest gaps are proxying, CoAP over TCP
+connections, DTLS 1.3 and key distribution for groups. If you need these today, look at
+[aiocoap](https://github.com/chrysn/aiocoap), [libcoap](https://libcoap.net) and
+[coap-rs](https://github.com/Covertness/coap-rs).
 
-If you need these today, look at [aiocoap](https://github.com/chrysn/aiocoap),
-[libcoap](https://libcoap.net) and [coap-rs](https://github.com/Covertness/coap-rs).
+## More to read
 
-## Tests
+- [Evidence](docs/EVIDENCE.md): who checks the code, what they found, what's still open
+- [Security](docs/SECURITY.md): attacks, results, and how to report a fault
+- [Tests](docs/TESTS.md): every test suite, when it runs and how to run it
+- [Checklist](docs/CHECKLIST.md) of 22 properties, and [the rules of RFC 7252](docs/RFC7252-RULES.md) one by one
+- [Contributing](CONTRIBUTING.md) and [changes](CHANGELOG.md)
 
-Start with [the evidence that does not depend on us](docs/EVIDENCE.md),
-[the checklist with 22 properties](docs/CHECKLIST.md) and [the rules of RFC 7252](docs/RFC7252-RULES.md). The full list:
+## Who makes this
 
-| What | Where |
-|---|---|
-| RFC examples, and messages that version 0.1 handled wrongly | [`rfc7252_unit_tests`](tests/rfc7252_unit_tests.rs), [`parser_regressions`](tests/parser_regressions.rs) |
-| Random and damaged messages, compared field by field with the `coap-lite` parser | [`codec_properties`](tests/codec_properties.rs) |
-| Server side of 28 scenarios from the ETSI CoAP#4 list, our own reading | [`etsi_scenarios`](tests/etsi_scenarios.rs) |
-| Simulated networks with 25% loss, duplicates and reordering: a request never runs two times | [`network_scenarios`](tests/network_scenarios.rs) |
-| 29 attacks with well-formed messages | [`attacks`](tests/attacks.rs) |
-| Our parser and libcoap with the same random bytes; random sequences for the server and the client | [`fuzz`](fuzz) |
-| Proofs for all inputs of a limited size | [`proofs.rs`](src/proofs.rs) |
-| The heap during 8 attacks | [`memory_limits`](tests/memory_limits.rs) |
-| aiocoap clients over a network that loses 15% of the packets | [`chaos.py`](tests/interop/chaos.py) |
-| A simple server as the reference, random networks with small limits, simulated months with crashes | [`model`](tests/model.rs), [`scenarios`](tests/scenarios.rs), [`simulation`](tests/simulation.rs) |
-| Both of our servers send the same bytes in random conversations | [`fixed`](tests/fixed.rs) |
-| Clock jumps, largest block numbers, wrong UTF-8 | [`pockets`](tests/pockets.rs) |
-| Floods, limits, bad uploads, expiry | [`network_scenarios`](tests/network_scenarios.rs), [`server_rules`](tests/server_rules.rs) |
-| The independent aiocoap client against seven server setups | [`tests/interop`](tests/interop) |
-| The independent libcoap client with DTLS: wrong keys, false certificates, removed devices, loss, floods, shutdown | [`secure.py`](tests/interop/secure.py) |
-| DTLS attacks: false addresses, replay, damaged records, handshake floods | [`dtls.rs`](gateway/src/dtls.rs) |
-| Cloud modules with mock APIs, and each function package as its platform calls it | [`deploy`](deploy) |
-| Exact limits and rare paths that mutation testing showed were unguarded, and a recount of all memory counters after each random step | [`precise_rules`](tests/precise_rules.rs), [`endpoint_audit`](src/endpoint_audit.rs) |
-| OSCORE test vectors of RFC 8613, replay, and every single-bit change of a message | [`oscore`](tests/oscore.rs) |
-| OSCORE, Observe, Echo and our client with aiocoap and libcoap | [`oscore.py`](tests/interop/oscore.py) |
-| Our option, code and Content-Format tables against the IANA registries | [`registry`](tests/registry.rs) |
-| Each claim of the demo page | [`claims.rs`](demo/tests/claims.rs) |
-| EDHOC with lakers and aiocoap, Q-Block with libcoap, groups with aiocoap | [`edhoc.py`](tests/interop/edhoc.py), [`qblock.py`](tests/interop/qblock.py), [`group.py`](tests/interop/group.py) |
-| DTLS Connection IDs with Mbed TLS | [`cid.py`](tests/interop/cid.py) |
-| The 46 ETSI tests of the Eclipse Californium checker | [`etsi.py`](tests/interop/etsi.py) |
-| Wireshark's dissector reads our messages (CI) | [`check_tshark.sh`](scripts/check_tshark.sh) |
+[Adarrsh Paul](https://github.com/adarrshpaul) started coap-verified and directs it: the goals, which RFCs and clouds to
+support, and the standard of proof. Several rounds of testing exist because Adarrsh rejected the results as too weak, and
+those rounds found most of the faults on the evidence page.
 
-```bash
-cargo test --features group
-```
-
-Packages (needs Node 20 or later, `wasm-pack` and `maturin`):
-
-```bash
-cd bindings/typescript && npm ci && npm run build && npm test
-```
-
-```bash
-pip install ./bindings/python pytest && pytest bindings/python/tests
-```
+Claude, an AI model by Anthropic, wrote much of the code and tests under that direction. We say so because you should
+know it before you trust the code, and because it's the reason for so many outside checks.
 
 ## License
 
