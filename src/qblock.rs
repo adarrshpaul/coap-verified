@@ -446,7 +446,7 @@ impl<P: Ord + Clone + Hash> QServer<P> {
     }
 
     /// Adds one Q-Block1 block. `Ok` has the complete body.
-    #[allow(clippy::result_large_err)] // It is the result of `receive`.
+    #[expect(clippy::result_large_err, reason = "it is the result of `receive`")]
     fn block(
         &mut self,
         peer: &P,

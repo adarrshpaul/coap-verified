@@ -10,7 +10,7 @@ pub(crate) fn echo_value<P: Hash + ?Sized>(secret: &[u8; 16], peer: &P, period: 
         u64::from_le_bytes(w)
     };
     // The replacement in `std` has no keys, and this crate has no dependencies.
-    #[allow(deprecated)]
+    #[expect(deprecated, reason = "the only SipHash in `core`")]
     let mut h = core::hash::SipHasher::new_with_keys(word(0), word(8));
     peer.hash(&mut h);
     period.hash(&mut h);

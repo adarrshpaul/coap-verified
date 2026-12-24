@@ -1,0 +1,17 @@
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directories: ["/", "/fuzz"]
+    schedule: { interval: weekly }
+    groups:
+      cargo: { patterns: ["*"], update-types: [minor, patch] }
+  - package-ecosystem: npm
+    directories: ["/bindings/typescript", "/deploy/function", "/examples/typescript"]
+    schedule: { interval: weekly }
+    groups:
+      npm: { patterns: ["*"], update-types: [minor, patch] }
+  - package-ecosystem: github-actions
+    directories: ["/"]
+    schedule: { interval: weekly }
+    groups:
+      github: { patterns: ["*"], update-types: [minor, patch] }

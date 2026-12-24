@@ -483,7 +483,7 @@ impl<
     }
 
     /// Writes the part of the answer that `block2` asks for.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments, reason = "each one is a separate input")]
     fn send(
         &self,
         head: &Head,

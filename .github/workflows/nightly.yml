@@ -30,8 +30,8 @@ jobs:
       matrix:
         part: [0, 1, 2, 3]
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - name: Simple reference server, bad networks, days with crashes
         env:
           RUNS: ${{ inputs.runs || '300000' }}
@@ -58,11 +58,11 @@ jobs:
           - group: encryption
             targets: edhoc group oscore
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - run: cargo install cargo-fuzz --version 0.13.2 --locked
       # The inputs that found something new. So each night continues where the last one stopped.
-      - uses: actions/cache/restore@v4
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: fuzz/corpus
           key: corpus-${{ matrix.group }}-${{ github.run_id }}
@@ -73,12 +73,12 @@ jobs:
           SECONDS_EACH: ${{ inputs.seconds || '1500' }}
         run: scripts/fuzz.sh "$SECONDS_EACH"
       # Also after a crash, so that the new inputs are not lost.
-      - uses: actions/cache/save@v4
+      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         if: always()
         with:
           path: fuzz/corpus
           key: corpus-${{ matrix.group }}-${{ github.run_id }}
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: failure()
         with:
           name: crashes-${{ matrix.group }}

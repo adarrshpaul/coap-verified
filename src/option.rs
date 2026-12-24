@@ -1,7 +1,7 @@
 use crate::error::{CoapError, ParseResult};
 
 /// Option numbers from the IANA CoRE Parameters registry.
-#[allow(non_snake_case)]
+#[expect(non_snake_case, reason = "it reads like an enum")]
 pub mod OptionNumber {
     pub const IF_MATCH: u16 = 1;
     pub const URI_HOST: u16 = 3;

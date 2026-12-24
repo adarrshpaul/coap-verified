@@ -4,6 +4,19 @@
 //! Serverless platforms do not accept UDP. This process does the parts that need UDP and
 //! memory: encryption, deduplication, acknowledgements, retransmission and block-wise
 //! transfer. The function gets one CoAP message in an HTTP POST body and returns one.
+#![forbid(unsafe_code)]
+// A message from the network must never stop the program.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::unreachable,
+        clippy::todo,
+        clippy::allow_attributes
+    )
+)]
 
 mod cid;
 mod cluster;

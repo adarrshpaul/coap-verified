@@ -27,7 +27,10 @@
         clippy::expect_used,
         clippy::panic,
         clippy::unreachable,
-        clippy::todo
+        clippy::todo,
+        clippy::allow_attributes,
+        clippy::print_stdout,
+        clippy::print_stderr
     )
 )]
 
