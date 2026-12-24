@@ -1,5 +1,6 @@
 #!/bin/sh
 # Runs each fuzz target at the same time, with AddressSanitizer, two times: scripts/fuzz.sh [SECONDS]
+# FUZZ_TARGETS and FUZZ_MODES select a part of the work.
 # Needs cargo-fuzz (cargo install cargo-fuzz), cmake, git and a C compiler.
 set -eu
 seconds=${1:-60}
@@ -22,12 +23,12 @@ fi
 
 # The sanitizer flags are unstable. This lets the stable compiler accept them.
 export RUSTC_BOOTSTRAP=1
-targets="parse_vs_libcoap codec endpoint client edhoc fixed qblock group"
+targets=${FUZZ_TARGETS:-parse_vs_libcoap codec endpoint client edhoc fixed qblock group oscore}
 failed=0
 
 # First with debug assertions and overflow checks. Then as users get it, without them: a check
 # that exists only in debug builds protects nobody (libcoap had this fault, CVE-2026-29013).
-for mode in checked release; do
+for mode in ${FUZZ_MODES:-checked release}; do
     flags="--features libcoap --target-dir fuzz/target/$mode"
     [ "$mode" = release ] && flags="$flags --release"
     # shellcheck disable=SC2086
@@ -37,7 +38,7 @@ for mode in checked release; do
         mkdir -p "fuzz/corpus/$target"
         # shellcheck disable=SC2086
         cargo fuzz run $flags "$target" "fuzz/corpus/$target" fuzz/seeds/messages fuzz/seeds/crashes -- \
-            -max_total_time="$seconds" -max_len=600 -print_final_stats=1 \
+            -max_total_time="$seconds" -rss_limit_mb=2048 -timeout=10 -max_len=600 -print_final_stats=1 \
             > "fuzz/target/$target-$mode.log" 2>&1 &
         pids="$pids $!"
     done
@@ -55,4 +56,13 @@ for mode in checked release; do
         fi
     done
 done
+
+# Keeps only the inputs that reach something that no other input reaches.
+if [ -n "${FUZZ_SHRINK:-}" ]; then
+    for target in $targets; do
+        # shellcheck disable=SC2086
+        cargo fuzz cmin $flags "$target" "fuzz/corpus/$target" > "fuzz/target/$target-cmin.log" 2>&1 ||
+            echo "could not shrink $target"
+    done
+fi
 exit $failed

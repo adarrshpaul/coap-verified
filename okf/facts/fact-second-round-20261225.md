@@ -19,5 +19,8 @@ status: implemented on branch claude/independent-evidence, in a pull request, no
 - Protocol limits, not repairable in the library: a command can run two times after a server crash. Without OSCORE, it can
   also run two times after an address change.
 - Decision: call these faults "faults in our own code". Do not call them zero-days in marketing text.
-- User rule (2026-12-25): run the heavy tests on GitHub, not on this Mac. Keep no large build output here.
-  `.github/workflows/mutation.yml` does the mutation test. It did not run yet.
+- User rule (2026-12-25): run the long tests on GitHub, not on this Mac. The repository is public, so the minutes are free.
+  Local: `scripts/check.sh` (44 seconds, 0.8 GB), then `scripts/check.sh clean`.
+- `cargo-mutants` leaves copies of the project in `$TMPDIR` when you stop it. They used 13 GB. `check.sh clean` deletes them.
+- Workflows: `ci.yml` (pull request), `nightly.yml` (fuzzers with a saved corpus, new seeds), `mutation.yml` (Sunday).
+- GitHub stops scheduled workflows after 60 days without a commit.

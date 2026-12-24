@@ -321,7 +321,8 @@ fn simulate(seed: u64, days: u64, start: u64) -> Count {
 fn days_with_crashes_replays_and_torn_writes() {
     let days = if cfg!(debug_assertions) { 1 } else { 10 };
     let mut total = Count::default();
-    for seed in 0..12 {
+    let first = std::env::var("SIMULATION_SEED").map_or(0, |v| v.parse().unwrap());
+    for seed in first..first + 12 {
         // Also start just before 32 bits of milliseconds overflow, after 49.7 days.
         let start = if seed % 2 == 0 {
             0
@@ -338,6 +339,11 @@ fn days_with_crashes_replays_and_torn_writes() {
         total.replays += c.replays;
     }
     println!("{} days: {total:?}", 12 * days);
+    // A simulation that never reaches the difficult cases proves nothing.
+    assert!(
+        total.crashes > 0 && total.replays > 0 && total.again > 0,
+        "{total:?}"
+    );
 }
 
 /// Each cut of a write gives the old state or the new one, never a mixture.

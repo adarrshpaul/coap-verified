@@ -52,3 +52,7 @@ required-features = ["edhoc"]
 [[example]]
 name = "group"
 required-features = ["group"]
+
+# Full debug data for each test program took several GB. Line numbers are enough.
+[profile.dev]
+debug = "line-tables-only"

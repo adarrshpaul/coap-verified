@@ -1,0 +1,86 @@
+name: Nightly search
+
+# Long searches with new random numbers each night. To repeat one failure on your computer, use the seed from the log:
+#   SCENARIO_SEED=<seed> SCENARIO_RUNS=1 cargo test --test scenarios
+on:
+  schedule:
+    - cron: "17 20 * * *"
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: Seconds for each fuzz target and mode
+        default: "1500"
+      runs:
+        description: Random conversations and networks in each part
+        default: "300000"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  random:
+    name: random conversations, part ${{ matrix.part }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [0, 1, 2, 3]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Simple reference server, bad networks, days with crashes
+        env:
+          RUNS: ${{ inputs.runs || '300000' }}
+        run: |
+          # Each night and each part gets numbers that no other one had.
+          first=$(( $(date -u +%Y%m%d) * 100000000 + ${{ matrix.part }} * 10000000 ))
+          echo "first seed: $first"
+          export MODEL_SEED=$first SCENARIO_SEED=$first SIMULATION_SEED=$first
+          export MODEL_RUNS=$RUNS SCENARIO_RUNS=$RUNS
+          cargo test --release --features oscore --test model --test scenarios --test simulation -- --nocapture
+
+  fuzz:
+    name: fuzz ${{ matrix.targets }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - group: parsers
+            targets: parse_vs_libcoap codec fixed
+          - group: exchanges
+            targets: endpoint client qblock
+          - group: encryption
+            targets: edhoc group oscore
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo install cargo-fuzz --version 0.13.2 --locked
+      # The inputs that found something new. So each night continues where the last one stopped.
+      - uses: actions/cache/restore@v4
+        with:
+          path: fuzz/corpus
+          key: corpus-${{ matrix.group }}-${{ github.run_id }}
+          restore-keys: corpus-${{ matrix.group }}-
+      - env:
+          FUZZ_TARGETS: ${{ matrix.targets }}
+          FUZZ_SHRINK: 1
+          SECONDS_EACH: ${{ inputs.seconds || '1500' }}
+        run: scripts/fuzz.sh "$SECONDS_EACH"
+      # Also after a crash, so that the new inputs are not lost.
+      - uses: actions/cache/save@v4
+        if: always()
+        with:
+          path: fuzz/corpus
+          key: corpus-${{ matrix.group }}-${{ github.run_id }}
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: crashes-${{ matrix.group }}
+          path: fuzz/artifacts
+          retention-days: 14

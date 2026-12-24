@@ -41,13 +41,23 @@ handler = app.lambda_handler
 
 All of these run on GitHub, so you can read the logs and do not have to trust us:
 
-- **Fuzzing:** libcoap and our parser read the same random bytes. Eight targets, each with and without debug checks.
+- **Fuzzing:** libcoap and our parser read the same random bytes. Nine targets, each with and without debug checks. One of
+  them gets behind the encryption, where random bytes never come.
 - **Proofs:** Kani checks 7 properties for all inputs of a limited size.
 - **A second, simple server:** random conversations must give the same result on both.
 - **Bad networks:** loss, restarts, new addresses, and 120 simulated days with crashes and damaged memory.
 - **Other programs:** aiocoap, libcoap, lakers, Mbed TLS, Wireshark and the 46 ETSI tests of Eclipse Californium.
 - **Other processors:** emulated big-endian and 32-bit.
-- **Mutation testing:** we break the code on purpose and look if a test notices.
+- **Mutation testing:** each week we break the code on purpose and look if a test notices.
+
+| When | What runs | Where |
+|---|---|---|
+| Before a commit, about a minute | format, lint, all Rust tests with fewer random cases | your computer: `scripts/check.sh` |
+| Each pull request | everything above, with a short fuzz run | [GitHub](.github/workflows/ci.yml) |
+| Each night | 9 fuzz targets for 25 minutes in each of 2 modes, and 1.2 million random conversations and as many networks | [GitHub](.github/workflows/nightly.yml) |
+| Each Sunday | mutation testing of all lines | [GitHub](.github/workflows/mutation.yml) |
+
+`scripts/check.sh clean` deletes the build output.
 
 **We found and repaired many faults in our own code this way.** [All 25 entries](docs/EVIDENCE.md#what-the-judges-found)
 say what was wrong and what found it, including the serious ones: a replayed "unlock" that worked after a power loss, and

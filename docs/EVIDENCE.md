@@ -24,8 +24,9 @@ still open.
 | Wireshark | Does its dissector accept our messages? | 68 messages of two full sessions, in CI | `scripts/check_tshark.sh` |
 | RFC 8613 and IANA | Do we give the published bytes and numbers? | Test vectors 4 to 8, and each registry entry | `cargo test --features oscore` |
 
-Measured on 2026-12-24 and 2026-12-25 on an Apple computer. CI runs these checks for each pull request. Mutation testing
-checks the changed lines there, and all lines each month. Each Monday the fuzzers run for two hours. [SECURITY.md](SECURITY.md) has the result for each kind of attack.
+Measured on 2026-12-24 and 2026-12-25 on an Apple computer. [CI](../.github/workflows/ci.yml) runs these checks for each pull request.
+[Each night](../.github/workflows/nightly.yml), the fuzzers and the random tests search for longer, with new random numbers.
+[Each Sunday](../.github/workflows/mutation.yml), mutation testing checks all lines. [SECURITY.md](SECURITY.md) has the result for each kind of attack.
 
 ## What the judges found
 

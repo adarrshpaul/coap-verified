@@ -4,12 +4,18 @@ on:
   push:
     branches: [main]
   pull_request:
-  schedule:
-    # Each Monday: the same checks, with a longer fuzz run.
-    - cron: "17 3 * * 1"
+  workflow_dispatch:
 
 permissions:
   contents: read
+
+# A new commit in a pull request stops the checks of the old one.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_INCREMENTAL: 0
 
 jobs:
   core:
@@ -33,8 +39,8 @@ jobs:
       - name: Long random conversations and networks
         run: cargo test --release --features oscore --test model --test scenarios --test simulation
         env:
-          MODEL_RUNS: ${{ github.event_name == 'schedule' && 400000 || 20000 }}
-          SCENARIO_RUNS: ${{ github.event_name == 'schedule' && 300000 || 20000 }}
+          MODEL_RUNS: 20000
+          SCENARIO_RUNS: 20000
       - name: Heap under attack
         run: cargo test --release --test memory_limits -- --nocapture
       - name: Bare metal, no allocator
@@ -82,22 +88,26 @@ jobs:
           pip install pytest uvicorn "aiocoap[ws,oscore]" ./bindings/python
           pytest bindings/python/tests
       - name: aiocoap against every server
+        if: ${{ !cancelled() }}
         run: |
           cargo build -p coap-gateway
-          cargo build --example udp_server
+          cargo build --example udp_server --example fixed_server
           npm install --prefix examples/typescript
           python tests/interop/run.py
       - run: cargo test -p coap-gateway
       - name: libcoap with DTLS against the gateway
+        if: ${{ !cancelled() }}
         run: |
           sudo apt-get update
           sudo apt-get install -y libcoap3-bin
           python tests/interop/secure.py
       - name: OSCORE, Observe and our client with aiocoap and libcoap
+        if: ${{ !cancelled() }}
         run: |
           cargo build --examples --features oscore
           python tests/interop/oscore.py
       - name: EDHOC, Group OSCORE and Q-Block with aiocoap and libcoap
+        if: ${{ !cancelled() }}
         run: |
           pip install "aiocoap[oscore]" lakers-python cbor2
           cargo build --examples --features group
@@ -111,6 +121,7 @@ jobs:
           cmake --build /tmp/libcoap/build -j 4 > /dev/null
           PATH=/tmp/libcoap/build:$PATH python tests/interop/qblock.py
       - name: DTLS connection IDs with Mbed TLS
+        if: ${{ !cancelled() }}
         run: |
           git clone -q --depth 1 --branch v3.6.8 https://github.com/Mbed-TLS/mbedtls.git /tmp/mbedtls
           git -C /tmp/mbedtls submodule update -q --init --depth 1
@@ -119,16 +130,19 @@ jobs:
             -lmbedtls -lmbedx509 -lmbedcrypto -o /tmp/cid_client
           python tests/interop/cid.py /tmp/cid_client
       - name: aiocoap over a network that loses 15% of the packets
+        if: ${{ !cancelled() }}
         run: |
           python tests/interop/chaos.py
           scripts/netem.sh python
       - name: Demo page
+        if: ${{ !cancelled() }}
         run: |
           cargo clippy -p coap-demo --all-targets -- -D warnings
           cargo test -p coap-demo
           node demo/build.mjs
       - uses: opentofu/setup-opentofu@v1
       - name: Cloud deployments, with mock cloud APIs
+        if: ${{ !cancelled() }}
         run: |
           (cd deploy/function && npm ci && npm run build && node test.mjs)
           tofu fmt -check -recursive deploy
@@ -174,7 +188,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo install cargo-fuzz --version 0.13.2 --locked
-      - run: scripts/fuzz.sh ${{ github.event_name == 'schedule' && 3600 || 120 }}
+      - run: scripts/fuzz.sh 60
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
