@@ -1,0 +1,45 @@
+#cloud-config
+write_files:
+  - path: /etc/coap/gateway.sh
+    permissions: "0644"
+    content: |
+      ${indent(6, script)}
+  - path: /etc/systemd/system/coap-gateway.service
+    content: |
+      [Unit]
+      Description=coap-gateway
+      Wants=network-online.target docker.service
+      After=network-online.target docker.service
+      [Service]
+      Environment=IMAGE=${image}
+      Environment=LISTEN=${listen}
+      Environment=DEVICES=${devices}
+      Environment=ROUTES=${routes}
+      Environment=HOME=/run/coap-docker
+      ExecStart=/bin/bash /etc/coap/gateway.sh run
+      ExecStop=/usr/bin/docker stop --time 40 coap-gateway
+      TimeoutStopSec=50
+      Restart=always
+      RestartSec=5
+      [Install]
+      WantedBy=multi-user.target
+  - path: /etc/systemd/system/coap-devices.service
+    content: |
+      [Unit]
+      Description=Read the device list again
+      [Service]
+      Type=oneshot
+      Environment=DEVICES=${devices}
+      ExecStart=/bin/bash /etc/coap/gateway.sh devices
+  - path: /etc/systemd/system/coap-devices.timer
+    content: |
+      [Unit]
+      Description=Read the device list each minute
+      [Timer]
+      OnBootSec=2min
+      OnUnitActiveSec=1min
+      [Install]
+      WantedBy=timers.target
+runcmd:
+  - systemctl daemon-reload
+  - systemctl enable --now coap-gateway.service coap-devices.timer

@@ -27,6 +27,7 @@ def gateway(udp, tcp):
         **TOKEN,
         "COAP_TARGET": f"http://127.0.0.1:{TCP[tcp]}/",
         "COAP_LISTEN": f"127.0.0.1:{UDP[udp]}",
+        "COAP_ADMIN_LISTEN": "127.0.0.1:0",
     }
     return [ROOT / "target/debug/coap-gateway"], ROOT, env
 

@@ -34,6 +34,11 @@ export class CoapRequest {
   constructor(
     raw: RawRequest,
     readonly params: Readonly<Record<string, string>>,
+    /**
+     * The device name that coap-gateway verified with DTLS. It is set only if the app has a
+     * `token`, because without a token any caller could send a false name.
+     */
+    readonly identity?: string,
   ) {
     this.method = METHODS[raw.method] as Method;
     this.segments = raw.path;
@@ -225,7 +230,7 @@ export class CoapApp {
   }
 
   /** Runs the handler for a request that the Rust core accepted. */
-  async dispatch(raw: RawRequest): Promise<CoapResponse> {
+  async dispatch(raw: RawRequest, identity?: string): Promise<CoapResponse> {
     const method = METHODS[raw.method] as Method;
     let found = false;
     for (const route of this.#routes) {
@@ -234,7 +239,7 @@ export class CoapApp {
       found = true;
       if (route.method !== method) continue;
       try {
-        return toResponse(await route.handler(new CoapRequest(raw, params)), method);
+        return toResponse(await route.handler(new CoapRequest(raw, params, identity)), method);
       } catch (error) {
         console.error(`handler for ${method} /${raw.path.join('/')} failed`, error);
         return new CoapResponse(null, { code: '5.00' });
@@ -246,12 +251,12 @@ export class CoapApp {
     return new CoapResponse(null, { code: found ? '4.05' : '4.04' });
   }
 
-  async #answer(message: Uint8Array, mode: number): Promise<Uint8Array | 'close' | undefined> {
+  async #answer(message: Uint8Array, mode: number, identity?: string): Promise<Uint8Array | 'close' | undefined> {
     const decision = core.accept(message, mode, this.recognize) as Decision;
     if (decision.kind === 'reply') return decision.bytes;
     if (decision.kind === 'close') return 'close';
     if (decision.kind === 'ignore') return undefined;
-    const r = await this.dispatch(decision);
+    const r = await this.dispatch(decision, identity);
     const id = Math.floor(Math.random() * 65536);
     return core.respond(message, mode, this.recognize, parseCode(r.code), r.options, r.payload, id);
   }
@@ -272,16 +277,17 @@ export class CoapApp {
 
   async #http(
     method: string | undefined,
-    authorization: string | null | undefined,
+    header: (name: string) => string | null | undefined,
     read: () => Uint8Array | Promise<Uint8Array | undefined>,
     env?: unknown,
   ): Promise<{ status: number; body: Uint8Array }> {
     const empty = new Uint8Array();
-    if (!this.#allowed(authorization, env)) return { status: 401, body: empty };
+    if (!this.#allowed(header('authorization'), env)) return { status: 401, body: empty };
     if (method !== 'POST') return { status: 405, body: empty };
     const message = await read();
     if (!message || message.length > MAX_HTTP_BODY) return { status: 413, body: empty };
-    const reply = await this.#answer(message, HTTP);
+    const identity = this.#token === undefined ? undefined : header('coap-identity') || undefined;
+    const reply = await this.#answer(message, HTTP, identity);
     return reply instanceof Uint8Array ? { status: 200, body: reply } : { status: 204, body: empty };
   }
 
@@ -293,7 +299,7 @@ export class CoapApp {
       return this.#upgrade(request);
     }
     const read = async () => new Uint8Array(await request.arrayBuffer());
-    const { status, body } = await this.#http(request.method, authorization, read, env);
+    const { status, body } = await this.#http(request.method, (name) => request.headers.get(name), read, env);
     return new Response(status === 200 ? (body as BodyInit) : null, { status, headers: BINARY });
   };
 
@@ -327,11 +333,11 @@ export class CoapApp {
 
   readonly lambda = async (event: LambdaEvent): Promise<LambdaResult> => {
     const headers = Object.entries(event.headers ?? {});
-    const authorization = headers.find(([k]) => k.toLowerCase() === 'authorization')?.[1];
+    const header = (name: string) => headers.find(([k]) => k.toLowerCase() === name)?.[1];
     const method = event.requestContext?.http?.method ?? event.httpMethod;
     const encoding = event.isBase64Encoded ? 'base64' : 'utf8';
     const read = () => new Uint8Array(Buffer.from(event.body ?? '', encoding));
-    const { status, body } = await this.#http(method, authorization, read);
+    const { status, body } = await this.#http(method, header, read);
     return {
       statusCode: status,
       headers: BINARY,
@@ -347,7 +353,7 @@ export class CoapApp {
     arrayBuffer(): Promise<ArrayBuffer>;
   }): Promise<{ status: number; headers: Record<string, string>; body: Uint8Array }> => {
     const read = async () => new Uint8Array(await request.arrayBuffer());
-    const reply = await this.#http(request.method, request.headers.get('authorization'), read);
+    const reply = await this.#http(request.method, (name) => request.headers.get(name), read);
     return { ...reply, headers: BINARY };
   };
 
@@ -355,7 +361,7 @@ export class CoapApp {
   readonly node = async (
     request: AsyncIterable<Uint8Array> & {
       method?: string | undefined;
-      headers: { authorization?: string | undefined };
+      headers: Record<string, string | string[] | undefined>;
       rawBody?: Uint8Array;
     },
     response: {
@@ -375,9 +381,13 @@ export class CoapApp {
       }
       return new Uint8Array(Buffer.concat(chunks));
     };
+    const header = (name: string) => {
+      const value = request.headers[name];
+      return typeof value === 'string' ? value : undefined;
+    };
     let reply: { status: number; body: Uint8Array };
     try {
-      reply = await this.#http(request.method, request.headers.authorization, read);
+      reply = await this.#http(request.method, header, read);
     } catch (error) {
       console.error('HTTP request failed', error);
       reply = { status: 400, body: new Uint8Array() };

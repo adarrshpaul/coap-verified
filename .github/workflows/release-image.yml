@@ -1,0 +1,38 @@
+name: Release image
+
+# Pushing a tag such as gateway-v0.3.0 builds the image for Intel and Arm and puts it on GHCR.
+on:
+  push:
+    tags: ["gateway-v*"]
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  IMAGE: ghcr.io/${{ github.repository_owner }}/coap-gateway
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - { runner: ubuntu-latest, arch: amd64 }
+          - { runner: ubuntu-24.04-arm, arch: arm64 }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+      - run: |
+          tag="$IMAGE:${GITHUB_REF_NAME#gateway-v}-${{ matrix.arch }}"
+          docker build -f gateway/Dockerfile -t "$tag" .
+          docker push "$tag"
+
+  manifest:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+      - run: |
+          tag="$IMAGE:${GITHUB_REF_NAME#gateway-v}"
+          docker buildx imagetools create -t "$tag" "$tag-amd64" "$tag-arm64"

@@ -1,5 +1,6 @@
-target
-.git
-.venv
+**/target
 **/node_modules
+**/.terraform
+**/.venv
+.git
 okf

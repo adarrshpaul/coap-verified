@@ -10,4 +10,6 @@ export const createApp = (token) =>
       await new Promise((resolve) => setTimeout(resolve, 3000));
       return 'done';
     })
+    // The device name that the gateway verified with DTLS.
+    .get('/me', (request) => request.identity ?? 'unknown')
     .post('/echo', (request) => request.payload);

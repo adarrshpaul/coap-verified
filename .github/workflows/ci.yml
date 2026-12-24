@@ -72,3 +72,38 @@ jobs:
           cargo build --example udp_server
           npm install --prefix examples/typescript
           python tests/interop/run.py
+      - run: cargo test -p coap-gateway
+      - name: libcoap with DTLS against the gateway
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libcoap3-bin
+          python tests/interop/secure.py
+      - uses: opentofu/setup-opentofu@v1
+      - name: Cloud deployments, with mock cloud APIs
+        run: |
+          (cd deploy/function && npm ci && npm run build && node test.mjs)
+          tofu fmt -check -recursive deploy
+          cmp deploy/aws/common.tf deploy/gcp/common.tf
+          cmp deploy/aws/common.tf deploy/azure/common.tf
+          shellcheck deploy/gcp/gateway.sh deploy/local/try.sh
+          bash deploy/gcp/tests/gateway_test.sh
+          for cloud in aws gcp azure; do
+            (cd deploy/$cloud && tofu init -input=false && tofu validate && tofu test)
+          done
+
+  image:
+    name: container image
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -f gateway/Dockerfile -t coap-gateway .
+      - name: The image starts and stops
+        run: |
+          trap 'docker logs gateway' EXIT
+          docker run -d --name gateway --read-only --cap-drop ALL -p 9090:9090 \
+            -e COAP_TARGET=https://function.example -e COAP_TOKEN=x -e COAPS_LISTEN=0.0.0.0:5684 \
+            -e COAP_ADMIN_LISTEN=0.0.0.0:9090 \
+            -e COAP_DEVICES='{"sensor-1":"00112233445566778899aabbccddeeff"}' coap-gateway
+          curl -sSf --retry 10 --retry-all-errors --retry-delay 1 http://127.0.0.1:9090/readyz
+          docker stop gateway
+          test "$(docker inspect -f '{{.State.ExitCode}}' gateway)" = 0

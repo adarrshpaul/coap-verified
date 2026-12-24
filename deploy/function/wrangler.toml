@@ -1,0 +1,4 @@
+# npx wrangler deploy, then: npx wrangler secret put COAP_TOKEN
+name = "coap-function"
+main = "cloudflare.mjs"
+compatibility_date = "2026-01-01"
