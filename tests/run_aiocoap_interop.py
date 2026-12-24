@@ -4,7 +4,7 @@ import sys
 import time
 from aiocoap import *
 
-async def run_interop_client(port=56883):
+async def run_interop_client(port=5683):
     context = await Context.create_client_context()
     uri = f"coap://127.0.0.1:{port}/temperature"
     print(f"[Python aiocoap] Sending GET to {uri}...")
@@ -23,5 +23,5 @@ async def run_interop_client(port=56883):
         return 1
 
 if __name__ == "__main__":
-    port = int(sys.argv[1]) if len(sys.argv) > 1 else 56883
+    port = int(sys.argv[1]) if len(sys.argv) > 1 else 5683
     sys.exit(asyncio.run(run_interop_client(port)))

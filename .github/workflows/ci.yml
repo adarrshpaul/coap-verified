@@ -43,7 +43,8 @@ jobs:
 
       - name: Gate 5 - Live aiocoap Interoperability
         run: |
-          cargo run --bin interop_server --features tokio &
+          cargo build --bin interop_server --features tokio
+          ./target/debug/interop_server &
           SERVER_PID=$!
           sleep 1
           python3 tests/run_aiocoap_interop.py
