@@ -34,7 +34,7 @@ impl fmt::Display for CoapError {
         match self {
             Self::UnexpectedEof => f.write_str("message ends too early"),
             Self::InvalidVersion(v) => write!(f, "unsupported CoAP version {v}"),
-            Self::InvalidTokenLength(n) => write!(f, "token length {n} is above 8"),
+            Self::InvalidTokenLength(n) => write!(f, "token length {n} is not valid"),
             Self::EmptyPayloadWithMarker => f.write_str("payload marker without a payload"),
             Self::DeltaReserved15 => f.write_str("reserved option delta 15"),
             Self::LengthReserved15 => f.write_str("reserved option length 15"),

@@ -60,7 +60,8 @@ impl Server {
             Event::Send(b) => Some(Message::parse(&b).unwrap()),
             Event::Request(id, r) => {
                 self.calls += 1;
-                let (_, b) = self.endpoint.complete(id, &handle(&r), now).unwrap();
+                // None: the client does not want this response (RFC 7967).
+                let (_, b) = self.endpoint.complete(id, &handle(&r), now)?;
                 Some(Message::parse(&b).unwrap())
             }
         }

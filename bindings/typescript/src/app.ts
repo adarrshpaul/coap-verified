@@ -2,6 +2,7 @@ import * as core from '#wasm';
 import { ContentFormat, parseCode, uint, type Method, type Option } from './message.js';
 
 const METHODS = ['', 'GET', 'POST', 'PUT', 'DELETE', 'FETCH', 'PATCH', 'IPATCH'] as const;
+const OBSERVE = 6;
 const CONTENT_FORMAT = 12;
 const MAX_HTTP_BODY = 2 * 1024 * 1024;
 const HTTP = 1;
@@ -101,11 +102,14 @@ export class CoapResponse {
 export type Result = CoapResponse | string | Uint8Array | object | null | undefined | void;
 export type Handler = (request: CoapRequest) => Result | Promise<Result>;
 
+/** Link attributes (RFC 6690). `true` gives an attribute without a value, such as `obs`. */
+export type Attributes = Record<string, string | true>;
+
 interface Route {
   method: Method;
   pattern: string[];
   handler: Handler;
-  attributes: Record<string, string>;
+  attributes: Attributes;
 }
 
 export interface CoapAppOptions {
@@ -191,26 +195,30 @@ export class CoapApp {
     this.recognize = Uint16Array.from(options.recognize ?? []);
   }
 
-  /** `attributes`, such as `{ rt: 'temperature' }`, go to `/.well-known/core`. */
-  route(method: Method, path: string, handler: Handler, attributes: Record<string, string> = {}): this {
+  /**
+   * `attributes`, such as `{ rt: 'temperature' }`, go to `/.well-known/core`.
+   * With `{ obs: true }`, clients of `serveUdp` can observe the resource: call
+   * `server.notify(path)` when it changes.
+   */
+  route(method: Method, path: string, handler: Handler, attributes: Attributes = {}): this {
     const pattern = path.split('/').filter(Boolean);
     this.#routes.push({ method, pattern, handler, attributes });
     return this;
   }
 
-  get(path: string, handler: Handler, attributes?: Record<string, string>): this {
+  get(path: string, handler: Handler, attributes?: Attributes): this {
     return this.route('GET', path, handler, attributes);
   }
 
-  post(path: string, handler: Handler, attributes?: Record<string, string>): this {
+  post(path: string, handler: Handler, attributes?: Attributes): this {
     return this.route('POST', path, handler, attributes);
   }
 
-  put(path: string, handler: Handler, attributes?: Record<string, string>): this {
+  put(path: string, handler: Handler, attributes?: Attributes): this {
     return this.route('PUT', path, handler, attributes);
   }
 
-  delete(path: string, handler: Handler, attributes?: Record<string, string>): this {
+  delete(path: string, handler: Handler, attributes?: Attributes): this {
     return this.route('DELETE', path, handler, attributes);
   }
 
@@ -220,8 +228,8 @@ export class CoapApp {
       if (pattern.some((s) => s.startsWith(':'))) continue;
       const path = `/${pattern.join('/')}`;
       const text = Object.entries(attributes)
-        .filter(([, v]) => !/["\\]/.test(v))
-        .map(([k, v]) => `;${k}="${v}"`)
+        .filter(([, v]) => v === true || !/["\\]/.test(v))
+        .map(([k, v]) => (v === true ? `;${k}` : `;${k}="${v}"`))
         .join('');
       links.set(path, (links.get(path) ?? '') + text);
     }
@@ -230,7 +238,7 @@ export class CoapApp {
   }
 
   /** Runs the handler for a request that the Rust core accepted. */
-  async dispatch(raw: RawRequest, identity?: string): Promise<CoapResponse> {
+  async dispatch(raw: RawRequest, identity?: string, canObserve = false): Promise<CoapResponse> {
     const method = METHODS[raw.method] as Method;
     let found = false;
     for (const route of this.#routes) {
@@ -239,7 +247,10 @@ export class CoapApp {
       found = true;
       if (route.method !== method) continue;
       try {
-        return toResponse(await route.handler(new CoapRequest(raw, params, identity)), method);
+        const r = toResponse(await route.handler(new CoapRequest(raw, params, identity)), method);
+        // The core writes the number, and drops the option if the client did not ask for it.
+        const observe = canObserve && route.attributes.obs === true && r.code.startsWith('2');
+        return observe ? new CoapResponse(r.payload, { code: r.code, options: [...r.options, [OBSERVE, uint(0)]] }) : r;
       } catch (error) {
         console.error(`handler for ${method} /${raw.path.join('/')} failed`, error);
         return new CoapResponse(null, { code: '5.00' });
@@ -258,7 +269,9 @@ export class CoapApp {
     if (decision.kind === 'ignore') return undefined;
     const r = await this.dispatch(decision, identity);
     const id = Math.floor(Math.random() * 65536);
-    return core.respond(message, mode, this.recognize, parseCode(r.code), r.options, r.payload, id);
+    const reply = core.respond(message, mode, this.recognize, parseCode(r.code), r.options, r.payload, id);
+    // Empty: the client asked for no response (RFC 7967).
+    return reply.length > 0 ? reply : undefined;
   }
 
   /**

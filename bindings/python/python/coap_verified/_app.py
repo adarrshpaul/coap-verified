@@ -19,6 +19,7 @@ log = logging.getLogger("coap_verified")
 
 Option = Tuple[int, bytes]
 METHODS = {1: "GET", 2: "POST", 3: "PUT", 4: "DELETE", 5: "FETCH", 6: "PATCH", 7: "IPATCH"}
+OBSERVE = 6
 CONTENT_FORMAT = 12
 MAX_HTTP_BODY = 2 * 1024 * 1024
 
@@ -101,7 +102,7 @@ class _Route:
     method: str
     pattern: Tuple[str, ...]
     handler: Handler
-    attributes: Dict[str, str]
+    attributes: Dict[str, Union[str, bool]]
 
     def match(self, segments: Tuple[str, ...]) -> Optional[Dict[str, str]]:
         if len(segments) != len(self.pattern):
@@ -149,8 +150,12 @@ class App:
 
     # Routes
 
-    def route(self, method: str, path: str, **attributes: str) -> Callable[[Handler], Handler]:
-        """Adds a handler. ``attributes`` such as ``rt="temperature"`` go to /.well-known/core."""
+    def route(self, method: str, path: str, **attributes: Union[str, bool]) -> Callable[[Handler], Handler]:
+        """Adds a handler. ``attributes`` such as ``rt="temperature"`` go to /.well-known/core.
+
+        With ``obs=True``, clients of ``serve_udp`` can observe the resource: call
+        ``server.notify(path)`` when it changes.
+        """
         if method not in METHODS.values():
             raise ValueError(f"unknown method {method!r}")
         pattern = tuple(path.strip("/").split("/")) if path.strip("/") else ()
@@ -161,16 +166,16 @@ class App:
 
         return add
 
-    def get(self, path: str, **attributes: str) -> Callable[[Handler], Handler]:
+    def get(self, path: str, **attributes: Union[str, bool]) -> Callable[[Handler], Handler]:
         return self.route("GET", path, **attributes)
 
-    def post(self, path: str, **attributes: str) -> Callable[[Handler], Handler]:
+    def post(self, path: str, **attributes: Union[str, bool]) -> Callable[[Handler], Handler]:
         return self.route("POST", path, **attributes)
 
-    def put(self, path: str, **attributes: str) -> Callable[[Handler], Handler]:
+    def put(self, path: str, **attributes: Union[str, bool]) -> Callable[[Handler], Handler]:
         return self.route("PUT", path, **attributes)
 
-    def delete(self, path: str, **attributes: str) -> Callable[[Handler], Handler]:
+    def delete(self, path: str, **attributes: Union[str, bool]) -> Callable[[Handler], Handler]:
         return self.route("DELETE", path, **attributes)
 
     def _links(self) -> Response:
@@ -180,14 +185,19 @@ class App:
                 continue
             path = "/" + "/".join(r.pattern)
             text = "".join(
-                f';{k}="{v}"' for k, v in r.attributes.items() if '"' not in v and "\\" not in v
+                f";{k}" if v is True else f';{k}="{v}"'
+                for k, v in r.attributes.items()
+                if v is True or (isinstance(v, str) and '"' not in v and "\\" not in v)
             )
             links[path] = links.get(path, "") + text
         body = ",".join(f"<{path}>{text}" for path, text in links.items())
         return Response(body.encode(), content_format=ContentFormat.LINK_FORMAT)
 
     async def _dispatch(
-        self, raw: _core.RawRequest, identity: Optional[str] = None
+        self,
+        raw: _core.RawRequest,
+        identity: Optional[str] = None,
+        can_observe: bool = False,
     ) -> Tuple[int, List[Option], bytes]:
         detail, path, query, options, payload = raw
         method = METHODS[detail]
@@ -211,7 +221,11 @@ class App:
                     result = await asyncio.to_thread(route.handler, request)
                     if inspect.isawaitable(result):
                         result = await result
-                return _to_response(result, method)._raw()
+                code, out, body = _to_response(result, method)._raw()
+                if can_observe and route.attributes.get("obs") is True and code >> 5 == 2:
+                    # The core writes the number, and drops the option if nobody asked for it.
+                    out.append((OBSERVE, b""))
+                return code, out, body
             except Exception:
                 log.exception("handler for %s %s failed", method, request.path)
                 return Response(code="5.00")._raw()
@@ -233,9 +247,9 @@ class App:
             return reply if kind == "reply" else None
         code, options, payload = await self._dispatch(raw, identity)
         mid = secrets.randbelow(65536)
-        return _core.respond(
-            message, http, self._recognize, code, options, payload, mid
-        )
+        reply = _core.respond(message, http, self._recognize, code, options, payload, mid)
+        # Empty: the client asked for no response (RFC 7967).
+        return reply or None
 
     async def handle_http(
         self,
@@ -386,10 +400,22 @@ class UdpServer(asyncio.DatagramProtocol):
         self._schedule()
 
     async def _run(self, id: int, raw: _core.RawRequest) -> None:
-        code, options, payload = await self._app._dispatch(raw)
+        code, options, payload = await self._app._dispatch(raw, can_observe=True)
         sent = self._endpoint.complete(id, code, options, payload, _now())
         if sent:
             self._send(*sent)
+        self._schedule()
+
+    async def notify(self, path: str) -> None:
+        """Runs the handler again for each client that observes ``path``, and sends the new
+        state. The route must have the attribute ``obs=True``."""
+        wanted = [s for s in path.split("/") if s]
+        for id, raw in self._endpoint.observers():
+            if raw[1] == wanted:
+                code, options, payload = await self._app._dispatch(raw, can_observe=True)
+                sent = self._endpoint.notify(id, code, options, payload, _now())
+                if sent:
+                    self._send(*sent)
         self._schedule()
 
     def _send(self, peer: Tuple[str, int], data: bytes) -> None:

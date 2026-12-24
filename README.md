@@ -62,7 +62,21 @@ so use a UDP load balancer with source-address affinity if you run more than one
 Nothing in this table has run in a real cloud account yet. Complete examples:
 [TypeScript](examples/typescript), [Python](examples/python).
 
+### Push changes to clients
+
+On the UDP servers, clients can observe a resource (RFC 7641). Mark the route, then call `notify`:
+
+```ts
+app.get('/door', () => state, { obs: true });
+const server = await serveUdp(app);
+await server.notify('/door');
+```
+
+In Python: `@app.get("/door", obs=True)`, `server = await app.serve_udp()` and `await server.notify("/door")`.
+
 ### Try it on your computer
+
+[`demo`](demo) is a page in which you attack a door lock: lose, replay and change real CoAP packets.
 
 This starts a function and an encrypted gateway, and prints a `coap-client` command to call it:
 
@@ -102,15 +116,19 @@ fn answer(datagram: &[u8]) -> Option<Vec<u8>> {
 }
 ```
 
-The core has no dependencies, no `unsafe`, no sockets and no clock.
+The core has no dependencies (except with the `oscore` feature), no `unsafe`, no sockets and no clock.
 
 | Layer | Needs | Contents |
 |---|---|---|
 | `CoapPacket`, `CoapEncoder`, `stream`, `BlockValue` | `core` only | zero-copy codec for UDP, TCP and WebSockets |
 | `server` | `alloc` | stateless rules: critical options, Reset, Accept, Block2 |
-| `endpoint` | `alloc` | UDP server state: deduplication, separate responses, retransmission, Block1 and Block2, memory limits |
+| `endpoint` | `alloc` | UDP server state: deduplication, separate responses, retransmission, Block1 and Block2, Observe, Echo, memory limits |
+| `client` | `alloc` | client state: retransmission, Block1 and Block2, Observe, Echo |
+| `oscore` | feature `oscore` | end-to-end encryption (RFC 8613), with the RustCrypto crates |
 
 [`examples/udp_server.rs`](examples/udp_server.rs) is a full server that uses only the standard library.
+[`examples/client.rs`](examples/client.rs) is a command-line client.
+[`examples/secure_server.rs`](examples/secure_server.rs) adds OSCORE and Observe.
 
 ## Security
 
@@ -118,16 +136,18 @@ The core has no dependencies, no `unsafe`, no sockets and no clock.
   the sender address can be false.
 - The DTLS code is OpenSSL. The part that connects it to many devices is ours. Nobody outside this
   project has reviewed it.
-- OSCORE is not implemented. The gateway decrypts the messages, so it is a trusted part of the system.
+- The gateway decrypts DTLS, so it is a trusted part of the system. OSCORE encrypts from end to end, but only the Rust
+  library has it. Save `oscore::Context::state`: a sequence number that is used twice breaks the encryption.
 - `request.identity` is empty if the app has no token, because anyone could then send a false name.
 - Give the gateway and the function the same `COAP_TOKEN`. Without it, anyone can call the function.
 - With DTLS, a false sender address gets one answer that is smaller than its request. Without DTLS it can
-  direct responses of up to 1024 bytes at a victim, because the Echo option (RFC 9175) is not implemented.
+  direct responses of up to 1024 bytes at a victim, because the gateway
+  does not use the Echo option (RFC 9175) yet. In Rust, set `Config::echo_secret`.
 
-## Not implemented
+## Which RFCs work
 
-Observe (RFC 7641), a client API, OSCORE, DTLS 1.3, DTLS Connection IDs (RFC 9146), EDHOC, Echo, multicast, proxying, Q-Block and CoAP over TCP
-connections (only the framing). A request for Observe gets one normal response, which the RFC permits.
+[**RFC coverage**](docs/RFC-COVERAGE.md) lists each CoAP RFC with its status. The largest gaps are EDHOC, multicast,
+proxying, CoAP over TCP connections, DTLS 1.3 and Connection IDs. OSCORE and the client are in Rust only.
 
 If you need these today, look at [aiocoap](https://github.com/chrysn/aiocoap),
 [libcoap](https://libcoap.net) and [coap-rs](https://github.com/Covertness/coap-rs).
@@ -145,10 +165,14 @@ If you need these today, look at [aiocoap](https://github.com/chrysn/aiocoap),
 | The independent libcoap client with DTLS: wrong keys, false certificates, removed devices, loss, floods, shutdown | [`secure.py`](tests/interop/secure.py) |
 | DTLS attacks: false addresses, replay, damaged records, handshake floods | [`dtls.rs`](gateway/src/dtls.rs) |
 | Cloud modules with mock APIs, and each function package as its platform calls it | [`deploy`](deploy) |
+| OSCORE test vectors of RFC 8613, replay, and every single-bit change of a message | [`oscore`](tests/oscore.rs) |
+| OSCORE, Observe, Echo and our client with aiocoap and libcoap | [`oscore.py`](tests/interop/oscore.py) |
+| Our option, code and Content-Format tables against the IANA registries | [`registry`](tests/registry.rs) |
+| Each claim of the demo page | [`claims.rs`](demo/tests/claims.rs) |
 | Wireshark's dissector reads our messages (CI) | [`check_tshark.sh`](scripts/check_tshark.sh) |
 
 ```bash
-cargo test
+cargo test --features oscore
 ```
 
 Packages (needs Node 20 or later, `wasm-pack` and `maturin`):

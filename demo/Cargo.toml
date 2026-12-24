@@ -1,0 +1,14 @@
+[package]
+name = "coap-demo"
+version = "0.0.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+coap-verified = { path = "..", features = ["oscore"] }
+js-sys = "0.3"
+wasm-bindgen = "0.2"

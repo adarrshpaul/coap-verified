@@ -70,6 +70,10 @@ pub struct ReplyContext {
     transport: Transport,
     token: Vec<u8>,
     accept: Option<u32>,
+    /// Response classes that the client does not want (RFC 7967).
+    pub(crate) no_response: u32,
+    /// 0 to register, 1 to cancel (RFC 7641).
+    pub(crate) observe: Option<u32>,
     pub(crate) block1: Option<BlockValue>,
     pub(crate) block2: Option<BlockValue>,
 }
@@ -177,7 +181,7 @@ impl Request {
         self.strings(N::URI_QUERY)
     }
 
-    /// The request as one datagram-format message, with no Block options.
+    /// The request as one datagram-format message, with no Block or No-Response options.
     /// The gateway uses this form for HTTP bodies.
     pub fn to_message(&self) -> Message {
         let (msg_type, mid) = match self.context.transport {
@@ -192,7 +196,10 @@ impl Request {
             options: self
                 .options
                 .iter()
-                .filter(|(n, _)| !matches!(*n, N::BLOCK1 | N::BLOCK2 | N::SIZE1))
+                .filter(|(n, _)| {
+                    let hop = [N::BLOCK1, N::BLOCK2, N::SIZE1, N::NO_RESPONSE];
+                    !hop.contains(n)
+                })
                 .cloned()
                 .collect(),
             payload: self.payload.clone(),
@@ -201,6 +208,24 @@ impl Request {
 }
 
 impl ReplyContext {
+    fn new(transport: Transport, token: &[u8]) -> Self {
+        Self {
+            transport,
+            token: token.to_vec(),
+            accept: None,
+            no_response: 0,
+            observe: None,
+            block1: None,
+            block2: None,
+        }
+    }
+
+    /// For the request inside an encrypted one: same transport and token.
+    #[cfg(feature = "oscore")]
+    pub(crate) fn inner(&self) -> Self {
+        Self::new(self.transport, &self.token)
+    }
+
     pub fn is_confirmable(&self) -> bool {
         matches!(
             self.transport,
@@ -219,6 +244,8 @@ impl ReplyContext {
     ///
     /// `message_id` is used only for a response to a Non-confirmable request. A Confirmable
     /// request gets a piggybacked acknowledgement with its own message ID.
+    ///
+    /// Send nothing if the result is empty: the client asked for that (No-Response, RFC 7967).
     pub fn reply(&self, response: &Response, policy: &Policy, message_id: u16) -> Vec<u8> {
         let (msg_type, mid) = match self.transport {
             Transport::Datagram {
@@ -237,6 +264,12 @@ impl ReplyContext {
         msg_type: Type,
         mid: u16,
     ) -> Vec<u8> {
+        if self.is_unwanted(response.code) {
+            return match (self.transport, msg_type) {
+                (Transport::Datagram { .. }, Type::Acknowledgement) => empty(msg_type, mid),
+                _ => Vec::new(),
+            };
+        }
         let shaped = self.shape(response, policy);
         self.write(&shaped, msg_type, mid).unwrap_or_else(|_| {
             // The handler gave an option that cannot be encoded.
@@ -255,8 +288,15 @@ impl ReplyContext {
         m.to_vec()
     }
 
+    /// 2.31 is a part of a block-wise upload, not a final response.
+    pub(crate) fn is_unwanted(&self, code: Code) -> bool {
+        code != Code::CONTINUE
+            && code.is_response()
+            && self.no_response & 1 << (code.class - 1) != 0
+    }
+
     /// Applies the Accept, Block1 and Block2 rules.
-    fn shape(&self, response: &Response, policy: &Policy) -> Response {
+    pub(crate) fn shape(&self, response: &Response, policy: &Policy) -> Response {
         let mut r = response.clone();
         // Block options describe this hop. A handler cannot set them.
         r.options
@@ -363,7 +403,10 @@ pub fn ws_hello() -> Vec<u8> {
 /// Applies the stateless rules to one datagram.
 pub fn accept(bytes: &[u8], policy: &Policy) -> Incoming {
     match classify(bytes, policy) {
-        Incoming::Request(request) => without_state(request, policy),
+        Incoming::Request(request) => match without_state(request) {
+            Ok(request) => Incoming::Request(request),
+            Err((context, response)) => refuse(&context, &response, policy),
+        },
         other => other,
     }
 }
@@ -395,35 +438,32 @@ pub fn accept_ws(frame: &[u8], policy: &Policy) -> Incoming {
         c if !c.is_request() => return Incoming::Ignore,
         _ => {}
     }
-    let request = check_request(
-        p.code,
-        p.token,
-        collect(p.options()),
-        p.payload,
-        Transport::WebSocket,
-        policy,
-    );
-    match request {
-        Incoming::Request(request) => without_state(request, policy),
-        other => other,
+    let context = ReplyContext::new(Transport::WebSocket, p.token);
+    let options = collect(p.options());
+    match check_request(p.code, options, p.payload, context, policy).and_then(without_state) {
+        Ok(request) => Incoming::Request(request),
+        Err((context, response)) => refuse(&context, &response, policy),
     }
 }
 
+/// A valid request, or the error response for it.
+pub(crate) type Checked = Result<Request, (ReplyContext, Response)>;
+
 /// Refuses block-wise requests that need memory of an earlier block.
-fn without_state(request: Request, policy: &Policy) -> Incoming {
+pub(crate) fn without_state(request: Request) -> Checked {
     let context = &request.context;
     let upload = context.block1.is_some_and(|b| b.more() || b.num() > 0);
     // A repeated POST could change state again, so only safe methods can continue.
     let resume = context.block2.is_some_and(|b| b.num() > 0)
         && !matches!(request.method, Code::GET | Code::FETCH);
     if !upload && !resume {
-        return Incoming::Request(request);
+        return Ok(request);
     }
     let mut context = request.context;
     context.block1 = None;
     context.block2 = None;
     let r = Response::error(Code::BAD_OPTION, "block-wise needs a stateful endpoint");
-    refuse(&context, &r, policy)
+    Err((context, r))
 }
 
 /// An error reply. A Non-confirmable request gets none, because the message ID of the
@@ -434,7 +474,10 @@ fn refuse(context: &ReplyContext, response: &Response, policy: &Policy) -> Incom
             msg_type: Type::NonConfirmable,
             ..
         } => Incoming::Ignore,
-        _ => Incoming::Reply(context.reply(response, policy, 0)),
+        _ => match context.reply(response, policy, 0) {
+            bytes if bytes.is_empty() => Incoming::Ignore,
+            bytes => Incoming::Reply(bytes),
+        },
     }
 }
 
@@ -455,17 +498,13 @@ pub(crate) fn classify(bytes: &[u8], policy: &Policy) -> Incoming {
     };
     let mid = p.message_id.0;
     match (p.msg_type, p.code.is_request()) {
-        (Type::Confirmable | Type::NonConfirmable, true) => check_request(
-            p.code,
-            p.token,
-            collect(p.options()),
-            p.payload,
-            Transport::Datagram {
-                msg_type: p.msg_type,
-                mid,
-            },
-            policy,
-        ),
+        (msg_type @ (Type::Confirmable | Type::NonConfirmable), true) => {
+            let context = ReplyContext::new(Transport::Datagram { msg_type, mid }, p.token);
+            match check_request(p.code, collect(p.options()), p.payload, context, policy) {
+                Ok(request) => Incoming::Request(request),
+                Err((context, response)) => refuse(&context, &response, policy),
+            }
+        }
         // A ping, a reserved code, or a response that nobody waits for.
         (Type::Confirmable, false) => Incoming::Reply(empty(Type::Reset, mid)),
         _ => Incoming::Ignore,
@@ -479,22 +518,19 @@ fn is_known_critical(number: u16, policy: &Policy) -> bool {
     ) || policy.recognize.contains(&number)
 }
 
-fn check_request(
+pub(crate) fn check_request(
     method: Code,
-    token: &[u8],
     options: Vec<OwnedOption>,
     payload: &[u8],
-    transport: Transport,
+    mut context: ReplyContext,
     policy: &Policy,
-) -> Incoming {
-    let mut context = ReplyContext {
-        transport,
-        token: token.to_vec(),
-        accept: None,
-        block1: None,
-        block2: None,
-    };
-    let fail = |code, text: &str| refuse(&context.clone(), &Response::error(code, text), policy);
+) -> Checked {
+    context.no_response = first(&options, N::NO_RESPONSE)
+        .filter(|v| v.len() < 2)
+        .and_then(decode_uint)
+        .unwrap_or(0);
+    let refused = context.clone();
+    let fail = |code, text: &str| Err((refused, Response::error(code, text)));
 
     if options
         .iter()
@@ -533,9 +569,10 @@ fn check_request(
         return fail(Code::BAD_REQUEST, "invalid block option");
     };
     context.accept = first(&kept, N::ACCEPT).and_then(decode_uint);
+    context.observe = first(&kept, N::OBSERVE).and_then(decode_uint);
     context.block1 = block1;
     context.block2 = block2;
-    Incoming::Request(Request {
+    Ok(Request {
         method,
         options: kept,
         payload: payload.to_vec(),

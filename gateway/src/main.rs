@@ -33,7 +33,7 @@ use target::Targets;
 
 /// A session is part of the key, so one device never sees the state of another device that
 /// had the same address before.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum Peer {
     Plain(SocketAddr),
     Secure(SocketAddr, SessionId),
