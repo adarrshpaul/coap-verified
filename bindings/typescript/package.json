@@ -39,6 +39,10 @@
       "types": "./dist/udp.d.ts",
       "default": "./dist/udp.js"
     },
+    "./workers-devices": {
+      "types": "./dist/workers-devices.d.ts",
+      "default": "./dist/workers-devices.js"
+    },
     "./workers-udp": {
       "types": "./dist/workers-udp.d.ts",
       "default": "./dist/workers-udp.js"

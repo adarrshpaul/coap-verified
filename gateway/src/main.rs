@@ -6,28 +6,31 @@
 //! transfer. The function gets one CoAP message in an HTTP POST body and returns one.
 
 mod cid;
+mod cluster;
 mod config;
 mod dtls;
 mod metrics;
+mod net;
 mod target;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
-use std::path::PathBuf;
+use std::path::Path;
 use std::sync::atomic::Ordering::Relaxed;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use coap_verified::endpoint::{Config, Endpoint, Event, ExchangeId};
-use coap_verified::server::Response;
-use coap_verified::Code;
-use tokio::net::UdpSocket;
+use coap_verified::server::{Policy, Response};
+use coap_verified::OptionNumber;
 use tokio::sync::mpsc;
 
-use config::{fail, parse_devices, DeviceSource, Devices, Settings};
+use cluster::{Cluster, Frame};
+use config::{fail, parse_devices, parse_revoked, DeviceSource, Devices, Settings};
 use dtls::{Dtls, SessionId};
 use metrics::Metrics;
+use net::{Route, UdpSocket};
 use target::Targets;
 
 /// A DTLS device is its session, not its address. So one device never sees the state of another
@@ -35,7 +38,7 @@ use target::Targets;
 /// address of the device changed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum Peer {
-    Plain(SocketAddr),
+    Plain(Route),
     Secure(SessionId),
 }
 
@@ -68,10 +71,55 @@ impl RateLimit {
 /// Time to repeat the last response one time if it was lost (RFC 7252 ACK_TIMEOUT * 1.5).
 const LINGER: Duration = Duration::from_secs(3);
 
+/// The other gateways behind the same load balancer.
+struct Neighbours {
+    socket: UdpSocket,
+    cluster: Cluster,
+    /// The newest DNS result.
+    addresses: Arc<Mutex<Vec<SocketAddr>>>,
+}
+
+impl Neighbours {
+    async fn send(&self, frame: &Frame<'_>, to: SocketAddr) {
+        match self.cluster.pack(frame) {
+            Ok(bytes) => transmit(Some(&self.socket), &bytes, to.into()).await,
+            Err(e) => eprintln!("error: cluster frame: {e}"),
+        }
+    }
+}
+
+/// Finds the gateways again and again, because an autoscaler adds and removes them.
+async fn resolve(names: Vec<String>, addresses: Arc<Mutex<Vec<SocketAddr>>>) {
+    loop {
+        let mut found = Vec::new();
+        let mut complete = true;
+        for name in &names {
+            match tokio::net::lookup_host(name).await {
+                Ok(a) => found.extend(a),
+                Err(e) => {
+                    complete = false;
+                    eprintln!("error: cluster peer {name}: {e}");
+                }
+            }
+        }
+        if let Ok(mut a) = addresses.lock() {
+            // A DNS failure must not end the cluster.
+            if !complete {
+                found.extend(a.iter());
+            }
+            found.sort_unstable();
+            found.dedup();
+            *a = found;
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
+}
+
 struct Gateway {
     plain: Option<UdpSocket>,
     secure: Option<UdpSocket>,
     dtls: Option<Dtls>,
+    neighbours: Option<Neighbours>,
     endpoint: Endpoint<Peer>,
     limit: RateLimit,
     targets: Arc<Targets>,
@@ -83,17 +131,17 @@ struct Gateway {
 }
 
 /// Waits for a datagram, or for ever if there is no socket.
-async fn receive(socket: Option<&UdpSocket>, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+async fn receive(socket: Option<&UdpSocket>, buf: &mut [u8]) -> io::Result<(usize, usize, Route)> {
     match socket {
-        Some(s) => s.recv_from(buf).await,
+        Some(s) => s.receive(buf).await,
         None => std::future::pending().await,
     }
 }
 
-async fn transmit(socket: Option<&UdpSocket>, bytes: &[u8], to: SocketAddr) {
+async fn transmit(socket: Option<&UdpSocket>, bytes: &[u8], to: Route) {
     if let Some(s) = socket {
         // The protocol repeats lost messages, so an error is not fatal.
-        if let Err(e) = s.send_to(bytes, to).await {
+        if let Err(e) = s.send(bytes, to.peer, to.local).await {
             eprintln!("error: send failed: {}", e.kind());
         }
     }
@@ -109,29 +157,63 @@ impl Gateway {
                     None => return,
                 };
                 for (to, record) in records {
-                    transmit(self.secure.as_ref(), &record, to).await;
+                    self.send_record(to, &record).await;
                 }
             }
         }
     }
 
-    fn allow(&mut self, from: SocketAddr) -> bool {
+    async fn send_record(&self, to: Route, record: &[u8]) {
+        match (to.via, &self.neighbours) {
+            (Some(gateway), Some(n)) => n.send(&Frame::ToDevice(to, record), gateway).await,
+            _ => transmit(self.secure.as_ref(), record, to).await,
+        }
+    }
+
+    /// A datagram from the internet.
+    async fn secure_datagram(&mut self, from: Route, bytes: &[u8]) {
+        if let Some(n) = &self.neighbours {
+            if let Some(owner) = n.cluster.owner(bytes) {
+                self.metrics.forwarded.fetch_add(1, Relaxed);
+                n.send(&Frame::ToOwner(from, bytes), owner).await;
+                return;
+            }
+        }
+        self.records(from, bytes).await;
+    }
+
+    /// A datagram from a different gateway. This never sends it to a third one.
+    async fn cluster_datagram(&mut self, from: SocketAddr, bytes: &[u8]) {
+        let Some(n) = &mut self.neighbours else {
+            return;
+        };
+        match n.cluster.unpack(from, bytes) {
+            Some(Frame::Hello(id)) => n.cluster.hello(id, from, Instant::now()),
+            Some(Frame::ToOwner(route, datagram)) => self.records(route, datagram).await,
+            Some(Frame::ToDevice(route, datagram)) => {
+                transmit(self.secure.as_ref(), datagram, route).await;
+            }
+            None => {}
+        }
+    }
+
+    fn allow(&mut self, from: Route) -> bool {
         self.metrics.datagrams.fetch_add(1, Relaxed);
-        let ok = self.limit.allow(from.ip(), Instant::now());
+        let ok = self.limit.allow(from.peer.ip(), Instant::now());
         if !ok {
             self.metrics.rate_limited.fetch_add(1, Relaxed);
         }
         ok
     }
 
-    async fn secure_datagram(&mut self, from: SocketAddr, bytes: &[u8]) {
+    async fn records(&mut self, from: Route, bytes: &[u8]) {
         let Some(dtls) = &mut self.dtls else { return };
         let out = dtls.receive(from, bytes, Instant::now());
         if out.handshake_failed {
             self.metrics.handshake_failures.fetch_add(1, Relaxed);
         }
         for datagram in out.datagrams {
-            transmit(self.secure.as_ref(), &datagram, from).await;
+            self.send_record(from, &datagram).await;
         }
         if let Some(id) = out.moved {
             // Somebody on the path can change the address of a record. So large answers wait
@@ -163,8 +245,7 @@ impl Gateway {
             Event::Send(reply) => self.send(peer, &reply).await,
             Event::Request(id, _) if self.draining || self.in_flight >= self.max_in_flight => {
                 self.metrics.overloaded.fetch_add(1, Relaxed);
-                self.complete(id, &Response::new(Code::SERVICE_UNAVAILABLE))
-                    .await;
+                self.complete(id, &target::busy()).await;
             }
             Event::Request(id, request) => {
                 self.in_flight += 1;
@@ -196,9 +277,17 @@ impl Gateway {
     }
 
     async fn tick(&mut self) {
+        let now = Instant::now();
+        if let Some(n) = &mut self.neighbours {
+            n.cluster.tick(now);
+            let addresses = n.addresses.lock().map(|a| a.clone()).unwrap_or_default();
+            for to in addresses {
+                n.send(&Frame::Hello(n.cluster.id()), to).await;
+            }
+        }
         let Some(dtls) = &mut self.dtls else { return };
-        for (to, bytes) in dtls.tick(Instant::now()) {
-            transmit(self.secure.as_ref(), &bytes, to).await;
+        for (to, bytes) in dtls.tick(now) {
+            self.send_record(to, &bytes).await;
         }
     }
 
@@ -209,12 +298,14 @@ impl Gateway {
         m.exchanges.store(self.endpoint.len() as u64, Relaxed);
         let sessions = self.dtls.as_ref().map_or(0, Dtls::len);
         m.sessions.store(sessions as u64, Relaxed);
+        let peers = self.neighbours.as_ref().map_or(0, |n| n.cluster.len());
+        m.cluster_peers.store(peers as u64, Relaxed);
     }
 }
 
-fn read_devices(path: &PathBuf) -> Result<Devices, String> {
+fn read<T>(path: &Path, parse: fn(&str) -> Result<T, String>) -> Result<T, String> {
     let json = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    parse_devices(&json)
+    parse(&json)
 }
 
 async fn stop_signal() -> io::Result<()> {
@@ -250,25 +341,45 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let (devices, devices_file) = match settings.devices {
         Some(DeviceSource::Fixed(d)) => (d, None),
-        Some(DeviceSource::File(path)) => {
-            (read_devices(&path).unwrap_or_else(|e| fail(&e)), Some(path))
-        }
+        Some(DeviceSource::File(path)) => (
+            read(&path, parse_devices).unwrap_or_else(|e| fail(&e)),
+            Some(path),
+        ),
         None => (Devices::new(), None),
     };
     let mut known = devices.clone();
-    let (mut plain, mut secure, mut dtls) = (None, None, None);
+    // Without the list, a refused device could connect. So this must work at the start.
+    let mut revoked: HashSet<String> = settings.revoked.as_ref().map_or_else(HashSet::new, |p| {
+        read(p, parse_revoked).unwrap_or_else(|e| fail(&e))
+    });
+    let (mut plain, mut secure, mut dtls, mut neighbours) = (None, None, None, None);
     if let Some(address) = settings.plain {
         let socket = UdpSocket::bind(address).await?;
         println!("listening for coap on {}", socket.local_addr()?);
         plain = Some(socket);
     }
     if let Some(address) = settings.secure {
-        dtls = Some(Dtls::new(
+        let mut d = Dtls::new(
             devices,
             settings.certificates.as_ref(),
             settings.max_sessions,
             settings.idle_timeout,
-        )?);
+        )?;
+        d.set_revoked(revoked.clone());
+        if let Some(c) = settings.cluster {
+            let cluster = Cluster::new(&c.key)?;
+            d.set_cid_prefix(cluster.id());
+            let socket = UdpSocket::bind(c.listen).await?;
+            println!("listening for other gateways on {}", socket.local_addr()?);
+            let addresses = Arc::new(Mutex::new(Vec::new()));
+            tokio::spawn(resolve(c.peers, addresses.clone()));
+            neighbours = Some(Neighbours {
+                socket,
+                cluster,
+                addresses,
+            });
+        }
+        dtls = Some(d);
         let socket = UdpSocket::bind(address).await?;
         println!("listening for coaps on {}", socket.local_addr()?);
         secure = Some(socket);
@@ -277,6 +388,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     metrics::serve(settings.admin, metrics.clone()).await?;
 
     let endpoint_config = Config {
+        // The function decrypts it, see `SecureApp` in the TypeScript package. An app without OSCORE
+        // refuses the option.
+        policy: Policy {
+            recognize: vec![OptionNumber::OSCORE],
+            ..Policy::default()
+        },
         max_body: settings.max_body,
         verify_addresses: settings.verify_addresses,
         ..Config::default()
@@ -288,6 +405,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         plain,
         secure,
         dtls,
+        neighbours,
         endpoint: Endpoint::new(endpoint_config, u128::from_be_bytes(secret)),
         limit: RateLimit {
             rate: settings.rate,
@@ -307,7 +425,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut last_busy = Instant::now();
     let mut second = tokio::time::interval(Duration::from_secs(1));
     let mut seconds = 0u64;
-    let (mut plain_buf, mut secure_buf) = (vec![0; 65536], vec![0; 65536]);
+    let (mut plain_buf, mut secure_buf, mut cluster_buf) =
+        (vec![0; 65536], vec![0; 65536], vec![0; 65536]);
     loop {
         let wait = gateway
             .endpoint
@@ -315,16 +434,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .map_or(1000, |at| at.saturating_sub(metrics.now()).clamp(1, 1000));
         tokio::select! {
             // Some systems report an ICMP error of an earlier send as a receive error.
-            r = receive(gateway.plain.as_ref(), &mut plain_buf) => if let Ok((len, from)) = r {
-                if gateway.allow(from) {
-                    gateway.message(Peer::Plain(from), &plain_buf[..len]).await;
+            r = receive(gateway.plain.as_ref(), &mut plain_buf) => if let Ok((len, size, from)) = r {
+                for datagram in plain_buf[..len].chunks(size) {
+                    if gateway.allow(from) {
+                        gateway.message(Peer::Plain(from), datagram).await;
+                    }
                 }
             },
-            r = receive(gateway.secure.as_ref(), &mut secure_buf) => if let Ok((len, from)) = r {
-                if gateway.allow(from) {
-                    gateway.secure_datagram(from, &secure_buf[..len]).await;
+            r = receive(gateway.secure.as_ref(), &mut secure_buf) => if let Ok((len, size, from)) = r {
+                for datagram in secure_buf[..len].chunks(size) {
+                    if gateway.allow(from) {
+                        gateway.secure_datagram(from, datagram).await;
+                    }
                 }
             },
+            r = receive(gateway.neighbours.as_ref().map(|n| &n.socket), &mut cluster_buf) => {
+                if let Ok((len, size, from)) = r {
+                    for frame in cluster_buf[..len].chunks(size) {
+                        gateway.cluster_datagram(from.peer, frame).await;
+                    }
+                }
+            }
             Some((id, response, latency)) = results.recv() => {
                 gateway.in_flight -= 1;
                 metrics.response(response.code.class, latency);
@@ -334,8 +464,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             _ = second.tick() => {
                 gateway.tick().await;
                 seconds += 1;
-                if let (Some(path), true) = (&devices_file, seconds.is_multiple_of(10)) {
-                    match read_devices(path) {
+                let is_time = seconds.is_multiple_of(2);
+                if let (Some(path), true) = (&settings.revoked, is_time) {
+                    match read(path, parse_revoked) {
+                        Ok(new) if new != revoked => {
+                            println!("revoked names changed: {}", new.len());
+                            revoked.clone_from(&new);
+                            if let Some(d) = &mut gateway.dtls {
+                                d.set_revoked(new);
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(e) => eprintln!("error: revoked names not changed: {e}"),
+                    }
+                }
+                if let (Some(path), true) = (&devices_file, is_time) {
+                    match read(path, parse_devices) {
                         Ok(new) if new != known => {
                             println!("device list changed: {} devices", new.len());
                             known.clone_from(&new);
@@ -366,10 +510,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             break;
         }
     }
-    if let Some(d) = &mut gateway.dtls {
-        for (to, bytes) in d.close() {
-            transmit(gateway.secure.as_ref(), &bytes, to).await;
-        }
+    let last = gateway.dtls.as_mut().map(Dtls::close).unwrap_or_default();
+    for (to, bytes) in last {
+        gateway.send_record(to, &bytes).await;
     }
     println!("stopped");
     Ok(())

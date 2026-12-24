@@ -15,6 +15,9 @@ export class Engine {
   readonly #endpoint: core.UdpEndpoint;
   #timer: ReturnType<typeof setTimeout> | undefined;
   #closed = false;
+  readonly #running = new Set<Promise<void>>();
+  /** Requests so far, without repetitions. */
+  requests = 0;
 
   constructor(
     app: CoapApp,
@@ -37,7 +40,10 @@ export class Engine {
       | { kind: 'ignore' };
     if (event.kind === 'reply') this.#send(peer, event.bytes);
     if (event.kind === 'request') {
-      this.#run(event).catch((error) => console.error('CoAP reply failed', error));
+      this.requests++;
+      const work = this.#run(event).catch((error) => console.error('CoAP reply failed', error));
+      this.#running.add(work);
+      work.finally(() => this.#running.delete(work));
     }
     this.#schedule();
   }
@@ -55,6 +61,11 @@ export class Engine {
       }),
     );
     this.#schedule();
+  }
+
+  /** Waits for the handlers that run now. */
+  async idle(): Promise<void> {
+    await Promise.all(this.#running);
   }
 
   close(): boolean {

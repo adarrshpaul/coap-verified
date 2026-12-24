@@ -92,6 +92,20 @@ resource "aws_security_group" "gateway" {
     to_port     = 9090
     cidr_blocks = [aws_vpc.main.cidr_block]
   }
+  ingress {
+    description = "Other gateways"
+    protocol    = "udp"
+    from_port   = 5685
+    to_port     = 5685
+    self        = true
+  }
+  egress {
+    description = "Other gateways"
+    protocol    = "udp"
+    from_port   = 5685
+    to_port     = 5685
+    self        = true
+  }
   egress {
     description = "HTTPS to functions, logs, secrets and the image registry"
     protocol    = "tcp"
@@ -115,7 +129,8 @@ resource "aws_lb_target_group" "gateway" {
   target_type          = "ip"
   vpc_id               = aws_vpc.main.id
   deregistration_delay = 30
-  # A DTLS session lives in one task, so a device must always reach the same task.
+  # A DTLS session lives in one task. Other tasks send its packets there, but only if the device uses
+  # connection IDs. So a device should reach the same task.
   stickiness {
     type    = "source_ip"
     enabled = true
@@ -141,10 +156,41 @@ resource "aws_lb_listener" "udp" {
   }
 }
 
+# The tasks find each other with this name.
+
+resource "aws_service_discovery_private_dns_namespace" "main" {
+  name = "${var.name}.internal"
+  vpc  = aws_vpc.main.id
+}
+
+resource "aws_service_discovery_service" "gateway" {
+  name = "gateway"
+  dns_config {
+    namespace_id   = aws_service_discovery_private_dns_namespace.main.id
+    routing_policy = "MULTIVALUE"
+    dns_records {
+      type = "A"
+      ttl  = 5
+    }
+  }
+}
+
 # Secrets
 
+resource "random_bytes" "cluster" {
+  length = 32
+}
+
+locals {
+  secrets = {
+    devices     = local.devices
+    routes      = local.routes
+    cluster_key = random_bytes.cluster.hex
+  }
+}
+
 resource "aws_secretsmanager_secret" "gateway" {
-  for_each                = toset(["devices", "routes"])
+  for_each                = toset(["devices", "routes", "cluster_key"])
   name_prefix             = "${var.name}-${each.key}-"
   recovery_window_in_days = 7
 }
@@ -152,7 +198,7 @@ resource "aws_secretsmanager_secret" "gateway" {
 resource "aws_secretsmanager_secret_version" "gateway" {
   for_each      = aws_secretsmanager_secret.gateway
   secret_id     = each.value.id
-  secret_string = each.key == "devices" ? local.devices : local.routes
+  secret_string = local.secrets[each.key]
 }
 
 # Gateway
@@ -220,11 +266,14 @@ resource "aws_ecs_task_definition" "gateway" {
     stopTimeout            = 40
     portMappings = [
       { containerPort = 5684, protocol = "udp" },
+      { containerPort = 5685, protocol = "udp" },
       { containerPort = 9090, protocol = "tcp" },
     ]
     environment = [
       { name = "COAPS_LISTEN", value = "0.0.0.0:5684" },
       { name = "COAP_ADMIN_LISTEN", value = "0.0.0.0:9090" },
+      { name = "COAP_CLUSTER_LISTEN", value = "0.0.0.0:5685" },
+      { name = "COAP_CLUSTER_PEERS", value = "gateway.${var.name}.internal:5685" },
     ]
     # The version is part of the reference, so a new device or route starts new tasks.
     secrets = [for key, version in aws_secretsmanager_secret_version.gateway : {
@@ -262,6 +311,9 @@ resource "aws_ecs_service" "gateway" {
     target_group_arn = aws_lb_target_group.gateway.arn
     container_name   = "gateway"
     container_port   = 5684
+  }
+  service_registries {
+    registry_arn = aws_service_discovery_service.gateway.arn
   }
   depends_on = [aws_lb_listener.udp, aws_iam_role_policy.execution]
 }
@@ -305,6 +357,42 @@ resource "aws_iam_role_policy_attachment" "function" {
   policy_arn = "arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole"
 }
 
+# One item for each device key, and one for its sequence numbers. No backups and no expiry, see var.oscore.
+resource "aws_dynamodb_table" "oscore" {
+  count        = local.oscore ? 1 : 0
+  name         = "${var.name}-oscore"
+  billing_mode = "PAY_PER_REQUEST"
+  hash_key     = "id"
+  attribute {
+    name = "id"
+    type = "S"
+  }
+}
+
+resource "aws_dynamodb_table_item" "key" {
+  for_each   = local.oscore_ids
+  table_name = aws_dynamodb_table.oscore[0].name
+  hash_key   = "id"
+  item = jsonencode({
+    id     = { S = "key-${each.value}" }
+    name   = { S = each.key }
+    secret = { S = random_bytes.oscore[each.key].hex }
+  })
+}
+
+resource "aws_iam_role_policy" "oscore" {
+  count = local.oscore ? 1 : 0
+  role  = aws_iam_role.function[0].id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect   = "Allow"
+      Action   = ["dynamodb:GetItem", "dynamodb:PutItem"]
+      Resource = aws_dynamodb_table.oscore[0].arn
+    }]
+  })
+}
+
 resource "aws_lambda_function" "coap" {
   count            = local.create_function ? 1 : 0
   function_name    = "${var.name}-function"
@@ -317,7 +405,10 @@ resource "aws_lambda_function" "coap" {
   filename         = data.archive_file.function[0].output_path
   source_code_hash = data.archive_file.function[0].output_base64sha256
   environment {
-    variables = { COAP_TOKEN = random_password.token.result }
+    variables = merge(
+      { COAP_TOKEN = random_password.token.result },
+      local.oscore ? { COAP_TABLE = aws_dynamodb_table.oscore[0].name } : {},
+    )
   }
 }
 
@@ -350,4 +441,9 @@ locals {
 
 output "endpoint" {
   value = "coaps://${aws_lb.udp.dns_name}"
+}
+
+locals {
+  # Changes when the table for OSCORE is a different one. See random_bytes.oscore.
+  oscore_store = "${var.region}/${var.name}"
 }

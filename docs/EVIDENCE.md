@@ -13,13 +13,16 @@ still open.
 | Kani, a model checker | Can any input break a rule? | 7 proofs hold | `cargo kani --features oscore` |
 | aiocoap clients | Is the server correct if the network loses 15% of the packets? | No wrong answer and no request that ran two times. In the last two runs of 180 exchanges, 359 were correct and 1 ended with a timeout | `python tests/interop/chaos.py` |
 | Eclipse Californium, the Java reference | Does our server pass the ETSI plugtests? | 46 of 46 | `python tests/interop/etsi.py` |
-| lakers, Mbed TLS, aiocoap and libcoap | Do other implementations work with ours? | 10 server setups; DTLS 23 checks, Connection IDs 18, OSCORE and client 15, EDHOC 13, Q-Block 12, groups 11 | [`tests/interop`](../tests/interop) |
+| lakers, Mbed TLS, aiocoap and libcoap | Do other implementations work with ours? | 12 server setups; DTLS 23 checks, Connection IDs 18, OSCORE and client 15, EDHOC 13, Q-Block 12, groups 11 | [`tests/interop`](../tests/interop) |
 | The heap itself | Can an attacker fill the memory? | At most 25 MiB in 8 attacks, each in 2 modes | `cargo test --release --test memory_limits -- --nocapture` |
 | Mutation testing | If someone breaks the code, do the tests see it? | First run on the server, client and parser: 999 of 1,401 changes caught, 92 missed, 13 did not end, 297 did not compile. We then added tests. No complete run since | [`mutation.yml`](../.github/workflows/mutation.yml) |
 | A second, simple server | Does our server do the same as a slow server of about 200 lines that only follows the rules? | 100,000 random conversations with 4.4 million requests: no difference. A run of 400,000 before the last repairs: no difference | `MODEL_RUNS=100000 cargo test --release --test model` |
 | Our own server without a heap | Do both servers send the same bytes? | 6,000 conversations: no difference, except four that the RFCs permit | `cargo test --test fixed` |
 | Simulated time | What happens in months, with crashes and damaged memory? | 120 days, 20,494 crashes, 94,309 replays: no number used two times, no replay accepted | `cargo test --release --features oscore --test simulation` |
 | Small limits, loss, restarts, new addresses | Does a client ever get a wrong body? | 300,000 random networks: no | `SCENARIO_RUNS=300000 cargo test --release --test scenarios` |
+| Simulated cluster | Does a command run two times if servers pause, crash and wake up again? | 400 clusters of 4 servers, 360,825 commands: no command ran two times and no number was used two times. 80,157 times the device got no clear answer. A store without compare-and-swap fails this test | `CLUSTER_RUNS=400 cargo test --release --features oscore --test cluster` |
+| Three real gateways behind a load balancer that ignores affinity | Do sessions, uploads and Observe continue? | All checks pass | `python tests/interop/cluster.py PATH_OF_CID_CLIENT` |
+| Emulators of DynamoDB, Azure Tables and Firestore | Do the stores really compare before they write? | All three pass with the client library of the cloud. An emulator is not the cloud | `node deploy/function/test-stores.mjs aws azure gcp` |
 | Miri, an interpreter for Rust | Is the code right on other processors? | The main tests pass on emulated big-endian (s390x) and 32-bit (i686) processors | the `processors` job in [`ci.yml`](../.github/workflows/ci.yml) |
 | Wireshark | Does its dissector accept our messages? | 68 messages of two full sessions, in CI | `scripts/check_tshark.sh` |
 | RFC 8613 and IANA | Do we give the published bytes and numbers? | Test vectors 4 to 8, and each registry entry | `cargo test --features oscore` |
@@ -103,7 +106,7 @@ The fuzzer permits only these, and each one is a line in
 ## Still open
 
 - **No independent person has reviewed the code**, and no expert has reviewed OSCORE, Group OSCORE, EDHOC and DTLS.
-- Nobody uses it in production that we know of. It has not run in a real cloud account.
+- Nobody uses it in production that we know of. It has not run in a real cloud account. [CLOUD.md](CLOUD.md) lists what is missing for each cloud.
 - No test with real radio hardware (Thread, 6LoWPAN).
 - [CHECKLIST.md](CHECKLIST.md) lists 22 properties, and what is missing in each.
 - [SECURITY.md](SECURITY.md) lists the attacks that still work, in each area under "Open".

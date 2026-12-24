@@ -132,3 +132,15 @@ cargo test --features oscore --test attacks
 ```
 
 Found a hole? Open an issue that says only that you found one, without the details, and we will agree on a private way.
+
+## Several servers for one device
+
+This area is newer than the ten above.
+
+| Attack | Result | Evidence |
+|---|---|---|
+| A false or old message on the port between gateways | Holds: each has an HMAC and a time, and is refused after 30 seconds. Within that time, a copy only repeats a DTLS record, which DTLS refuses | `gateway/src/cluster.rs`, `cluster.py` |
+| Somebody inside the network reads that port | **Open**: the frames are signed, not encrypted. They hold DTLS records, so only addresses and Connection IDs are visible | |
+| A false key ID or Connection ID, to reach another server or to make many objects | Holds: it is only a hint, the server checks the encryption, and the Worker asks for the device first | `src/route.rs`, `workers-udp.test.mjs` |
+| Two functions get the same command, or use the same encryption number | Holds with a store that compares before it writes | `tests/cluster.rs` |
+| Somebody deletes or restores the records of the OSCORE store | **Open**: old commands become valid again. Give only the function access to the table, make no backups. A renamed deployment gets new keys | [`module.tftest.hcl`](../deploy/aws/tests/module.tftest.hcl), the run "a new table has new keys" |

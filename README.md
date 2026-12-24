@@ -54,7 +54,7 @@ All of these run on GitHub, so you can read the logs and do not have to trust us
 |---|---|---|
 | Before a commit, about a minute | format, lint, all Rust tests with fewer random cases | your computer: `scripts/check.sh` |
 | Each pull request | everything above, with a short fuzz run | [GitHub](.github/workflows/ci.yml) |
-| Each night | 9 fuzz targets for 25 minutes in each of 2 modes, and 1.2 million random conversations and as many networks | [GitHub](.github/workflows/nightly.yml) |
+| Each night | 9 fuzz targets for 25 minutes in each of 2 modes, 1.2 million random conversations, as many networks and 120,000 simulated clusters | [GitHub](.github/workflows/nightly.yml) |
 | Each Sunday | mutation testing of all lines | [GitHub](.github/workflows/mutation.yml) |
 
 `scripts/check.sh clean` deletes the build output.
@@ -77,8 +77,11 @@ device ──CoAPs/UDP─▶ coap-gateway ──HTTPS POST──▶ your functio
                      DTLS, device identity
 ```
 
-The gateway keeps its state in memory. Packets of one device must reach the same gateway instance,
-so use a UDP load balancer with source-address affinity if you run more than one.
+The gateway keeps its state in memory. If you run more than one, they send packets to each other, so a device with
+Connection IDs keeps its session when its address changes. Other devices need a load balancer with source-address affinity.
+
+**[Which cloud to choose](docs/CLOUD.md):** for UDP without servers we recommend Cloudflare Workers with one Durable Object
+for each device. For AWS, Azure and Google Cloud, use the gateway. The page also lists what we did not build.
 
 | Platform | TypeScript | Python | Checked with |
 |---|---|---|---|
@@ -100,7 +103,9 @@ Since 2026-12-16, Workers [receive UDP](https://developers.cloudflare.com/worker
 Spectrum, in public beta. Spectrum needs a paid plan. [`worker-udp.mjs`](examples/typescript/worker-udp.mjs) is a complete example.
 Know these limits before you use it:
 
-- **No encryption.** `serveUdpFlow` starts only with `insecure: true`. Use the gateway for DTLS.
+- **No DTLS.** `serveUdpFlow` starts only with `insecure: true`, or with an app that uses OSCORE:
+  [`worker-devices.mjs`](examples/typescript/worker-devices.mjs) does that, and keeps the state of each device in a Durable
+  Object. So a command does not run again when the address changes. The next point is about plain apps.
 - **The state ends with the flow.** Cloudflare ends a flow when the client is quiet or gets a new address. A command
   that is repeated after that runs again, and an upload starts again with 4.08. Clients cannot observe for long.
 - **Messages must stay below 1,200 bytes.** Spectrum drops fragments. Our blocks fit. Do not send very long options.
@@ -141,6 +146,7 @@ Cloudflare. You choose the cloud of the gateway and the cloud of each function s
   survives when the address of the device changes.
 - Your function gets the verified device name as `request.identity`.
 - Routes: send `/telemetry` to one cloud and `/alerts` to another.
+- Several gateways work as one, and a removed device loses its session in about 2 seconds.
 - `/healthz`, `/readyz` and Prometheus `/metrics`. Limits for each address. SIGTERM finishes running requests.
 
 `coap-gateway --help` lists all settings. There is a [Dockerfile](gateway/Dockerfile).

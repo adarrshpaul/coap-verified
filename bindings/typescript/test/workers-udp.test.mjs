@@ -1,7 +1,9 @@
 // What Cloudflare does to a UDP flow: a new address, an idle timeout, empty datagrams, bursts and a size limit.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { CoapApp, decode, encode } from '../dist/index.js';
+import { CoapApp, SecureApp, decode, encode, memoryStore } from '../dist/index.js';
+import { serveUdp } from '../dist/udp.js';
+import { DeviceRouter } from '../dist/workers-devices.js';
 import { serveUdpFlow } from '../dist/workers-udp.js';
 
 const text = (s) => new TextEncoder().encode(s);
@@ -159,4 +161,40 @@ test('a client that is gone does not stop the server', async () => {
   const before = ran;
   await serveUdpFlow(app, { insecure: true })({ readable: readable(), writable });
   assert.equal(ran - before, 2);
+});
+
+test('a long flow ends before the call limit of the platform, and each request in it has an answer', async () => {
+  const flow = open({ maxRequests: 3 });
+  const paths = ['run', 'run', 'slow'];
+  for (let i = 0; i < 3; i++) {
+    await flow.send(message(paths[i] === 'slow' ? '0.01' : '0.02', paths[i], i + 1));
+    // A repetition is not a new request. The last one comes too late for this flow.
+    await flow.send(message(paths[i] === 'slow' ? '0.01' : '0.02', paths[i], i + 1)).catch(() => {});
+  }
+  // Nobody closed the input: the handler returns, and the next packet starts a new flow.
+  await flow.done;
+  const codes = new Map();
+  for (let r; (r = await flow.receive(50)); ) codes.set(decode(r).messageId, decode(r).code);
+  assert.deepEqual([...codes].sort(), [[1, '2.04'], [2, '2.04'], [3, '2.05']]);
+});
+
+test('an app with end-to-end encryption needs no other choice', async () => {
+  const store = memoryStore();
+  const secure = new SecureApp(app, { keys: () => undefined, store });
+  assert.doesNotThrow(() => serveUdpFlow(secure));
+  const server = await serveUdp(secure, { host: '0.0.0.0', port: 0 });
+  server.close();
+});
+
+test('the router asks for the device before it makes an object', async () => {
+  let made = 0;
+  const namespace = { idFromName: (n) => n, get: () => (made++, { answer: async () => ({ code: 0x44, options: [], payload: new Uint8Array() }) }) };
+  const router = new DeviceRouter({ namespace: () => namespace, isKnown: async (kid) => kid[0] === 1 });
+  const ask = async (options) => decode(await router.handle(encode({ code: '0.02', options, payload: Uint8Array.of(1) }))).code;
+  assert.equal(await ask([]), '4.01');
+  assert.equal(await ask([[9, Uint8Array.of(0x09, 0, 2)]]), '4.01', 'an unknown device');
+  assert.equal(await ask([[9, Uint8Array.of(0xff)]]), '4.01', 'a damaged option');
+  assert.equal(made, 0);
+  assert.equal(await ask([[9, Uint8Array.of(0x09, 0, 1)]]), '2.04');
+  assert.equal(made, 1);
 });

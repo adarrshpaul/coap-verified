@@ -9,6 +9,9 @@ device ──DTLS/UDP──▶ coap-gateway ──HTTPS──▶ your function
 > **These modules have not run in a real cloud account yet.** The tests use mock cloud APIs. Try them in a
 > test account first, and read the plan before you apply it. They create resources that cost money.
 
+[Which cloud to choose, and what is missing](../docs/CLOUD.md). For serverless UDP we recommend Cloudflare, which needs no
+gateway but has no DTLS.
+
 ## Start with one cloud
 
 One cloud for the gateway and the function is less to operate, to pay for and to secure. Add a second cloud when
@@ -55,11 +58,19 @@ coap-client -m get -u sensor-1 -k 0xKEY coaps://ENDPOINT/me
 **The OpenTofu state holds the device keys and tokens.** Before you use this for real devices, configure an encrypted
 remote backend, or OpenTofu state encryption.
 
+### Encryption up to the function
+
+DTLS ends at the gateway. With `-var oscore=true`, the devices also encrypt for the function (RFC 8613), and the module
+makes a table for the sequence numbers. The gateway then cannot read the requests or see their paths, so all of them use
+the route `/`. Show the keys with `tofu output -json oscore_keys`. A message must fit into one packet.
+
+**Never delete a record of that table, and never restore a backup of it.** To replace a device, give it a new name.
+
 ## What each module makes
 
 | | AWS | Google Cloud | Azure | Cloudflare |
 |---|---|---|---|---|
-| Gateway | Fargate, 2 tasks, 2 zones | 2 VMs with automatic repair | Container Instances, **1 instance** | not possible: no UDP |
+| Gateway | Fargate, 2 tasks, 2 zones | 2 VMs with automatic repair | Container Instances, **1 instance** | not needed: [Workers receive UDP](../examples/typescript/worker-devices.mjs) |
 | UDP entry | Network Load Balancer | passthrough load balancer | public address | |
 | Function | Lambda | Cloud Run function | Functions (Flex Consumption) | Worker |
 | Secrets | Secrets Manager | Secret Manager | secure environment variables | Worker secret |
@@ -92,16 +103,18 @@ extra_routes = [
 - **Metrics:** `http://GATEWAY:9090/metrics`, only from inside the network. Look at `coap_responses_total{class="5xx"}`,
   `coap_overloaded_total`, `coap_rate_limited_total` and `coap_handshake_failures_total`.
 - **An instance stops:** its devices must make a new DTLS session. Their CoAP library must do that after a timeout. A
-  request that was in progress can run a second time on the new instance, so make handlers safe to repeat.
+  request that was in progress can run a second time on the new instance, so make handlers safe to repeat. With
+  `oscore = true` it does not run a second time.
 - **Scaling on AWS:** the load balancer can send devices to another task when tasks start, stop or change health. Those
-  devices also need a new session. This includes each deployment and each change of the device list.
+  devices keep their session if they use DTLS Connection IDs (RFC 9146) and the old task still runs: the gateways send the
+  packets to the right one. Without that, they need a new session. `coap_cluster_peers` must be the number of other
+  gateways, and `coap_forwarded_total` counts these packets.
 - **Network address translation:** if a router gives a sleeping device a new port, the session continues if the device uses
-  DTLS Connection IDs (RFC 9146) and its packets reach the same gateway instance. With more than one instance, the load
-  balancer can choose a different one. Then the device needs a new session. `coap_address_changes_total` counts the
+  DTLS Connection IDs, also with several gateways. `coap_address_changes_total` counts the
   sessions that moved. All devices behind one address share `COAP_RATE`.
 - **Many devices:** the secret stores of AWS and Google Cloud have a limit of 64 KiB, about 1,000 devices with keys. For more, run
-  the gateway with X.509 certificates (`COAP_TLS_*`). The modules do not set that up. There is no revocation list for
-  certificates, so give them a short life.
+  the gateway with X.509 certificates (`COAP_TLS_*`). The modules do not set that up. To refuse a certificate
+  before it ends, put its name into the file `COAP_REVOKED_FILE`. The gateway reads it each 2 seconds and closes the session.
 
 ## Not included
 

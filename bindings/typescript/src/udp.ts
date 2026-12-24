@@ -9,7 +9,7 @@ export interface UdpOptions {
   /** Largest joined upload in bytes. Default 1 MiB. */
   maxBody?: number;
   /**
-   * There is no encryption, so an address that other computers can reach needs `true`.
+   * For an app without `SecureApp`, an address that other computers can reach needs `true`.
    * Use coap-gateway for DTLS.
    */
   insecure?: boolean;
@@ -35,8 +35,8 @@ export interface UdpServer {
 export async function serveUdp(app: CoapApp, options: UdpOptions = {}): Promise<UdpServer> {
   const { port = 5683, host = '127.0.0.1' } = options;
   const loopback = host === 'localhost' || host === '::1' || (isIPv4(host) && host.startsWith('127.'));
-  if (!loopback && !options.insecure) {
-    throw new Error(`${host} is open to the network without encryption: set insecure, or use coap-gateway`);
+  if (!loopback && !app.encrypted && !options.insecure) {
+    throw new Error(`${host} is open to the network without encryption: use SecureApp or coap-gateway, or set insecure`);
   }
   const socket: Socket = createSocket(isIPv6(host) ? 'udp6' : 'udp4');
   const engine = new Engine(

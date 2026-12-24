@@ -1,6 +1,6 @@
 //! Settings from environment variables.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::exit;
@@ -27,9 +27,18 @@ Where devices connect (one of these is required):
 
 Who can connect with encryption (one or both):
   COAP_DEVICES         JSON object, device name to key: {\"sensor-1\":\"<32 or more hex digits>\"}
-  COAP_DEVICES_FILE    file with the same JSON. Changes apply in 10 seconds, no restart
+  COAP_DEVICES_FILE    file with the same JSON. Changes apply in 2 seconds, no restart
   COAP_TLS_CERT, COAP_TLS_KEY, COAP_TLS_CLIENT_CA
                        PEM files: server certificate, its key, CA of the device certificates
+  COAP_REVOKED_FILE    JSON list of device names to refuse, also with a valid certificate.
+                       Open sessions end. Changes apply in 2 seconds
+
+Several gateways behind one load balancer (all three, or none):
+  COAP_CLUSTER_PEERS   host:port of all gateways, with commas. A DNS name can have many
+                       addresses, and this gateway can be in the list
+  COAP_CLUSTER_LISTEN  UDP address for the other gateways, for example 0.0.0.0:5685.
+                       Do not open this port to the internet
+  COAP_CLUSTER_KEY     the same secret for all, 64 or more hex digits
 
 Limits:
   COAP_TIMEOUT         seconds to wait for a function, default 30
@@ -87,12 +96,20 @@ pub struct Certificates {
     pub client_ca: PathBuf,
 }
 
+pub struct ClusterSettings {
+    pub peers: Vec<String>,
+    pub listen: SocketAddr,
+    pub key: Vec<u8>,
+}
+
 pub struct Settings {
     pub routes: Vec<Route>,
     pub plain: Option<SocketAddr>,
     pub secure: Option<SocketAddr>,
     pub devices: Option<DeviceSource>,
     pub certificates: Option<Certificates>,
+    pub revoked: Option<PathBuf>,
+    pub cluster: Option<ClusterSettings>,
     pub timeout: Duration,
     pub verify_addresses: bool,
     pub max_in_flight: usize,
@@ -122,6 +139,10 @@ pub fn parse_devices(json: &str) -> Result<Devices, String> {
             Ok((name, key))
         })
         .collect()
+}
+
+pub fn parse_revoked(json: &str) -> Result<HashSet<String>, String> {
+    serde_json::from_str(json).map_err(|e| format!("revoked names: {e}"))
 }
 
 /// Names go into an HTTP header, so only plain characters are permitted.
@@ -221,6 +242,25 @@ impl Settings {
         if secure.is_some() && devices.is_none() && certificates.is_none() {
             fail("COAPS_LISTEN needs COAP_DEVICES, COAP_DEVICES_FILE or COAP_TLS_*");
         }
+        let revoked: Option<PathBuf> = text("COAP_REVOKED_FILE").map(PathBuf::from);
+        if revoked.is_some() && secure.is_none() {
+            fail("COAP_REVOKED_FILE needs COAPS_LISTEN");
+        }
+        let names = ["COAP_CLUSTER_PEERS", "COAP_CLUSTER_KEY"].map(text);
+        let cluster = match (names, setting("COAP_CLUSTER_LISTEN")) {
+            ([Some(peers), Some(key)], Some(listen)) => Some(ClusterSettings {
+                peers: peers.split(',').map(|p| p.trim().to_string()).collect(),
+                listen,
+                key: decode_hex(&key)
+                    .filter(|k| k.len() >= 32)
+                    .unwrap_or_else(|| fail("COAP_CLUSTER_KEY needs 64 or more hex digits")),
+            }),
+            ([None, None], None) => None,
+            _ => fail("set all of COAP_CLUSTER_PEERS, COAP_CLUSTER_LISTEN and COAP_CLUSTER_KEY"),
+        };
+        if cluster.is_some() && secure.is_none() {
+            fail("COAP_CLUSTER_* needs COAPS_LISTEN: only encrypted sessions can move");
+        }
         let seconds = |name, default| Duration::from_secs(setting(name).unwrap_or(default));
         Self {
             routes,
@@ -228,6 +268,8 @@ impl Settings {
             secure,
             devices,
             certificates,
+            revoked,
+            cluster,
             timeout: seconds("COAP_TIMEOUT", 30),
             verify_addresses,
             max_in_flight: setting("COAP_MAX_IN_FLIGHT").unwrap_or(1000),

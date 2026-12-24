@@ -2,9 +2,8 @@
 //! this module has no socket: datagrams go in, datagrams and decrypted messages come out.
 
 use std::cmp::Reverse;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, Read, Write};
-use std::net::SocketAddr;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -23,6 +22,7 @@ use openssl::ssl::{
 
 use crate::cid::{self, Cid, Link};
 use crate::config::{is_identity, Certificates, Devices};
+use crate::net::Route;
 
 /// Safe for IPv6 paths, which have at least 1280 bytes.
 const MTU: u32 = 1200;
@@ -105,7 +105,7 @@ fn change(link: Option<&Link>, datagrams: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
 
 struct Session {
     tls: SslStream<Pipe>,
-    address: SocketAddr,
+    address: Route,
     /// The device has received something at `address`.
     proven: bool,
     /// With connection IDs only.
@@ -127,7 +127,7 @@ impl Session {
 
 /// Data that the OpenSSL callbacks need for one connection.
 struct PeerInfo {
-    address: SocketAddr,
+    address: Route,
     psk: Option<(String, Vec<u8>)>,
     /// The peer returned the cookie, so it receives at its address.
     verified: bool,
@@ -153,10 +153,13 @@ pub struct Dtls {
     context: SslContext,
     info: Index<Ssl, PeerInfo>,
     devices: Arc<RwLock<Devices>>,
-    handshakes: HashMap<SocketAddr, Handshake>,
+    handshakes: HashMap<Route, Handshake>,
     sessions: HashMap<SessionId, Session>,
-    by_address: HashMap<SocketAddr, SessionId>,
+    by_address: HashMap<Route, SessionId>,
     by_cid: HashMap<Cid, SessionId>,
+    /// The first bytes of each connection ID: the gateway that has the session.
+    cid_prefix: Vec<u8>,
+    revoked: HashSet<String>,
     max_sessions: usize,
     idle_timeout: Duration,
     next_id: u64,
@@ -199,7 +202,7 @@ impl Dtls {
         let cookie = move |ssl: &openssl::ssl::SslRef| -> Result<Vec<u8>, ErrorStack> {
             let mut signer = Signer::new(MessageDigest::sha256(), &secret)?;
             if let Some(info) = ssl.ex_data(info) {
-                signer.update(info.address.to_string().as_bytes())?;
+                signer.update(info.address.peer.to_string().as_bytes())?;
             }
             signer.sign_to_vec()
         };
@@ -274,10 +277,23 @@ impl Dtls {
             sessions: HashMap::new(),
             by_address: HashMap::new(),
             by_cid: HashMap::new(),
+            cid_prefix: Vec::new(),
+            revoked: HashSet::new(),
             max_sessions,
             idle_timeout,
             next_id: 0,
         })
+    }
+
+    /// For a cluster. Call this before the first datagram.
+    pub fn set_cid_prefix(&mut self, prefix: [u8; 3]) {
+        self.cid_prefix = prefix.to_vec();
+    }
+
+    /// Names that cannot connect, also with a valid certificate. Their sessions end now.
+    pub fn set_revoked(&mut self, names: HashSet<String>) {
+        self.remove_if(|s| names.contains(&s.identity));
+        self.revoked = names;
     }
 
     pub fn len(&self) -> usize {
@@ -329,7 +345,7 @@ impl Dtls {
         }
     }
 
-    pub fn receive(&mut self, peer: SocketAddr, datagram: &[u8], now: Instant) -> Output {
+    pub fn receive(&mut self, peer: Route, datagram: &[u8], now: Instant) -> Output {
         // Record header: type, version (2), epoch (2), sequence (6), length (2).
         let (Some(&kind), Some(epoch)) = (datagram.first(), datagram.get(3..5)) else {
             return Output::default();
@@ -362,7 +378,7 @@ impl Dtls {
         }
     }
 
-    fn handshake(&mut self, peer: SocketAddr, datagram: &[u8], now: Instant) -> Output {
+    fn handshake(&mut self, peer: Route, datagram: &[u8], now: Instant) -> Output {
         let mut out = Output::default();
         // The first part of a first hello (message 0, fragment offset 0) starts again. Else the
         // remains of an earlier attempt, or of a false sender, would block this device.
@@ -441,7 +457,7 @@ impl Dtls {
             let devices = self.devices.read();
             devices.is_ok_and(|d| d.get(&identity) == Some(key))
         };
-        if !key.as_ref().is_none_or(current) {
+        if !key.as_ref().is_none_or(current) || self.revoked.contains(&identity) {
             out.handshake_failed = true;
             return out;
         }
@@ -497,11 +513,12 @@ impl Dtls {
         out
     }
 
-    fn connection(&self, address: SocketAddr) -> Result<SslStream<Pipe>, ErrorStack> {
+    fn connection(&self, address: Route) -> Result<SslStream<Pipe>, ErrorStack> {
         let mut ssl = Ssl::new(&self.context)?;
         ssl.set_mtu(MTU)?;
         let mut server_cid = [0; cid::LEN];
         rand_bytes(&mut server_cid)?;
+        server_cid[..self.cid_prefix.len()].copy_from_slice(&self.cid_prefix);
         ssl.set_ex_data(
             self.info,
             PeerInfo {
@@ -515,7 +532,7 @@ impl Dtls {
         SslStream::new(ssl, Pipe::default())
     }
 
-    fn read(&mut self, id: SessionId, from: SocketAddr, datagram: &[u8], now: Instant) -> Output {
+    fn read(&mut self, id: SessionId, from: Route, datagram: &[u8], now: Instant) -> Output {
         let mut out = Output::default();
         let Some(s) = self.sessions.get_mut(&id) else {
             return out;
@@ -551,9 +568,16 @@ impl Dtls {
         // RFC 9146 section 6: only a record that is new and correct can change the address.
         if newest > s.newest && !out.messages.is_empty() {
             s.newest = newest;
-            if from != s.address {
+            if from.peer != s.address.peer {
                 self.change_address(id, from);
                 out.moved = Some(id);
+            } else if from != s.address {
+                // The device is in the same place, and the balancer selected a different gateway.
+                let proven = s.proven;
+                self.change_address(id, from);
+                if proven {
+                    self.prove(id);
+                }
             }
         }
         if !open {
@@ -562,7 +586,7 @@ impl Dtls {
         out
     }
 
-    fn change_address(&mut self, id: SessionId, to: SocketAddr) {
+    fn change_address(&mut self, id: SessionId, to: Route) {
         let Some(s) = self.sessions.get_mut(&id) else {
             return;
         };
@@ -580,7 +604,7 @@ impl Dtls {
 
     /// Encrypts a message for the newest address of the device. Returns nothing if the session
     /// has ended.
-    pub fn send(&mut self, id: SessionId, message: &[u8]) -> Vec<(SocketAddr, Vec<u8>)> {
+    pub fn send(&mut self, id: SessionId, message: &[u8]) -> Vec<(Route, Vec<u8>)> {
         let Some(s) = self.sessions.get_mut(&id) else {
             return Vec::new();
         };
@@ -593,7 +617,7 @@ impl Dtls {
     }
 
     /// Ends old sessions and repeats lost handshake messages. Call it each second.
-    pub fn tick(&mut self, now: Instant) -> Vec<(SocketAddr, Vec<u8>)> {
+    pub fn tick(&mut self, now: Instant) -> Vec<(Route, Vec<u8>)> {
         let idle = self.idle_timeout;
         self.remove_if(|s| now.duration_since(s.last_used) >= idle);
         self.handshakes
@@ -608,7 +632,7 @@ impl Dtls {
     }
 
     /// Tells every device that the server stops.
-    pub fn close(&mut self) -> Vec<(SocketAddr, Vec<u8>)> {
+    pub fn close(&mut self) -> Vec<(Route, Vec<u8>)> {
         let mut out = Vec::new();
         for (_, mut s) in self.sessions.drain() {
             let _ = s.tls.shutdown();
@@ -641,8 +665,8 @@ mod tests {
 
     const KEY: [u8; 16] = [7; 16];
 
-    fn addr(port: u16) -> SocketAddr {
-        ([192, 0, 2, 1], port).into()
+    fn addr(port: u16) -> Route {
+        std::net::SocketAddr::from(([192, 0, 2, 1], port)).into()
     }
 
     fn server(max: usize) -> Dtls {
@@ -676,7 +700,7 @@ mod tests {
     }
 
     /// Exchanges datagrams until the handshake ends. Returns false if it failed.
-    fn connect(s: &mut Dtls, c: &mut SslStream<Pipe>, from: SocketAddr, now: Instant) -> bool {
+    fn connect(s: &mut Dtls, c: &mut SslStream<Pipe>, from: Route, now: Instant) -> bool {
         for _ in 0..10 {
             let done = c.connect().is_ok();
             for d in std::mem::take(&mut c.get_mut().output) {

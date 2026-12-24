@@ -40,6 +40,8 @@ export class CoapRequest {
      * `token`, because without a token any caller could send a false name.
      */
     readonly identity?: string,
+    /** With `SecureApp`: the same for each repetition of this request, on all servers. */
+    readonly id?: string,
   ) {
     this.method = METHODS[raw.method] as Method;
     this.segments = raw.path;
@@ -205,6 +207,8 @@ function sameSecret(a: string, b: string): boolean {
  */
 export class CoapApp {
   readonly recognize: Uint16Array;
+  /** The app refuses requests that are not encrypted from end to end. */
+  readonly encrypted: boolean = false;
   readonly #token: CoapAppOptions['token'];
   readonly #authorize: CoapAppOptions['authorize'];
   readonly #discovery: boolean;
@@ -261,11 +265,11 @@ export class CoapApp {
   }
 
   /** Runs the handler for a request that the Rust core accepted. */
-  async dispatch(raw: RawRequest, identity?: string, canObserve = false): Promise<CoapResponse> {
+  async dispatch(raw: RawRequest, identity?: string, canObserve = false, id?: string): Promise<CoapResponse> {
     const method = METHODS[raw.method] as Method;
     if (this.#authorize) {
       try {
-        const allowed = await this.#authorize(new CoapRequest(raw, {}, identity));
+        const allowed = await this.#authorize(new CoapRequest(raw, {}, identity, id));
         if (allowed !== true) return new CoapResponse(null, { code: '4.03' });
       } catch (error) {
         console.error(`authorize for ${method} /${raw.path.join('/')} failed`, error);
@@ -279,7 +283,7 @@ export class CoapApp {
       found = true;
       if (route.method !== method) continue;
       try {
-        const r = checked(toResponse(await route.handler(new CoapRequest(raw, params, identity)), method));
+        const r = checked(toResponse(await route.handler(new CoapRequest(raw, params, identity, id)), method));
         // The core writes the number, and drops the option if the client did not ask for it.
         const observe = canObserve && route.attributes.obs === true && r.code.startsWith('2');
         return observe ? new CoapResponse(r.payload, { code: r.code, options: [...r.options, [OBSERVE, uint(0)]] }) : r;

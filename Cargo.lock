@@ -229,6 +229,7 @@ version = "0.3.0"
 dependencies = [
  "coap-verified",
  "openssl",
+ "quinn-udp",
  "reqwest",
  "serde",
  "serde_json",

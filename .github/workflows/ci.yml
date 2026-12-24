@@ -37,10 +37,11 @@ jobs:
         env:
           PROPTEST_CASES: 200000
       - name: Long random conversations and networks
-        run: cargo test --release --features oscore --test model --test scenarios --test simulation
+        run: cargo test --release --features oscore --test model --test scenarios --test simulation --test cluster
         env:
           MODEL_RUNS: 20000
           SCENARIO_RUNS: 20000
+          CLUSTER_RUNS: 2000
       - name: Heap under attack
         run: cargo test --release --test memory_limits -- --nocapture
       - name: Bare metal, no allocator
@@ -129,6 +130,7 @@ jobs:
           cc -I/tmp/mbedtls/include tests/interop/cid_client.c -L/tmp/mbedtls/library \
             -lmbedtls -lmbedx509 -lmbedcrypto -o /tmp/cid_client
           python tests/interop/cid.py /tmp/cid_client
+          python tests/interop/cluster.py /tmp/cid_client
       - name: aiocoap over a network that loses 15% of the packets
         if: ${{ !cancelled() }}
         run: |
@@ -153,6 +155,37 @@ jobs:
           for cloud in aws gcp azure; do
             (cd deploy/$cloud && tofu init -input=false && tofu validate && tofu test)
           done
+
+  stores:
+    name: cloud functions with ${{ matrix.cloud }} database emulator
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - cloud: aws
+            start: docker run -d -p 8000:8000 amazon/dynamodb-local:3.3.2
+            port: 8000
+          - cloud: azure
+            start: docker run -d -p 10002:10002 mcr.microsoft.com/azure-storage/azurite:3.38.0 azurite-table --tableHost 0.0.0.0 --skipApiVersionCheck
+            port: 10002
+          - cloud: gcp
+            start: docker run -d -p 8080:8080 gcr.io/google.com/cloudsdktool/google-cloud-cli:emulators gcloud emulators firestore start --host-port=0.0.0.0:8080
+            port: 8080
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - run: ${{ matrix.start }}
+      - run: cargo install wasm-pack --version 0.13.1 --locked
+      - run: cd bindings/typescript && npm ci && npm run build
+      - run: cd deploy/function && npm ci && npm run build
+      - run: |
+          timeout 120 sh -c 'until nc -z 127.0.0.1 ${{ matrix.port }}; do sleep 1; done'
+          sleep 3
+          cd deploy/function && timeout 120 node test-stores.mjs ${{ matrix.cloud }}
 
   etsi:
     name: ETSI plugtest list, with the Californium checker

@@ -6,6 +6,7 @@
 //! |---|---|---|
 //! | [`CoapPacket`], [`CoapEncoder`], [`stream`], [`BlockValue`] | `core` only | microcontrollers, custom stacks |
 //! | [`fixed`] | `core` only | a complete UDP server without a heap, for microcontrollers |
+//! | [`route`] | `core` only | load balancers: find the server that has the state of a device |
 //! | [`Message`], [`server`] | `alloc` | stateless handlers (HTTP functions, WebSockets) |
 //! | [`endpoint`] | `alloc` | UDP servers: deduplication, retransmission, block-wise bodies, Observe |
 //! | [`client`] | `alloc` | clients: retransmission, block-wise bodies, Observe |
@@ -43,6 +44,7 @@ pub mod fixed;
 mod hash;
 pub mod message;
 pub mod option;
+pub mod route;
 pub mod stream;
 
 #[cfg(feature = "alloc")]

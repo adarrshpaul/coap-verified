@@ -39,9 +39,9 @@ jobs:
           # Each night and each part gets numbers that no other one had.
           first=$(( $(date -u +%Y%m%d) * 100000000 + ${{ matrix.part }} * 10000000 ))
           echo "first seed: $first"
-          export MODEL_SEED=$first SCENARIO_SEED=$first SIMULATION_SEED=$first
-          export MODEL_RUNS=$RUNS SCENARIO_RUNS=$RUNS
-          cargo test --release --features oscore --test model --test scenarios --test simulation -- --nocapture
+          export MODEL_SEED=$first SCENARIO_SEED=$first SIMULATION_SEED=$first CLUSTER_SEED=$first
+          export MODEL_RUNS=$RUNS SCENARIO_RUNS=$RUNS CLUSTER_RUNS=$((RUNS / 10))
+          cargo test --release --features oscore --test model --test scenarios --test simulation --test cluster -- --nocapture
 
   fuzz:
     name: fuzz ${{ matrix.targets }}

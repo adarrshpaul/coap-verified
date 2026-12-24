@@ -21,6 +21,10 @@ variable "instances" {
   description = "Gateway VMs, in different zones."
   type        = number
   default     = 2
+  validation {
+    condition     = var.instances >= 1 && var.instances <= 9
+    error_message = "The network has 12 addresses, and an update needs 3 more VMs for a short time."
+  }
 }
 
 variable "allowed_cidrs" {
@@ -41,6 +45,7 @@ resource "google_project_service" "api" {
     "cloudfunctions.googleapis.com",
     "compute.googleapis.com",
     "run.googleapis.com",
+    "firestore.googleapis.com",
     "secretmanager.googleapis.com",
   ])
   service            = each.key
@@ -56,9 +61,24 @@ resource "google_compute_network" "main" {
 }
 
 resource "google_compute_subnetwork" "main" {
-  name          = var.name
+  name    = var.name
+  network = google_compute_network.main.id
+  # Only gateways are here. A gateway looks for the others at all 12 addresses that VMs can have.
+  ip_cidr_range = "10.30.0.0/28"
+}
+
+locals {
+  peers = join(",", [for i in range(2, 14) : "${cidrhost("10.30.0.0/28", i)}:5685"])
+}
+
+resource "google_compute_firewall" "cluster" {
+  name          = "${var.name}-cluster"
   network       = google_compute_network.main.id
-  ip_cidr_range = "10.30.0.0/24"
+  source_ranges = [google_compute_subnetwork.main.ip_cidr_range]
+  allow {
+    protocol = "udp"
+    ports    = ["5685"]
+  }
 }
 
 resource "google_compute_firewall" "coaps" {
@@ -113,7 +133,8 @@ resource "google_compute_region_backend_service" "coaps" {
   name                  = var.name
   protocol              = "UDP"
   load_balancing_scheme = "EXTERNAL"
-  # A DTLS session lives in one VM, so a device must always reach the same VM.
+  # A DTLS session lives in one VM. Other VMs send its packets there, but only if the device uses
+  # connection IDs. So a device should reach the same VM.
   session_affinity                = "CLIENT_IP"
   health_checks                   = [google_compute_region_health_check.ready.id]
   connection_draining_timeout_sec = 30
@@ -134,8 +155,20 @@ resource "google_compute_forwarding_rule" "coaps" {
 
 # Secrets
 
+resource "random_bytes" "cluster" {
+  length = 32
+}
+
+locals {
+  secrets = {
+    devices = local.devices
+    routes  = local.routes
+    cluster = random_bytes.cluster.hex
+  }
+}
+
 resource "google_secret_manager_secret" "gateway" {
-  for_each  = toset(["devices", "routes"])
+  for_each  = toset(["devices", "routes", "cluster"])
   secret_id = "${var.name}-${each.key}"
   replication {
     auto {}
@@ -146,7 +179,7 @@ resource "google_secret_manager_secret" "gateway" {
 resource "google_secret_manager_secret_version" "gateway" {
   for_each    = google_secret_manager_secret.gateway
   secret      = each.value.id
-  secret_data = each.key == "devices" ? local.devices : local.routes
+  secret_data = local.secrets[each.key]
 }
 
 resource "google_service_account" "gateway" {
@@ -200,7 +233,9 @@ resource "google_compute_instance_template" "gateway" {
       listen  = "${google_compute_address.coaps.address}:5684"
       devices = google_secret_manager_secret.gateway["devices"].id
       # With the version number, new routes replace the VMs. New devices do not need that.
-      routes = google_secret_manager_secret_version.gateway["routes"].name
+      routes  = google_secret_manager_secret_version.gateway["routes"].name
+      cluster = google_secret_manager_secret_version.gateway["cluster"].name
+      peers   = local.peers
     })
   }
   lifecycle {
@@ -281,6 +316,35 @@ resource "google_secret_manager_secret_iam_member" "token" {
   member    = google_service_account.function[0].member
 }
 
+# One document for each device key, and one for its sequence numbers. No backups and no expiry, see var.oscore.
+resource "google_firestore_database" "oscore" {
+  count       = local.oscore ? 1 : 0
+  name        = "${var.name}-oscore"
+  location_id = var.region
+  type        = "FIRESTORE_NATIVE"
+  # So that tofu destroy leaves nothing.
+  deletion_policy = "DELETE"
+  depends_on      = [google_project_service.api]
+}
+
+resource "google_firestore_document" "key" {
+  for_each    = local.oscore_ids
+  database    = google_firestore_database.oscore[0].name
+  collection  = "coap"
+  document_id = "key-${each.value}"
+  fields = jsonencode({
+    name   = { stringValue = each.key }
+    secret = { stringValue = random_bytes.oscore[each.key].hex }
+  })
+}
+
+resource "google_project_iam_member" "oscore" {
+  count   = local.oscore ? 1 : 0
+  project = var.project
+  role    = "roles/datastore.user"
+  member  = google_service_account.function[0].member
+}
+
 resource "google_cloudfunctions2_function" "coap" {
   count    = local.create_function ? 1 : 0
   name     = "${var.name}-function"
@@ -298,6 +362,7 @@ resource "google_cloudfunctions2_function" "coap" {
   service_config {
     available_memory      = "256M"
     timeout_seconds       = 30
+    environment_variables = local.oscore ? { COAP_DATABASE = google_firestore_database.oscore[0].name } : {}
     service_account_email = google_service_account.function[0].email
     secret_environment_variables {
       key        = "COAP_TOKEN"
@@ -324,4 +389,9 @@ locals {
 
 output "endpoint" {
   value = "coaps://${google_compute_address.coaps.address}"
+}
+
+locals {
+  # Changes when the table for OSCORE is a different one. See random_bytes.oscore.
+  oscore_store = "${var.project}/${var.region}/${var.name}"
 }

@@ -1,0 +1,16 @@
+name = "coap-devices-example"
+main = "worker-devices.mjs"
+compatibility_date = "2026-12-16"
+
+[[durable_objects.bindings]]
+name = "DEVICE"
+class_name = "Device"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Device"]
+
+# For `wrangler dev`. In the cloud, a Spectrum application sends the traffic to the Worker.
+[[connect]]
+protocol = "udp"
+port = 5683
