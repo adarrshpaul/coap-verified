@@ -59,14 +59,14 @@ All of these run on GitHub, so you can read the logs and do not have to trust us
 
 `scripts/check.sh clean` deletes the build output.
 
-**We found and repaired many faults in our own code this way.** [All 25 entries](docs/EVIDENCE.md#what-the-judges-found)
+**We found and repaired many faults in our own code this way.** [All 27 entries](docs/EVIDENCE.md#what-the-judges-found)
 say what was wrong and what found it, including the serious ones: a replayed "unlock" that worked after a power loss, and
 a flood that made a command run two times. [What is still open](docs/EVIDENCE.md#still-open) is there too.
 
 ## How it works on serverless platforms
 
-Lambda, Cloud Run, Azure Functions and Workers do not accept UDP from devices. A small gateway does
-the UDP work and calls your function over HTTPS:
+Lambda, Cloud Run and Azure Functions do not accept UDP from devices. A small gateway does
+the UDP work and calls your function over HTTPS. It also works for Workers:
 
 ```text
 device ──CoAPs/UDP─▶ coap-gateway ──HTTPS POST──▶ your function
@@ -85,6 +85,7 @@ so use a UDP load balancer with source-address affinity if you run more than one
 | UDP server | `serveUdp(app)` | `app.run_udp()` | aiocoap client |
 | Google Cloud Run, containers | `createServer(app.node)` | `uvicorn main:app` | aiocoap through the gateway |
 | Cloudflare Workers | `{ fetch: app.fetch }` | not available | aiocoap, local `workerd` runtime |
+| Cloudflare Workers, UDP (beta) | `{ connect: serveUdpFlow(app, { insecure: true }) }` | not available | aiocoap, local `workerd` runtime |
 | Workers, CoAP over WebSockets ([RFC 8323](https://www.rfc-editor.org/rfc/rfc8323)) | `{ fetch: app.fetch }` | not available | aiocoap, local `workerd` runtime |
 | AWS Lambda | `app.lambda` | `app.lambda_handler` | unit tests with sample events |
 | Azure Functions | `app.azure` | `app.azure_function` | unit tests (TypeScript only) |
@@ -92,6 +93,20 @@ so use a UDP load balancer with source-address affinity if you run more than one
 
 Nothing in this table has run in a real cloud account yet. Complete examples:
 [TypeScript](examples/typescript), [Python](examples/python).
+
+### UDP on Cloudflare Workers, without the gateway
+
+Since 2026-12-16, Workers [receive UDP](https://developers.cloudflare.com/workers/runtime-apis/handlers/connect/) through
+Spectrum, in public beta. Spectrum needs a paid plan. [`worker-udp.mjs`](examples/typescript/worker-udp.mjs) is a complete example.
+Know these limits before you use it:
+
+- **No encryption.** `serveUdpFlow` starts only with `insecure: true`. Use the gateway for DTLS.
+- **The state ends with the flow.** Cloudflare ends a flow when the client is quiet or gets a new address. A command
+  that is repeated after that runs again, and an upload starts again with 4.08. Clients cannot observe for long.
+- **Messages must stay below 1,200 bytes.** Spectrum drops fragments. Our blocks fit. Do not send very long options.
+
+We tested this with a short idle timeout, a changed port, empty datagrams and a burst larger than the queue, all in the
+local runtime.
 
 ### Push changes to clients
 

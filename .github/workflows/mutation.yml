@@ -30,6 +30,8 @@ jobs:
           SCENARIO_RUNS: 200
         run: |
           set +e
+          # Some changes make a loop that takes all the memory, and GitHub then stops the whole part.
+          ulimit -v 7000000
           cargo mutants -p coap-verified --features group --jobs 2 --timeout 120 \
             --exclude 'src/proofs.rs' --exclude 'src/*_audit.rs' --exclude 'src/edhoc_vectors.rs' \
             --shard ${{ matrix.part }}/12 -o /tmp/result -- --lib --tests

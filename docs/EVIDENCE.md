@@ -13,7 +13,7 @@ still open.
 | Kani, a model checker | Can any input break a rule? | 7 proofs hold | `cargo kani --features oscore` |
 | aiocoap clients | Is the server correct if the network loses 15% of the packets? | No wrong answer and no request that ran two times. In the last two runs of 180 exchanges, 359 were correct and 1 ended with a timeout | `python tests/interop/chaos.py` |
 | Eclipse Californium, the Java reference | Does our server pass the ETSI plugtests? | 46 of 46 | `python tests/interop/etsi.py` |
-| lakers, Mbed TLS, aiocoap and libcoap | Do other implementations work with ours? | 7 server setups; DTLS 23 checks, Connection IDs 18, OSCORE and client 15, EDHOC 13, Q-Block 12, groups 11 | [`tests/interop`](../tests/interop) |
+| lakers, Mbed TLS, aiocoap and libcoap | Do other implementations work with ours? | 10 server setups; DTLS 23 checks, Connection IDs 18, OSCORE and client 15, EDHOC 13, Q-Block 12, groups 11 | [`tests/interop`](../tests/interop) |
 | The heap itself | Can an attacker fill the memory? | At most 25 MiB in 8 attacks, each in 2 modes | `cargo test --release --test memory_limits -- --nocapture` |
 | Mutation testing | If someone breaks the code, do the tests see it? | First run on the server, client and parser: 999 of 1,401 changes caught, 92 missed, 13 did not end, 297 did not compile. We then added tests. No complete run since | [`mutation.yml`](../.github/workflows/mutation.yml) |
 | A second, simple server | Does our server do the same as a slow server of about 200 lines that only follows the rules? | 100,000 random conversations with 4.4 million requests: no difference. A run of 400,000 before the last repairs: no difference | `MODEL_RUNS=100000 cargo test --release --test model` |
@@ -67,6 +67,8 @@ simulated networks and the comparison of our two servers. These faults were in o
 | Our client kept memory for old message IDs and could lose notifications. | reading |
 | Q-Block stopped at a block without an ETag. | simulated bad network |
 | The library did not build with Rust 1.82, which we promise. | build with 1.82 |
+| A credential with the same field two times was accepted, and the last one counted. It comes from your configuration, not from the network. | reading, after advice on CBOR parsers |
+| A damaged saved number near the maximum became a small number in a release build. After one more restart, OSCORE could then use old numbers again. Our own storage format has a checksum, so this needs a different format. | reading |
 
 The big-endian test also found a difference in `coap-lite` 0.13.3, which we use only for comparison: it reads large
 option numbers in the wrong byte order there. We skip that comparison on such processors.

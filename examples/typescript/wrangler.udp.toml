@@ -1,0 +1,8 @@
+name = "coap-udp-example"
+main = "worker-udp.mjs"
+compatibility_date = "2026-12-16"
+
+# For `wrangler dev`. In the cloud, a Spectrum application sends the traffic to the Worker.
+[[connect]]
+protocol = "udp"
+port = 5683

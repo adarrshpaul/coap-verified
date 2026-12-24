@@ -13,7 +13,9 @@ export default { fetch: app.fetch };   // Cloudflare Workers
 // export const handler = app.lambda;  // AWS Lambda (use token: process.env.COAP_TOKEN)
 // createServer(app.node).listen(8080) // Cloud Run
 // await serveUdp(app)                 // UDP, from 'coap-verified/udp'
+// export default { connect: serveUdpFlow(app, { insecure: true }) }  // Workers with UDP (beta), 'coap-verified/workers-udp'
 ```
 
-Serverless platforms do not accept UDP. Put `coap-gateway` in front of them. See the
+Lambda, Cloud Run and Azure Functions do not accept UDP. Put `coap-gateway` in front of them. Workers accept UDP in a
+beta, without encryption and with a state that ends with the flow. See the
 [repository README](https://github.com/adarrshpaul/coap-verified) for the full picture and the limits.

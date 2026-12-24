@@ -18,8 +18,9 @@ def free_port(kind):
         return s.getsockname()[1]
 
 
-UDP = {n: free_port(socket.SOCK_DGRAM) for n in ("rust", "fixed", "python", "node", "gw_py", "gw_node", "gw_cf")}
-TCP = {n: free_port(socket.SOCK_STREAM) for n in ("python", "node", "cf", "ws")}
+UDP = {n: free_port(socket.SOCK_DGRAM) for n in ("rust", "fixed", "python", "node", "gw_py", "gw_node", "gw_cf", "cf_udp", "cf_tight")}
+TCP = {n: free_port(socket.SOCK_STREAM) for n in ("python", "node", "cf", "ws", "cf_udp", "cf_tight")}
+IDLE = 2
 
 
 def gateway(udp, tcp):
@@ -38,6 +39,17 @@ def wrangler(tcp, *args):
     return [*cmd, *args], TS, {"WRANGLER_SEND_METRICS": "false", "CI": "1"}
 
 
+def udp_worker(name, limits=""):
+    """Workers get UDP ports from the configuration only."""
+    folder = TS / ".wrangler"
+    folder.mkdir(exist_ok=True)
+    text = (TS / "wrangler.udp.toml").read_text()
+    text = text.replace('"worker-udp.mjs"', '"../worker-udp.mjs"').replace("port = 5683", f"port = {UDP[name]}\n{limits}")
+    config = folder / f"{name}.toml"
+    config.write_text(text)
+    return wrangler(name, "-c", str(config))
+
+
 SERVERS = [
     ([ROOT / "target/debug/examples/udp_server", f"127.0.0.1:{UDP['rust']}"], ROOT, {}),
     ([ROOT / "target/debug/examples/fixed_server", f"127.0.0.1:{UDP['fixed']}"], ROOT, {}),
@@ -47,6 +59,8 @@ SERVERS = [
     (["node", "server.mjs"], TS, {**TOKEN, "PORT": str(TCP["node"])}),
     wrangler("cf", "--var", "COAP_TOKEN:interop"),
     wrangler("ws", "../../tests/interop/open_worker.mjs"),
+    udp_worker("cf_udp"),
+    udp_worker("cf_tight", f"idle_timeout_ms = {IDLE * 1000}\nmax_pending_bytes = 8192\n"),
     gateway("gw_py", "python"),
     gateway("gw_node", "node"),
     gateway("gw_cf", "cf"),
@@ -59,6 +73,7 @@ CHECKS = {
     "gateway to Python ASGI": f"coap://127.0.0.1:{UDP['gw_py']}",
     "gateway to Node HTTP": f"coap://127.0.0.1:{UDP['gw_node']}",
     "gateway to Workers runtime": f"coap://127.0.0.1:{UDP['gw_cf']}",
+    "Workers runtime, UDP": f"coap://127.0.0.1:{UDP['cf_udp']}",
     "Workers runtime, WebSocket": f"coap+ws://127.0.0.1:{TCP['ws']}",
 }
 
@@ -80,10 +95,12 @@ def main():
         for port in TCP.values():
             wait_for_tcp(port)
         time.sleep(1)
-        client = ROOT / "tests/interop/client.py"
+        folder = ROOT / "tests/interop"
+        commands = {name: [folder / "client.py", uri] for name, uri in CHECKS.items()}
+        commands["Workers runtime, UDP with small limits"] = [folder / "worker_udp.py", str(UDP["cf_tight"]), str(IDLE)]
         checks = {
-            name: subprocess.Popen([sys.executable, client, uri], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-            for name, uri in CHECKS.items()
+            name: subprocess.Popen([sys.executable, *command], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            for name, command in commands.items()
         }
         for name, process in checks.items():
             output = process.communicate(timeout=120)[0]

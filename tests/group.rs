@@ -391,3 +391,13 @@ fn encrypted_errors_to_a_group_request_are_not_sent() {
         assert_eq!(e.poll(20_000).len(), answers, "{code:?}");
     }
 }
+
+#[test]
+fn a_group_reservation_never_goes_back() {
+    for start in [1 << 40, u64::MAX - 5, u64::MAX] {
+        let mut g = group(1);
+        g.restore(start, [1; 16]);
+        assert!(g.reserve(100) >= start);
+        assert!(g.protect_request(&put(), To::Everyone).is_err());
+    }
+}

@@ -239,13 +239,12 @@ impl Credential {
             return None;
         }
         let mut r = Reader(ccs);
-        let mut found = None;
+        let (mut found, mut subject) = (None, None);
         for _ in 0..r.expect(5)? {
             match r.head()? {
-                (0, 2) => {
-                    r.string(3)?;
-                }
-                (0, 8) => {
+                // A name that comes two times is not valid (RFC 8949 section 5.6).
+                (0, 2) if subject.is_none() => subject = Some(r.string(3)?),
+                (0, 8) if found.is_none() => {
                     let only_key = r.expect(5)? == 1 && r.head()? == (0, 1);
                     found = Some(Self::parse_key(&mut r).filter(|_| only_key)?);
                 }
@@ -256,19 +255,19 @@ impl Credential {
     }
 
     fn parse_key(r: &mut Reader) -> Option<Key> {
-        let (mut kid, mut x, mut kty, mut crv) = (None, None, 0, 0);
+        let (mut kid, mut x, mut kty, mut crv, mut alg) = (None, None, None, None, None);
         // 2 or 3: compressed form with the sign of y.
         let (mut tag, mut y) = (None, None);
         for _ in 0..r.expect(5)? {
             match r.head()? {
-                (0, 1) => kty = r.expect(0)?,
-                (0, 2) => kid = Some(r.bytes()?.to_vec()),
+                (0, 1) if kty.is_none() => kty = Some(r.expect(0)?),
+                (0, 2) if kid.is_none() => kid = Some(r.bytes()?.to_vec()),
                 // ES256, the only algorithm for this kind of key here.
-                (0, 3) if r.head()? == (1, 6) => {}
-                (1, 0) => crv = r.expect(0)?,
-                (1, 1) => x = Some(r.bytes()?),
+                (0, 3) if alg.is_none() => alg = Some(r.head()?),
+                (1, 0) if crv.is_none() => crv = Some(r.expect(0)?),
+                (1, 1) if x.is_none() => x = Some(r.bytes()?),
                 // The y coordinate, or only its sign.
-                (1, 2) => match r.head()? {
+                (1, 2) if tag.is_none() => match r.head()? {
                     (2, n) => {
                         let bytes: &[u8; 32] = r.take(n)?.try_into().ok()?;
                         y = Some(bytes);
@@ -280,7 +279,8 @@ impl Credential {
                 _ => return None,
             }
         }
-        let key = point(tag.unwrap_or(2), x?).filter(|_| (kty, crv) == (2, 1))?;
+        let key = point(tag.unwrap_or(2), x?)
+            .filter(|_| (kty, crv) == (Some(2), Some(1)) && matches!(alg, None | Some((1, 6))))?;
         if let Some(y) = y {
             // The full point must be on the curve.
             let point = key.to_encoded_point(false);
@@ -937,3 +937,7 @@ fn error(e: EdhocError) -> Response {
 #[cfg(test)]
 #[path = "edhoc_vectors.rs"]
 mod vectors;
+
+#[cfg(test)]
+#[path = "edhoc_audit.rs"]
+mod audit;

@@ -642,7 +642,8 @@ impl<C: Cipher> Context<C> {
     /// [`OscoreError::NotReserved`] until you reserve again. One write is enough for `count`
     /// messages, and a crash can never cause a number to be used two times.
     pub fn reserve(&mut self, count: u32) -> State {
-        let limit = self.state.sender_sequence + u64::from(count);
+        // Damaged storage can give any number. A small one must never follow a large one.
+        let limit = self.state.sender_sequence.saturating_add(u64::from(count));
         self.reserved = Some(limit);
         State {
             sender_sequence: limit,

@@ -24,3 +24,9 @@ status: implemented on branch claude/independent-evidence, in a pull request, no
 - `cargo-mutants` leaves copies of the project in `$TMPDIR` when you stop it. They used 13 GB. `check.sh clean` deletes them.
 - Workflows: `ci.yml` (pull request), `nightly.yml` (fuzzers with a saved corpus, new seeds), `mutation.yml` (Sunday).
 - GitHub stops scheduled workflows after 60 days without a commit.
+- Workers receive UDP since 2026-12-16 (public beta, through Spectrum, paid plan). `serveUdpFlow` in `workers-udp.ts` uses it.
+  It has no encryption, and its state ends with the flow. We tested it in the local runtime only, not in a Cloudflare account.
+- `engine.ts` holds the server rules for `udp.ts` and `workers-udp.ts`. Change the rules there.
+- On this Mac, `wasm-pack` is an Intel program and its build fails. First run
+  `cargo build --lib --release --target wasm32-unknown-unknown` in `bindings/wasm`. Then run `npm run build`.
+- A mutation run can stop with "shutdown signal". The probable cause is a loop that fills the memory. `mutation.yml` has a limit now.

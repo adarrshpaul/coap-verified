@@ -365,3 +365,31 @@ fn ids_in_messages_are_checked() {
     assert!(!new(&[1; 8], &[1; 200]));
     assert!(!new(&[1; 7], &[1; 201]));
 }
+
+/// A damaged number near the end must stop the sender. It must not become a small number that was used before.
+#[test]
+fn a_reservation_never_goes_back() {
+    for start in [0, (1 << 40) - 2, 1 << 40, u64::MAX - 5, u64::MAX] {
+        let mut c = client();
+        let damaged = State {
+            sender_sequence: start,
+            ..State::default()
+        };
+        c.restore(damaged, [1; 8]);
+        let saved = c.reserve(100);
+        assert!(saved.sender_sequence >= start, "{start}: {saved:?}");
+        let sent = (0..5)
+            .filter(|_| {
+                let m = Message::new(Type::Confirmable, Code::GET, 1);
+                c.protect_request(&m).is_ok()
+            })
+            .count();
+        let expected = match start {
+            0 => 5,
+            // RFC 8613 section 7.2.1: 2^40 - 1 is the last number.
+            n if n < 1 << 40 => 2,
+            _ => 0,
+        };
+        assert_eq!(sent, expected, "{start}");
+    }
+}

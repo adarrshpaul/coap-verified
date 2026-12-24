@@ -38,6 +38,10 @@
     "./udp": {
       "types": "./dist/udp.d.ts",
       "default": "./dist/udp.js"
+    },
+    "./workers-udp": {
+      "types": "./dist/workers-udp.d.ts",
+      "default": "./dist/workers-udp.js"
     }
   },
   "scripts": {

@@ -139,7 +139,8 @@ impl Receiver {
         let next = (self.highest / MAX_PAYLOADS + 1) * MAX_PAYLOADS;
         let mut lost = self.missing(0, next);
         if lost.is_empty() {
-            lost = self.missing(next, next + MAX_PAYLOADS);
+            // All later blocks are missing. `missing` returns one set at most.
+            lost = self.missing(next, u32::MAX);
         }
         Step::Missing(lost)
     }

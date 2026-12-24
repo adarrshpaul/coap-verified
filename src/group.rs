@@ -215,7 +215,7 @@ impl Group {
     /// Reserves the next `count` sequence numbers. Save the result in permanent memory before
     /// you send more. See [`Context::reserve`](crate::oscore::Context::reserve).
     pub fn reserve(&mut self, count: u32) -> u64 {
-        let limit = self.sequence + u64::from(count);
+        let limit = self.sequence.saturating_add(u64::from(count));
         self.reserved = Some(limit);
         limit
     }
