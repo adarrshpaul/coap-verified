@@ -209,7 +209,7 @@ fn simulate(seed: u64, days: u64, start: u64) -> Count {
                         }
                     }
                 }
-                server_crash |= rng.next() % 300 == 0;
+                server_crash |= rng.next().is_multiple_of(300);
             }
             Job::ToClient(to, bytes) => {
                 if to == address {
@@ -237,9 +237,9 @@ fn simulate(seed: u64, days: u64, start: u64) -> Count {
                     }
                     jobs.insert((now + 1, rng.next()), Job::ToServer(from, b));
                 }
-                client_crash = rng.next() % 2000 == 0;
-                server_crash = rng.next() % 2000 == 0;
-                if rng.next() % 500 == 0 {
+                client_crash = rng.next().is_multiple_of(2000);
+                server_crash = rng.next().is_multiple_of(2000);
+                if rng.next().is_multiple_of(500) {
                     address += 1; // The router gives a new port.
                 }
                 jobs.insert((now + 1000 + rng.next() % 9000, rng.next()), Job::Tick);

@@ -139,7 +139,7 @@ fn piv(option: &[u8]) -> Vec<u8> {
 fn simulate(seed: u64, store: Store) -> Result<Seen, String> {
     let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
     let mut seen = Seen::default();
-    let sticky = seed % 2 == 0;
+    let sticky = seed.is_multiple_of(2);
     let secret = [seed as u8; 16];
     let mut boot = 0;
     let mut nodes: Vec<Node> = (0..NODES).map(|_| node(&mut rng, 0)).collect();
