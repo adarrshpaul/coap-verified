@@ -99,11 +99,11 @@ jobs:
       - run: docker build -f gateway/Dockerfile -t coap-gateway .
       - name: The image starts and stops
         run: |
-          docker run -d --name g --read-only --cap-drop ALL -p 9090:9090 \
+          trap 'docker logs gateway' EXIT
+          docker run -d --name gateway --read-only --cap-drop ALL -p 9090:9090 \
             -e COAP_TARGET=https://function.example -e COAP_TOKEN=x -e COAPS_LISTEN=0.0.0.0:5684 \
             -e COAP_ADMIN_LISTEN=0.0.0.0:9090 \
             -e COAP_DEVICES='{"sensor-1":"00112233445566778899aabbccddeeff"}' coap-gateway
           curl -sSf --retry 10 --retry-all-errors --retry-delay 1 http://127.0.0.1:9090/readyz
-          docker stop g
-          docker logs g
-          test "$(docker inspect -f '{{.State.ExitCode}}' g)" = 0
+          docker stop gateway
+          test "$(docker inspect -f '{{.State.ExitCode}}' gateway)" = 0
