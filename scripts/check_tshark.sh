@@ -4,8 +4,10 @@ set -eu
 cd "$(dirname "$0")/.."
 cargo test --quiet --test pcap_trace
 # No pipe after tshark: a tshark error must stop this script and stay visible.
+# The capture goes in through a pipe, because some systems (Ubuntu in CI) do not let
+# tshark open files in this folder.
 count() {
-    lines=$(tshark -r target/coap-verified.pcap -Y "$1")
+    lines=$(cat target/coap-verified.pcap | tshark -r - -Y "$1")
     printf '%s' "$lines" | grep -c '' || true
 }
 messages=$(count coap)
