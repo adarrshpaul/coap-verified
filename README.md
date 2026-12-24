@@ -59,7 +59,7 @@ All of these run on GitHub, so you can read the logs and do not have to trust us
 
 `scripts/check.sh clean` deletes the build output.
 
-**We found and repaired many faults in our own code this way.** [All 27 entries](docs/EVIDENCE.md#what-the-judges-found)
+**We found and repaired many faults in our own code this way.** [All 33 entries](docs/EVIDENCE.md#what-the-judges-found)
 say what was wrong and what found it, including the serious ones: a replayed "unlock" that worked after a power loss, and
 a flood that made a command run two times. [What is still open](docs/EVIDENCE.md#still-open) is there too.
 
@@ -197,8 +197,8 @@ the test for each, and what is still open. In short:
   the sender address can be false.
 - The DTLS code is OpenSSL. The part that connects it to many devices is ours. Nobody outside this
   project has reviewed it.
-- The gateway decrypts DTLS, so it is a trusted part of the system. OSCORE encrypts from end to end, but only the Rust
-  library has it. Save the result of `oscore::Context::reserve` before you send: a sequence number that is used twice breaks the encryption.
+- The gateway decrypts DTLS, so it is a trusted part of the system. OSCORE encrypts from end to end. The Rust
+  library has it, and TypeScript has it for servers (`SecureApp`). In Rust, save the result of `oscore::Context::reserve` before you send: a sequence number that is used twice breaks the encryption.
 - `request.identity` is empty if the app has no token, because anyone could then send a false name.
 - Give the gateway and the function the same `COAP_TOKEN`. Without it, anyone can call the function.
 - With DTLS, a false sender address gets one answer that is smaller than its request. Without DTLS it gets at most

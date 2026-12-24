@@ -24,7 +24,8 @@ one, so the server still checks the encryption.
 
 **Several gateways.** Each gateway puts its own number into the Connection IDs that it gives out. If a packet arrives at
 the wrong gateway, that one sends it to the owner, and the answer goes back the same way. Set `COAP_CLUSTER_PEERS`,
-`COAP_CLUSTER_LISTEN` and `COAP_CLUSTER_KEY`; the AWS and Google Cloud modules do it. If the owner stops, its devices
+`COAP_CLUSTER_LISTEN` and `COAP_CLUSTER_KEY`; the AWS and Google Cloud modules do it. A gateway accepts messages only
+from the addresses in this list, so give the address that each gateway sends from. The AWS module permits 4 gateways. If the owner stops, its devices
 make a new session. A device without Connection IDs must reach the same gateway each time.
 
 **Several functions, one device (OSCORE).** `SecureApp` saves "this command is taken" with a compare-and-swap **before**

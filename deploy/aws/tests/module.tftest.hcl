@@ -129,3 +129,12 @@ run "bad_device_name" {
   }
   expect_failures = [var.devices]
 }
+
+# Cloud Map gives at most 8 addresses. During an update, there are two times as many tasks.
+run "dns_shows_all_tasks" {
+  variables {
+    instances = 5
+  }
+  command         = plan
+  expect_failures = [var.instances]
+}

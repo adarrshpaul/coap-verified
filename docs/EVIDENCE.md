@@ -73,6 +73,20 @@ simulated networks and the comparison of our two servers. These faults were in o
 | A credential with the same field two times was accepted, and the last one counted. It comes from your configuration, not from the network. | reading, after advice on CBOR parsers |
 | A damaged saved number near the maximum became a small number in a release build. After one more restart, OSCORE could then use old numbers again. Our own storage format has a checksum, so this needs a different format. | reading |
 
+## Third round: several servers for one device
+
+We read all code again after the work on clusters and cloud stores. Each fault has a test that failed before the repair,
+except where the table says something else. The faults in the cluster and the stores were never in a release.
+
+| Fault | Found by |
+|---|---|
+| **Somebody inside the network could copy a "hello" between two gateways, send it from another machine and get the traffic of one gateway.** The records stay encrypted, but the devices lost their sessions. [SECURITY.md](SECURITY.md) said that this attack fails. That was wrong. | reading |
+| **A command got lost if the database wrote it but its reply did not arrive.** The cloud libraries write again, get a conflict with their own first write, and we took it for a different server. The device got 5.03. | reading |
+| **The gateway wrote a device key to its log** if the list of devices had a wrong form. A comment in the code said that this cannot happen. | strict lints, then reading |
+| `{:?}` of an EDHOC session showed the secrets from which the OSCORE keys come. | reading |
+| A renamed deployment got an empty table with the old keys, so old commands were valid again. | reading |
+| More than 8 gateways on AWS would not find each other, because Cloud Map shows only 8 addresses. The module now permits 4. | reading, then the AWS documentation |
+
 The big-endian test also found a difference in `coap-lite` 0.13.3, which we use only for comparison: it reads large
 option numbers in the wrong byte order there. We skip that comparison on such processors.
 

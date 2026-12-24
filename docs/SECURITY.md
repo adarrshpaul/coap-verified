@@ -140,6 +140,7 @@ This area is newer than the ten above.
 | Attack | Result | Evidence |
 |---|---|---|
 | A false or old message on the port between gateways | Holds: each has an HMAC and a time, and is refused after 30 seconds. Within that time, a copy only repeats a DTLS record, which DTLS refuses | `gateway/src/cluster.rs`, `cluster.py` |
+| A copied "hello" from another machine, to get the traffic of a gateway | Repaired: it worked for up to 30 seconds. Now only addresses from `COAP_CLUSTER_PEERS` count, and a live gateway cannot change its address. **Open**: a machine in the same network that can send with the address of a listed gateway. Let only the gateways reach this port, as our modules do | `gateway/src/cluster.rs` |
 | Somebody inside the network reads that port | **Open**: the frames are signed, not encrypted. They hold DTLS records, so only addresses and Connection IDs are visible | |
 | A false key ID or Connection ID, to reach another server or to make many objects | Holds: it is only a hint, the server checks the encryption, and the Worker asks for the device first | `src/route.rs`, `workers-udp.test.mjs` |
 | Two functions get the same command, or use the same encryption number | Holds with a store that compares before it writes | `tests/cluster.rs` |

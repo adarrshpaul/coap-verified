@@ -50,8 +50,11 @@ export interface PlainResponse {
 interface StoredRecord {
   /** Sequence numbers, see `State` in the Rust core. */
   state?: string;
-  /** The last requests. Without `answer`: a server runs it now, or stopped while it ran. */
-  requests: { id: string; answer?: { code: number; options: [number, string][]; payload: string } }[];
+  /**
+   * The last requests. Without `answer`: a server runs it now, or stopped while it ran. `by` is a
+   * random name of the write that added it.
+   */
+  requests: { id: string; by?: string; answer?: { code: number; options: [number, string][]; payload: string } }[];
   removed?: true;
 }
 
@@ -144,16 +147,20 @@ export class SecureApp extends CoapApp {
             refusal?: PlainResponse;
           };
           if (!claim.save) return claim.refusal!;
-          const requests = [...record.requests, { id }].slice(-KEEP);
-          const next: StoredRecord = { state: hex(claim.save), requests };
-          if (await store.save(key, JSON.stringify(next), stored?.version)) {
-            if (claim.refusal) return await this.#keep(key, id, claim.refusal);
-            // From here, no other server can run this request.
-            const r = await this.#app.dispatch(claim.request!, device.name, false, id);
-            const sealed = keys.seal(claim.binding!, parseCode(r.code), r.options, r.payload) as PlainResponse;
-            return await this.#keep(key, id, sealed);
+          try {
+            const by = crypto.randomUUID();
+            const requests = [...record.requests, { id, by }].slice(-KEEP);
+            const next: StoredRecord = { state: hex(claim.save), requests };
+            if (await this.#claimed(key, next, stored?.version, id, by)) {
+              if (claim.refusal) return await this.#keep(key, id, claim.refusal);
+              // From here, no other server can run this request.
+              const r = await this.#app.dispatch(claim.request!, device.name, false, id);
+              const sealed = keys.seal(claim.binding!, parseCode(r.code), r.options, r.payload) as PlainResponse;
+              return await this.#keep(key, id, sealed);
+            }
+          } finally {
+            claim.binding?.free();
           }
-          claim.binding?.free();
         }
         if (Date.now() > end) return refuse(0xa3, known ? 'the result is not known' : 'too many requests');
         // Different pauses, so that two servers do not meet again and again.
@@ -162,6 +169,25 @@ export class SecureApp extends CoapApp {
     } finally {
       keys.free();
     }
+  }
+
+  /**
+   * Saves a claim and says if this write is the one in the store. If the reply to a write is lost,
+   * the libraries of the clouds write again, and the store then reports a conflict with our own
+   * first write. Only `by` shows that. Never use a claim if this gives `false` or throws.
+   */
+  async #claimed(key: string, next: StoredRecord, version: unknown, id: string, by: string): Promise<boolean> {
+    const { store } = this.#options;
+    const saved = await store.save(key, JSON.stringify(next), version).then(
+      (ok) => ({ ok }),
+      (error: unknown) => ({ ok: false, error }),
+    );
+    if (saved.ok) return true;
+    const now = await store.load(key);
+    const record: StoredRecord | undefined = now && JSON.parse(now.data);
+    if (record?.requests.some((r) => r.id === id && r.by === by)) return true;
+    if ('error' in saved) throw saved.error;
+    return false;
   }
 
   /** Keeps the answer for a repeated request. The answer also goes out if this fails. */

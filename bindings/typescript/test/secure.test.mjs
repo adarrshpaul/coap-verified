@@ -218,3 +218,54 @@ test('a failure of the store never runs the handler', async () => {
   }
   assert.equal(runs, 0);
 });
+
+// The libraries of the clouds repeat a write if its reply is lost. The second one then reports a
+// conflict with the first one, which is their own.
+const lost = {
+  'reports a conflict': () => false,
+  'throws': () => {
+    throw new Error('connection lost');
+  },
+};
+for (const [name, reply] of Object.entries(lost)) {
+  for (const busy of [false, true]) {
+    test(`a write that succeeds but ${name} does not lose the command (${busy ? 'another' : 'no'} write follows)`, async () => {
+      const inner = memoryStore();
+      let writes = 0;
+      const store = {
+        load: (k) => inner.load(k),
+        async save(k, data, version) {
+          const ok = await inner.save(k, data, version);
+          if (++writes > 1) return ok;
+          assert.equal(ok, true);
+          if (busy) {
+            const { data: d, version: v } = await inner.load(k);
+            const record = JSON.parse(d);
+            record.requests.push({ id: 'another' });
+            assert.equal(await inner.save(k, JSON.stringify(record), v), true);
+          }
+          return reply();
+        },
+      };
+      let runs = 0;
+      const [app, second] = cluster(store, () => `run ${++runs}`, { waitMs: 100 });
+      const door = device();
+      const r = door.make('lock');
+      const m = door.read(r, await app.handle(r.bytes));
+      assert.deepEqual([m.code, text(m.payload), runs], ['2.04', 'run 1', 1]);
+      assert.equal(text(door.read(r, await second.handle(r.bytes)).payload), 'run 1');
+      assert.equal(runs, 1);
+    });
+  }
+}
+
+test('a store that fails before it writes runs nothing', async () => {
+  const inner = memoryStore();
+  let runs = 0;
+  const broken = { load: (k) => inner.load(k), save: async () => { throw new Error('no connection'); } };
+  const [app] = cluster(broken, () => `${++runs}`);
+  const door = device();
+  const reply = await app.handle(door.make('lock').bytes).catch(() => undefined);
+  assert.notEqual(reply && decode(reply).code, '2.04');
+  assert.equal(runs, 0);
+});

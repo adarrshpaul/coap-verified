@@ -552,7 +552,6 @@ pub struct Initiator {
 }
 
 /// The client side after it authenticated the server.
-#[derive(Debug)]
 pub struct Session {
     /// The new keys. The server is not sure about the client before it has `message_3`.
     pub context: Context,
@@ -562,6 +561,16 @@ pub struct Session {
     message_3: Vec<u8>,
     prk_4e3m: Hash,
     th_4: Hash,
+}
+
+/// Does not print the keys.
+impl core::fmt::Debug for Session {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Session")
+            .field("context", &self.context)
+            .field("peer", &self.peer)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Initiator {

@@ -35,7 +35,8 @@ Who can connect with encryption (one or both):
 
 Several gateways behind one load balancer (all three, or none):
   COAP_CLUSTER_PEERS   host:port of all gateways, with commas. A DNS name can have many
-                       addresses, and this gateway can be in the list
+                       addresses, and this gateway can be in the list. Frames from other
+                       addresses are ignored
   COAP_CLUSTER_LISTEN  UDP address for the other gateways, for example 0.0.0.0:5685.
                        Do not open this port to the internet
   COAP_CLUSTER_KEY     the same secret for all, 64 or more hex digits
@@ -121,10 +122,18 @@ pub struct Settings {
     pub drain: Duration,
 }
 
+/// The text of the error can contain a key or a token from the input, so give only its position.
+fn json_error(e: &serde_json::Error) -> String {
+    let problem = match e.classify() {
+        serde_json::error::Category::Data => "a field is missing, unknown or has a wrong type",
+        _ => "not valid JSON",
+    };
+    format!("{problem} (line {}, column {})", e.line(), e.column())
+}
+
 pub fn parse_devices(json: &str) -> Result<Devices, String> {
-    // The error of serde_json has a position and no content, so it shows no key.
     let raw: HashMap<String, String> =
-        serde_json::from_str(json).map_err(|e| format!("devices: {e}"))?;
+        serde_json::from_str(json).map_err(|e| format!("devices: {}", json_error(&e)))?;
     raw.into_iter()
         .map(|(name, hex)| {
             if !is_identity(&name) {
@@ -142,7 +151,7 @@ pub fn parse_devices(json: &str) -> Result<Devices, String> {
 }
 
 pub fn parse_revoked(json: &str) -> Result<HashSet<String>, String> {
-    serde_json::from_str(json).map_err(|e| format!("revoked names: {e}"))
+    serde_json::from_str(json).map_err(|e| format!("revoked names: {}", json_error(&e)))
 }
 
 /// Names go into an HTTP header, so only plain characters are permitted.
@@ -198,9 +207,8 @@ impl Settings {
                 url,
                 token: text("COAP_TOKEN"),
             }],
-            (None, Some(json)) => {
-                serde_json::from_str(&json).unwrap_or_else(|e| fail(&format!("COAP_ROUTES: {e}")))
-            }
+            (None, Some(json)) => serde_json::from_str(&json)
+                .unwrap_or_else(|e| fail(&format!("COAP_ROUTES: {}", json_error(&e)))),
             _ => fail("set COAP_TARGET or COAP_ROUTES (not both)"),
         };
         let mut routes: Vec<Route> = raw.into_iter().map(route).collect();
@@ -286,6 +294,19 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn errors_do_not_show_secrets() {
+        for bad in [
+            r#""5ec4e7""#,
+            r#"{"a":5647}"#,
+            r#"["5ec4e7"]"#,
+            r#"{"a":["5ec4e7"]}"#,
+        ] {
+            let e = parse_devices(bad).unwrap_err();
+            assert!(!e.contains("5ec4e7") && !e.contains("5647"), "{e}");
+        }
+    }
 
     #[test]
     fn devices() {

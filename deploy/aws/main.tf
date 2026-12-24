@@ -14,9 +14,13 @@ variable "region" {
 }
 
 variable "instances" {
-  description = "Gateway tasks, in two availability zones."
+  description = "Gateway tasks, in two availability zones. Up to 4: DNS shows at most 8 gateways to each other, and an update runs the old and the new ones together."
   type        = number
   default     = 2
+  validation {
+    condition     = var.instances >= 1 && var.instances <= 4 && floor(var.instances) == var.instances
+    error_message = "instances must be 1 to 4"
+  }
 }
 
 variable "allowed_cidrs" {

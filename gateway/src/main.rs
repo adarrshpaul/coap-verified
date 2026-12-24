@@ -26,7 +26,7 @@ use coap_verified::server::{Policy, Response};
 use coap_verified::OptionNumber;
 use tokio::sync::mpsc;
 
-use cluster::{Cluster, Frame};
+use cluster::{Addresses, Cluster, Frame};
 use config::{fail, parse_devices, parse_revoked, DeviceSource, Devices, Settings};
 use dtls::{Dtls, SessionId};
 use metrics::Metrics;
@@ -75,8 +75,7 @@ const LINGER: Duration = Duration::from_secs(3);
 struct Neighbours {
     socket: UdpSocket,
     cluster: Cluster,
-    /// The newest DNS result.
-    addresses: Arc<Mutex<Vec<SocketAddr>>>,
+    addresses: Arc<Mutex<Addresses>>,
 }
 
 impl Neighbours {
@@ -89,27 +88,16 @@ impl Neighbours {
 }
 
 /// Finds the gateways again and again, because an autoscaler adds and removes them.
-async fn resolve(names: Vec<String>, addresses: Arc<Mutex<Vec<SocketAddr>>>) {
+async fn resolve(names: Vec<String>, addresses: Arc<Mutex<Addresses>>) {
     loop {
-        let mut found = Vec::new();
-        let mut complete = true;
-        for name in &names {
-            match tokio::net::lookup_host(name).await {
-                Ok(a) => found.extend(a),
-                Err(e) => {
-                    complete = false;
-                    eprintln!("error: cluster peer {name}: {e}");
-                }
+        for (i, name) in names.iter().enumerate() {
+            let answer = tokio::net::lookup_host(name).await;
+            if let Err(e) = &answer {
+                eprintln!("error: cluster peer {name}: {e}");
             }
-        }
-        if let Ok(mut a) = addresses.lock() {
-            // A DNS failure must not end the cluster.
-            if !complete {
-                found.extend(a.iter());
+            if let Ok(mut a) = addresses.lock() {
+                a.update(i, answer.ok().map(Iterator::collect), Instant::now());
             }
-            found.sort_unstable();
-            found.dedup();
-            *a = found;
         }
         tokio::time::sleep(Duration::from_secs(5)).await;
     }
@@ -187,6 +175,9 @@ impl Gateway {
         let Some(n) = &mut self.neighbours else {
             return;
         };
+        if !n.addresses.lock().is_ok_and(|a| a.contains(from.ip())) {
+            return;
+        }
         match n.cluster.unpack(from, bytes) {
             Some(Frame::Hello(id)) => n.cluster.hello(id, from, Instant::now()),
             Some(Frame::ToOwner(route, datagram)) => self.records(route, datagram).await,
@@ -280,7 +271,7 @@ impl Gateway {
         let now = Instant::now();
         if let Some(n) = &mut self.neighbours {
             n.cluster.tick(now);
-            let addresses = n.addresses.lock().map(|a| a.clone()).unwrap_or_default();
+            let addresses = n.addresses.lock().map(|a| a.all()).unwrap_or_default();
             for to in addresses {
                 n.send(&Frame::Hello(n.cluster.id()), to).await;
             }
@@ -371,7 +362,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             d.set_cid_prefix(cluster.id());
             let socket = UdpSocket::bind(c.listen).await?;
             println!("listening for other gateways on {}", socket.local_addr()?);
-            let addresses = Arc::new(Mutex::new(Vec::new()));
+            let addresses = Arc::new(Mutex::new(Addresses::default()));
             tokio::spawn(resolve(c.peers, addresses.clone()));
             neighbours = Some(Neighbours {
                 socket,

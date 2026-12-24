@@ -9,7 +9,7 @@
 //! Gateways find each other with a signed message each second. Datagrams of devices stay encrypted
 //! between the gateways, and each frame is signed.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -34,6 +34,8 @@ const MAX_AGE: u64 = 30;
 /// A gateway that is silent for this time has stopped.
 const SILENT: Duration = Duration::from_secs(5);
 const MAX_PEERS: usize = 1000;
+/// A gateway that stops leaves DNS first and then ends its exchanges. Until then it needs its peers.
+const KEEP_ADDRESS: Duration = Duration::from_secs(60);
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Frame<'a> {
@@ -175,10 +177,14 @@ impl Cluster {
         }
     }
 
-    /// Remembers a gateway.
+    /// Remembers a gateway. A gateway never changes its address, so a hello with the ID of a live
+    /// gateway from a different address is a copy.
     pub fn hello(&mut self, id: NodeId, from: SocketAddr, now: Instant) {
-        let is_new = !self.peers.contains_key(&id);
-        if id != self.id && (!is_new || self.peers.len() < MAX_PEERS) {
+        let ok = match self.peers.get(&id) {
+            Some((address, seen)) => *address == from || now.duration_since(*seen) >= SILENT,
+            None => self.peers.len() < MAX_PEERS,
+        };
+        if ok && id != self.id {
             self.peers.insert(id, (from, now));
         }
     }
@@ -186,6 +192,36 @@ impl Cluster {
     pub fn tick(&mut self, now: Instant) {
         self.peers
             .retain(|_, (_, seen)| now.duration_since(*seen) < SILENT);
+    }
+}
+
+/// The addresses from the list of gateways. The signature of a frame does not cover the address of
+/// its sender, so a frame from a different machine is a copy.
+#[derive(Default)]
+pub struct Addresses(HashMap<(usize, SocketAddr), Instant>);
+
+impl Addresses {
+    /// Stores one DNS answer for the name with this index. `None`: the lookup failed, which must
+    /// not end the cluster.
+    pub fn update(&mut self, name: usize, answer: Option<Vec<SocketAddr>>, now: Instant) {
+        match answer {
+            Some(found) => self.0.extend(found.into_iter().map(|a| ((name, a), now))),
+            None => {
+                let known = self.0.iter_mut().filter(|((n, _), _)| *n == name);
+                known.for_each(|(_, seen)| *seen = now);
+            }
+        }
+        self.0
+            .retain(|_, seen| now.duration_since(*seen) < KEEP_ADDRESS);
+    }
+
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        let ip = ip.to_canonical();
+        self.0.keys().any(|(_, a)| a.ip().to_canonical() == ip)
+    }
+
+    pub fn all(&self) -> HashSet<SocketAddr> {
+        self.0.keys().map(|(_, a)| *a).collect()
     }
 }
 
@@ -253,6 +289,30 @@ mod tests {
     }
 
     #[test]
+    fn only_listed_addresses_are_gateways() {
+        let (mut list, start) = (Addresses::default(), Instant::now());
+        let at = |s: u64| start + Duration::from_secs(s);
+        let a: SocketAddr = "10.0.0.2:5685".parse().unwrap();
+        let b: SocketAddr = "10.0.0.3:5685".parse().unwrap();
+        assert!(!list.contains(a.ip()));
+        list.update(0, Some([a, b].to_vec()), start);
+        // A socket for IPv4 and IPv6 shows IPv4 senders in this form.
+        assert!(list.contains("::ffff:10.0.0.2".parse().unwrap()));
+        assert!(!list.contains("10.0.0.66".parse().unwrap()));
+        // A gateway that stops can still finish. Then its address can belong to somebody else.
+        list.update(0, Some([b].to_vec()), at(59));
+        assert!(list.contains(a.ip()));
+        list.update(0, Some([b].to_vec()), at(61));
+        assert!(!list.contains(a.ip()) && list.contains(b.ip()));
+        // DNS does not work for a long time, and the other name still works.
+        for s in (90..900).step_by(30) {
+            list.update(0, None, at(s));
+            list.update(1, Some([a].to_vec()), at(s));
+        }
+        assert_eq!(list.all(), HashSet::from([a, b]));
+    }
+
+    #[test]
     fn the_owner_is_known_until_it_is_silent() {
         let (mut a, now) = (Cluster::new(&[1; 32]).unwrap(), Instant::now());
         let b: SocketAddr = "10.0.0.2:5685".parse().unwrap();
@@ -262,9 +322,14 @@ mod tests {
         assert_eq!(a.owner(&datagram), None);
         a.hello([9, 9, 9], b, now);
         assert_eq!(a.owner(&datagram), Some(b));
+        a.hello([9, 9, 9], "10.0.0.66:5685".parse().unwrap(), now);
+        assert_eq!(a.owner(&datagram), Some(b), "a copied hello");
         a.hello(a.id(), b, now);
         assert_eq!(a.len(), 1, "a gateway is not its own peer");
         a.tick(now + SILENT);
         assert_eq!(a.owner(&datagram), None);
+        let new = "10.0.0.4:5685".parse().unwrap();
+        a.hello([9, 9, 9], new, now + SILENT);
+        assert_eq!(a.owner(&datagram), Some(new));
     }
 }
