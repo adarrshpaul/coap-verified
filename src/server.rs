@@ -18,6 +18,7 @@ use alloc::vec::Vec;
 use crate::block::BlockValue;
 use crate::codec::CoapPacket;
 use crate::error::{CoapError, ParseResult};
+use crate::hash::etag_of;
 use crate::message::{Code, MessageId, Type};
 use crate::option::{decode_uint, encode_uint, OptionNumber as N};
 use crate::owned::{collect, sorted, Message, OwnedOption};
@@ -71,11 +72,13 @@ pub struct ReplyContext {
     token: Vec<u8>,
     accept: Option<u32>,
     /// Response classes that the client does not want (RFC 7967).
-    pub(crate) no_response: u32,
+    pub(crate) no_response: u8,
     /// 0 to register, 1 to cancel (RFC 7641).
     pub(crate) observe: Option<u32>,
     pub(crate) block1: Option<BlockValue>,
     pub(crate) block2: Option<BlockValue>,
+    /// The request went to many servers.
+    pub(crate) multicast: bool,
 }
 
 /// A valid request.
@@ -217,13 +220,28 @@ impl ReplyContext {
             observe: None,
             block1: None,
             block2: None,
+            multicast: false,
         }
     }
 
     /// For the request inside an encrypted one: same transport and token.
     #[cfg(feature = "oscore")]
     pub(crate) fn inner(&self) -> Self {
-        Self::new(self.transport, &self.token)
+        Self {
+            multicast: self.multicast,
+            ..Self::new(self.transport, &self.token)
+        }
+    }
+
+    /// The request went to many servers, so errors get no answer.
+    pub fn is_multicast(&self) -> bool {
+        self.multicast
+    }
+
+    /// RFC 10020 section 3.1.2: no error answers to a multicast request. The question for a
+    /// proof of the address is an exception (section 6.3.1).
+    pub(crate) fn is_suppressed(&self, r: &Response) -> bool {
+        self.multicast && self.final_code(r).class != 2 && first(&r.options, N::ECHO).is_none()
     }
 
     pub fn is_confirmable(&self) -> bool {
@@ -264,7 +282,10 @@ impl ReplyContext {
         msg_type: Type,
         mid: u16,
     ) -> Vec<u8> {
-        if self.is_unwanted(response.code) {
+        if self.is_suppressed(response) {
+            return Vec::new();
+        }
+        if self.is_unwanted(self.final_code(response)) {
             return match (self.transport, msg_type) {
                 (Transport::Datagram { .. }, Type::Acknowledgement) => empty(msg_type, mid),
                 _ => Vec::new(),
@@ -288,6 +309,18 @@ impl ReplyContext {
         m.to_vec()
     }
 
+    /// The code after the checks of the handler's answer. No-Response applies to this one: a
+    /// client that wants only errors must see a 4.06.
+    fn final_code(&self, r: &Response) -> Code {
+        if !r.code.is_response() || Code::new(r.code.class, r.code.detail).is_none() {
+            return Code::INTERNAL_SERVER_ERROR;
+        }
+        match (self.accept, r.code, r.uint(N::CONTENT_FORMAT)) {
+            (Some(a), Code::CONTENT, Some(format)) if a != format => Code::NOT_ACCEPTABLE,
+            _ => r.code,
+        }
+    }
+
     /// 2.31 is a part of a block-wise upload, not a final response.
     pub(crate) fn is_unwanted(&self, code: Code) -> bool {
         code != Code::CONTINUE
@@ -301,17 +334,13 @@ impl ReplyContext {
         // Block options describe this hop. A handler cannot set them.
         r.options
             .retain(|(n, _)| !matches!(*n, N::BLOCK1 | N::BLOCK2));
-        if !r.code.is_response() || Code::new(r.code.class, r.code.detail).is_none() {
-            r = Response::new(Code::INTERNAL_SERVER_ERROR);
+        if self.final_code(&r) != r.code {
+            r = Response::new(self.final_code(&r));
         }
-        if let (Some(accept), Code::CONTENT, Some(format)) =
-            (self.accept, r.code, r.uint(N::CONTENT_FORMAT))
-        {
-            if accept != format {
-                r = Response::new(Code::NOT_ACCEPTABLE);
-            }
+        // 2.31 is about one block of the request. It has no body.
+        if r.code != Code::CONTINUE {
+            r = self.cut(r, policy);
         }
-        r = self.cut(r, policy);
         if let Some(block1) = self.block1 {
             r = r.option(N::BLOCK1, block1.encode(&mut [0; 4]));
         }
@@ -361,20 +390,13 @@ impl ReplyContext {
         out.options = r.options;
         if first(&out.options, N::ETAG).is_none() {
             // Lets the client see that the body changed between two blocks.
-            out = out.option(N::ETAG, &fnv1a(&r.payload).to_be_bytes());
+            out = out.option(N::ETAG, &etag_of(&r.payload));
         }
         if offset == 0 {
             out = out.option_uint(N::SIZE2, r.payload.len() as u32);
         }
         out.option(N::BLOCK2, block.encode(&mut [0; 4]))
     }
-}
-
-/// 64-bit FNV-1a. A change detector, not a security function.
-fn fnv1a(data: &[u8]) -> u64 {
-    data.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| {
-        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
-    })
 }
 
 fn ws_message(
@@ -527,7 +549,7 @@ pub(crate) fn check_request(
 ) -> Checked {
     context.no_response = first(&options, N::NO_RESPONSE)
         .filter(|v| v.len() < 2)
-        .and_then(decode_uint)
+        .and_then(|v| v.first().copied())
         .unwrap_or(0);
     let refused = context.clone();
     let fail = |code, text: &str| Err((refused, Response::error(code, text)));
@@ -537,6 +559,10 @@ pub(crate) fn check_request(
         .any(|(n, _)| matches!(*n, N::PROXY_URI | N::PROXY_SCHEME))
     {
         return fail(Code::PROXYING_NOT_SUPPORTED, "no proxy here");
+    }
+    // RFC 8768 section 3. All other elective options with a bad length are ignored.
+    if first(&options, N::HOP_LIMIT).is_some_and(|v| v.len() != 1 || v[0] == 0) {
+        return fail(Code::BAD_REQUEST, "invalid Hop-Limit");
     }
     let mut kept: Vec<OwnedOption> = Vec::with_capacity(options.len());
     for (number, value) in options {
@@ -560,6 +586,11 @@ pub(crate) fn check_request(
         .all(|(_, v)| core::str::from_utf8(v).is_ok());
     if !text_ok {
         return fail(Code::BAD_REQUEST, "URI option is not UTF-8");
+    }
+    // RFC 7252 section 5.10.1. A handler that uses the path for a file must never see them.
+    let dots = |(n, v): &OwnedOption| *n == N::URI_PATH && matches!(&v[..], b"." | b"..");
+    if kept.iter().any(dots) {
+        return fail(Code::BAD_REQUEST, "path has a dot segment");
     }
     if method.detail > Code::IPATCH.detail {
         return fail(Code::METHOD_NOT_ALLOWED, "unknown method");

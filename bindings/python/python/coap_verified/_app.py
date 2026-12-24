@@ -4,6 +4,7 @@ import asyncio
 import base64
 import hmac
 import inspect
+import ipaddress
 import json
 import logging
 import re
@@ -88,6 +89,8 @@ class Response:
 
     def _raw(self) -> Tuple[int, List[Option], bytes]:
         options = [(int(n), bytes(v)) for n, v in self.options]
+        if any(not 0 <= n <= 65535 for n, _ in options):
+            raise ValueError("an option number must be 0 to 65535")
         if self.content_format is not None:
             options.append((CONTENT_FORMAT, _uint(self.content_format)))
         return _code(self.code), options, bytes(self.payload)
@@ -132,20 +135,42 @@ def _to_response(result: Result, method: str) -> Response:
     raise TypeError(f"a handler returned {type(result).__name__}")
 
 
+def _is_loopback(host: str) -> bool:
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
 class App:
     """Routes CoAP requests to functions.
 
     token: if set, HTTP callers must send ``Authorization: Bearer <token>``. An empty token is
         an error, so that a missing secret cannot open the function to everyone.
+    authorize: called with each request before its handler, also for /.well-known/core. Return
+        True to permit it. Any other result gives 4.03 (Forbidden), and an exception gives 5.00.
+        ``request.identity`` is the device name that coap-gateway verified.
+    discovery: False hides the list of resources at /.well-known/core.
     recognize: extra critical option numbers that your handlers process, for example 1
         (If-Match) and 5 (If-None-Match). Requests with other critical options get 4.02.
     """
 
-    def __init__(self, *, token: Optional[str] = None, recognize: Sequence[int] = ()) -> None:
+    def __init__(
+        self,
+        *,
+        token: Optional[str] = None,
+        recognize: Sequence[int] = (),
+        authorize: Optional[Callable[[Request], Union[bool, Awaitable[bool]]]] = None,
+        discovery: bool = True,
+    ) -> None:
         if token is not None and not token:
             raise ValueError("token is empty")
         self._token = token
         self._recognize = list(recognize)
+        self._authorize = authorize
+        self._discovery = discovery
         self._routes: List[_Route] = []
 
     # Routes
@@ -204,6 +229,17 @@ class App:
         segments = tuple(path)
         pairs = (q.partition("=") for q in query)
         fields = {key: value for key, _, value in pairs}
+        if self._authorize:
+            request = Request(method, segments, fields, tuple(options), payload, {}, identity)
+            try:
+                allowed = self._authorize(request)
+                if inspect.isawaitable(allowed):
+                    allowed = await allowed
+            except Exception:
+                log.exception("authorize for %s %s failed", method, request.path)
+                return Response(code="5.00")._raw()
+            if allowed is not True:
+                return Response(code="4.03")._raw()
         found = False
         for route in self._routes:
             params = route.match(segments)
@@ -229,7 +265,7 @@ class App:
             except Exception:
                 log.exception("handler for %s %s failed", method, request.path)
                 return Response(code="5.00")._raw()
-        if segments == (".well-known", "core") and not found:
+        if self._discovery and segments == (".well-known", "core") and not found:
             return (self._links() if method == "GET" else Response(code="4.05"))._raw()
         return Response(code="4.05" if found else "4.04")._raw()
 
@@ -345,20 +381,36 @@ class App:
         await send({"type": "http.response.body", "body": body})
 
     async def serve_udp(
-        self, host: str = "127.0.0.1", port: int = 5683, *, max_body: int = 1024 * 1024
+        self,
+        host: str = "127.0.0.1",
+        port: int = 5683,
+        *,
+        max_body: int = 1024 * 1024,
+        insecure: bool = False,
+        verify_addresses: bool = True,
     ) -> "UdpServer":
-        """Starts a UDP server on the running event loop. Call ``close()`` to stop it."""
+        """Starts a UDP server on the running event loop. Call ``close()`` to stop it.
+
+        There is no encryption, so an address that other computers can reach needs
+        ``insecure=True``. Use coap-gateway for DTLS.
+
+        A new client gets small blocks and cannot observe until it proves its address with an
+        Echo option (RFC 9175). ``verify_addresses=False`` permits clients that do not have this
+        option, such as aiocoap, but then a false sender address can direct data at a victim.
+        """
+        if not insecure and not _is_loopback(host):
+            raise ValueError(f"{host} is open to the network without encryption: use insecure=True or coap-gateway")
         loop = asyncio.get_running_loop()
         _, server = await loop.create_datagram_endpoint(
-            lambda: UdpServer(self, max_body), local_addr=(host, port)
+            lambda: UdpServer(self, max_body, verify_addresses), local_addr=(host, port)
         )
         return server
 
-    def run_udp(self, host: str = "127.0.0.1", port: int = 5683) -> None:
+    def run_udp(self, host: str = "127.0.0.1", port: int = 5683, *, insecure: bool = False) -> None:
         """Runs a UDP server until the process stops."""
 
         async def run() -> None:
-            await self.serve_udp(host, port)
+            await self.serve_udp(host, port, insecure=insecure)
             await asyncio.Event().wait()
 
         asyncio.run(run())
@@ -367,9 +419,9 @@ class App:
 class UdpServer(asyncio.DatagramProtocol):
     """Made by :meth:`App.serve_udp`."""
 
-    def __init__(self, app: App, max_body: int) -> None:
+    def __init__(self, app: App, max_body: int, verify_addresses: bool) -> None:
         self._app = app
-        self._endpoint = _core.UdpEndpoint(secrets.randbits(64), app._recognize, max_body)
+        self._endpoint = _core.UdpEndpoint(secrets.randbits(128), app._recognize, max_body, verify_addresses)
         self._timer: Optional[asyncio.TimerHandle] = None
         self._tasks: set = set()
         self._transport: Any = None
@@ -379,6 +431,7 @@ class UdpServer(asyncio.DatagramProtocol):
         return self._transport.get_extra_info("sockname")[1]
 
     def close(self) -> None:
+        """Stops the server. A handler can also call this, but then its client gets no answer."""
         if self._timer:
             self._timer.cancel()
         for task in self._tasks:

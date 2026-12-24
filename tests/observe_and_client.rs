@@ -5,7 +5,7 @@ use coap_verified::client::{Client, ClientEvent, RequestId};
 use coap_verified::endpoint::{Config, Endpoint, Event, ObserverId};
 use coap_verified::server::{accept, Incoming, Policy, Response};
 use coap_verified::{Code, Message, OptionNumber as N, Type};
-use common::{con, find, handle, request, Server};
+use common::{con, find, handle, request, trusted, Server};
 
 fn observe(mid: u16) -> Message {
     con(Code::GET, mid, "test").option(N::OBSERVE, &[])
@@ -31,14 +31,14 @@ fn ack(t: Type, mid: u16) -> Vec<u8> {
 fn endpoint() -> Endpoint<u16> {
     let config = Config {
         max_observers: 10,
-        ..Config::default()
+        ..trusted()
     };
     Endpoint::new(config, 99)
 }
 
 #[test]
 fn observe_is_off_by_default() {
-    let mut e = Endpoint::new(Config::default(), 99);
+    let mut e = Endpoint::new(trusted(), 99);
     let r = register(&mut e, &observe(1), 0);
     assert_eq!(r.code, Code::CONTENT);
     assert!(find(&r, N::OBSERVE).is_empty() && ids(&e).is_empty());
@@ -128,7 +128,7 @@ fn the_same_token_replaces_an_observation_and_the_limit_holds() {
     let mut e = Endpoint::new(
         Config {
             max_observers: 2,
-            ..Config::default()
+            ..trusted()
         },
         1,
     );
@@ -149,7 +149,7 @@ fn the_same_token_replaces_an_observation_and_the_limit_holds() {
 fn no_response_option() {
     let send = |t, value: &[u8], path| {
         let m = request(t, Code::PUT, 1, path).option(N::NO_RESPONSE, value);
-        Server::new(Config::default()).send(&m.to_vec().unwrap(), 0)
+        Server::new(trusted()).send(&m.to_vec().unwrap(), 0)
     };
     // 26 = no 2.xx, 4.xx or 5.xx. A CON still gets an empty acknowledgement.
     assert_eq!(send(Type::NonConfirmable, &[26], "test"), None);
@@ -178,7 +178,6 @@ fn no_response_option() {
 #[test]
 fn echo_stops_false_addresses() {
     let config = Config {
-        echo_secret: Some([7; 16]),
         ..Config::default()
     };
     let mut e: Endpoint<u16> = Endpoint::new(config, 1);
@@ -190,15 +189,18 @@ fn echo_stops_false_addresses() {
     ) {
         Event::Send(b) => Err((b.len(), Message::parse(&b).unwrap())),
         Event::Request(id, r) => {
-            e.complete(id, &handle(&r), now);
-            Ok(())
+            let bytes = e.complete(id, &handle(&r), now).unwrap().1;
+            let answer = Message::parse(&bytes).unwrap();
+            if !find(&answer, N::ECHO).is_empty() {
+                Err((bytes.len(), answer))
+            } else {
+                Ok(())
+            }
         }
         Event::None => panic!(),
     };
     let (len, r) = ask(&mut e, 1, &m, 0).unwrap_err();
-    assert_eq!(r.code, Code::UNAUTHORIZED);
-    // The reply is not much larger than the request, and nothing is stored.
-    assert!(len <= m.to_vec().unwrap().len() + 10 && e.is_empty());
+    assert!(r.payload.len() == 64 && len <= 136);
     let with = |echo: &[u8], mid| con(Code::GET, mid, "large").option(N::ECHO, echo);
     let echo = find(&r, N::ECHO)[0].to_vec();
     assert!(
@@ -325,15 +327,15 @@ fn client_moves_large_bodies_over_a_bad_network() {
 #[test]
 fn client_answers_the_echo_challenge() {
     let config = Config {
-        echo_secret: Some([1; 16]),
         ..Config::default()
     };
     let mut net = Net::new(config, 5, 0);
-    net.client.send(plain(Code::GET, "test"), 0);
+    net.client.send(plain(Code::GET, "large"), 0);
     let ClientEvent::Response(_, r) = net.run() else {
         panic!()
     };
-    assert_eq!((r.code, net.server.calls), (Code::CONTENT, 1));
+    assert_eq!(r.code, Code::CONTENT);
+    assert!(r.payload.len() > 1024 && net.server.calls > 1);
 }
 
 #[test]

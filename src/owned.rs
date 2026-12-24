@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 use crate::codec::{CoapEncoder, CoapPacket};
 use crate::error::ParseResult;
 use crate::message::{Code, MessageId, Type};
-use crate::option::{encode_uint, CoapOption, OptionsIter};
+use crate::option::{encode_uint, CoapOption, OptionNumber, OptionsIter};
 
 /// Option number and value.
 pub type OwnedOption = (u16, Vec<u8>);
@@ -51,6 +51,15 @@ impl Message {
     pub fn payload(mut self, payload: &[u8]) -> Self {
         self.payload = payload.to_vec();
         self
+    }
+
+    /// The type, message ID and token are not set.
+    pub(crate) fn from_response(r: &crate::server::Response) -> Self {
+        Self {
+            options: r.options.clone(),
+            payload: r.payload.clone(),
+            ..Self::new(Type::NonConfirmable, r.code, 0)
+        }
     }
 
     pub fn parse(bytes: &[u8]) -> ParseResult<Self> {
@@ -106,4 +115,17 @@ pub(crate) fn sorted(options: &[OwnedOption]) -> Vec<CoapOption<'_>> {
         .collect();
     refs.sort_by_key(|o| o.number);
     refs
+}
+
+/// `false` if a response has a critical option that the client does not know, or one with a bad
+/// length or an extra occurrence (RFC 7252 sections 5.4.1, 5.4.3 and 5.4.5).
+pub(crate) fn understands(options: &[OwnedOption], known: impl Fn(u16) -> bool) -> bool {
+    options.iter().enumerate().all(|(i, (n, value))| {
+        let range = OptionNumber::length_range(*n);
+        let size_ok = range.is_none_or(|(min, max)| (min..=max).contains(&value.len()));
+        let extra = range.is_some()
+            && !OptionNumber::is_repeatable(*n)
+            && options[..i].iter().any(|(earlier, _)| earlier == n);
+        !OptionNumber::is_critical(*n) || known(*n) && size_ok && !extra
+    })
 }

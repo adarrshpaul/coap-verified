@@ -4,9 +4,18 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
+
+# A new commit in a pull request stops the checks of the old one.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_INCREMENTAL: 0
 
 jobs:
   core:
@@ -19,19 +28,27 @@ jobs:
           targets: thumbv6m-none-eabi, wasm32-unknown-unknown
       - run: cargo fmt --all --check
       - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo clippy --all-targets --features oscore -- -D warnings
+      - run: cargo clippy --all-targets --features group -- -D warnings
       - run: cargo test
       - run: cargo test --features oscore
+      - run: cargo test --features group
       - name: More property test cases
         run: cargo test --release --test codec_properties
         env:
           PROPTEST_CASES: 200000
+      - name: Long random conversations and networks
+        run: cargo test --release --features oscore --test model --test scenarios --test simulation
+        env:
+          MODEL_RUNS: 20000
+          SCENARIO_RUNS: 20000
+      - name: Heap under attack
+        run: cargo test --release --test memory_limits -- --nocapture
       - name: Bare metal, no allocator
         run: cargo build --no-default-features --target thumbv6m-none-eabi
       - name: Bare metal, with allocator
         run: |
           cargo build --no-default-features --features alloc --target thumbv6m-none-eabi
-          cargo build --no-default-features --features oscore --target thumbv6m-none-eabi
+          cargo build --no-default-features --features group --target thumbv6m-none-eabi
       - name: Wireshark dissector
         run: |
           sudo apt-get update
@@ -43,7 +60,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.82
-      - run: cargo check --lib --features oscore
+      - run: cargo check --lib --features group
 
   packages:
     name: gateway, TypeScript, Python, interop
@@ -71,28 +88,61 @@ jobs:
           pip install pytest uvicorn "aiocoap[ws,oscore]" ./bindings/python
           pytest bindings/python/tests
       - name: aiocoap against every server
+        if: ${{ !cancelled() }}
         run: |
           cargo build -p coap-gateway
-          cargo build --example udp_server
+          cargo build --example udp_server --example fixed_server
           npm install --prefix examples/typescript
           python tests/interop/run.py
       - run: cargo test -p coap-gateway
       - name: libcoap with DTLS against the gateway
+        if: ${{ !cancelled() }}
         run: |
           sudo apt-get update
           sudo apt-get install -y libcoap3-bin
           python tests/interop/secure.py
       - name: OSCORE, Observe and our client with aiocoap and libcoap
+        if: ${{ !cancelled() }}
         run: |
           cargo build --examples --features oscore
           python tests/interop/oscore.py
+      - name: EDHOC, Group OSCORE and Q-Block with aiocoap and libcoap
+        if: ${{ !cancelled() }}
+        run: |
+          pip install "aiocoap[oscore]" lakers-python cbor2
+          cargo build --examples --features group
+          python tests/interop/edhoc.py
+          python tests/interop/group.py
+          # The Ubuntu package of libcoap can be without Q-Block.
+          git init -q /tmp/libcoap
+          git -C /tmp/libcoap fetch -q --depth 1 https://github.com/obgm/libcoap 851533c3cf63d16984d370ce39d586ecb3694971
+          git -C /tmp/libcoap checkout -q FETCH_HEAD
+          cmake -S /tmp/libcoap -B /tmp/libcoap/build -DENABLE_DTLS=OFF -DENABLE_DOCS=OFF > /dev/null
+          cmake --build /tmp/libcoap/build -j 4 > /dev/null
+          PATH=/tmp/libcoap/build:$PATH python tests/interop/qblock.py
+      - name: DTLS connection IDs with Mbed TLS
+        if: ${{ !cancelled() }}
+        run: |
+          git clone -q --depth 1 --branch v3.6.8 https://github.com/Mbed-TLS/mbedtls.git /tmp/mbedtls
+          git -C /tmp/mbedtls submodule update -q --init --depth 1
+          make -s -j4 -C /tmp/mbedtls/library static
+          cc -I/tmp/mbedtls/include tests/interop/cid_client.c -L/tmp/mbedtls/library \
+            -lmbedtls -lmbedx509 -lmbedcrypto -o /tmp/cid_client
+          python tests/interop/cid.py /tmp/cid_client
+      - name: aiocoap over a network that loses 15% of the packets
+        if: ${{ !cancelled() }}
+        run: |
+          python tests/interop/chaos.py
+          scripts/netem.sh python
       - name: Demo page
+        if: ${{ !cancelled() }}
         run: |
           cargo clippy -p coap-demo --all-targets -- -D warnings
           cargo test -p coap-demo
           node demo/build.mjs
       - uses: opentofu/setup-opentofu@v1
       - name: Cloud deployments, with mock cloud APIs
+        if: ${{ !cancelled() }}
         run: |
           (cd deploy/function && npm ci && npm run build && node test.mjs)
           tofu fmt -check -recursive deploy
@@ -103,6 +153,76 @@ jobs:
           for cloud in aws gcp azure; do
             (cd deploy/$cloud && tofu init -input=false && tofu validate && tofu test)
           done
+
+  etsi:
+    name: ETSI plugtest list, with the Californium checker
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - run: cargo build --example plugtest_server
+      - run: |
+          curl -sSfLo /tmp/checker.jar https://repo1.maven.org/maven2/org/eclipse/californium/cf-plugtest-checker/3.14.0/cf-plugtest-checker-3.14.0.jar
+          echo "7997224f70951ad487db61e11ad65ccf201831e528cab70cac5270c329a4123d  /tmp/checker.jar" | sha256sum -c
+          python3 tests/interop/etsi.py /tmp/checker.jar
+
+  coverage:
+    name: each parser branch has a test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools
+      - run: cargo install cargo-llvm-cov --version 0.9.4 --locked
+      - run: scripts/coverage.sh
+
+  fuzz:
+    name: fuzzing, with libcoap as the reference
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo install cargo-fuzz --version 0.13.2 --locked
+      - run: scripts/fuzz.sh 60
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: fuzz-artifacts
+          path: fuzz/artifacts
+
+  processors:
+    name: big-endian and 32-bit processors, emulated
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        target: [s390x-unknown-linux-gnu, i686-unknown-linux-gnu]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri, rust-src
+      - run: >
+          cargo miri test --target ${{ matrix.target }} --lib --test codec_properties
+          --test parser_regressions --test rfc7252_unit_tests --test pockets --test fixed --test model
+        env:
+          MIRIFLAGS: -Zmiri-disable-isolation
+          PROPTEST_CASES: 4
+          MODEL_RUNS: 3
+
+  proofs:
+    name: proofs with Kani
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo install kani-verifier --version 0.69.0 --locked
+      - run: cargo kani setup
+      - run: cargo kani --features oscore
 
   image:
     name: container image

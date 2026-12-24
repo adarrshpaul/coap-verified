@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 443459e787f32639ab998a7fe974f64c1aff3b978efa711ce0b254f0b618a298 # shrinks to m = Message { msg_type: Confirmable, code: Code { class: 0, detail: 1 }, message_id: MessageId(234), token: [127, 118, 3], options: [(0, [206, 56, 69, 49, 163, 22, 152, 231, 72, 222, 33, 132]), (13, [255, 255]), (29, [255, 255, 255, 255, 255, 255, 255]), (59, [25, 235, 176, 132, 19]), (13197, [102, 85, 121, 159, 107, 156, 148, 192, 27, 214, 160, 164, 135, 95])], payload: [12, 121, 183, 174, 155, 254, 95, 4, 144, 113, 200, 168, 153, 42, 77, 8, 68, 31, 59, 123, 99, 192, 5, 163, 31, 62, 198, 224, 164, 43, 56, 55, 0, 72, 39, 115, 86, 116, 137, 140, 44, 238, 198, 132, 213, 71, 244, 68, 153, 22, 96, 79, 19, 69] }, damage = [(Index(15670399481891200905), 48)]

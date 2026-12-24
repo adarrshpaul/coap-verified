@@ -83,12 +83,12 @@ fn test_rfc7252_edge_empty_payload_with_marker_must_fail() {
 }
 
 #[test]
-fn test_rfc7252_edge_token_length_greater_than_8_must_fail() {
-    // RFC 7252 Section 3: "Lengths 9-15 are reserved, MUST NOT be sent, and MUST be
-    // processed as a message format error."
+fn test_rfc8974_token_length_field() {
+    // RFC 8974 section 2.1 replaces the rule of RFC 7252: 0 to 12 is the length itself, and
+    // only 15 is a message format error. The comparison with libcoap found that we refused 9.
     let mut raw = hex!("49011234010203040506070809"); // TKL = 9
-    let res = CoapPacket::parse(&raw);
-    assert_eq!(res, Err(CoapError::InvalidTokenLength(9)));
+    let res = CoapPacket::parse(&raw).unwrap();
+    assert_eq!(res.token, hex!("010203040506070809"));
 
     raw[0] = 0x4F; // TKL = 15
     let res2 = CoapPacket::parse(&raw);

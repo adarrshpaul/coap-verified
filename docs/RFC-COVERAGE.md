@@ -14,19 +14,19 @@ Checked on 2026-12-24 against the [RFC Editor index](https://www.rfc-editor.org/
 
 | RFC | Subject | Status | Notes |
 |---|---|---|---|
-| [7252](https://www.rfc-editor.org/rfc/rfc7252) | CoAP | Part | Client and server. No multicast and no proxy. DTLS is in the gateway. |
+| [7252](https://www.rfc-editor.org/rfc/rfc7252) | CoAP | Part | Client and server. No proxy. DTLS is in the gateway. [The rules one by one](RFC7252-RULES.md). |
 | [7641](https://www.rfc-editor.org/rfc/rfc7641) | Observe | Part | Rust client and server; UDP servers in TypeScript and Python. Not through the gateway or in cloud functions. |
 | [7959](https://www.rfc-editor.org/rfc/rfc7959) | Block-wise transfer | Yes | Uploads and downloads, client and server. |
 | [7967](https://www.rfc-editor.org/rfc/rfc7967) | No-Response | Yes | Server. A client can add the option, but still waits for its timeout. |
 | [8132](https://www.rfc-editor.org/rfc/rfc8132) | FETCH, PATCH, iPATCH | Yes | Your handler applies the patch. |
-| [8323](https://www.rfc-editor.org/rfc/rfc8323) | TCP, TLS, WebSockets | Part | WebSocket server, and framing for TCP. No TCP connections and no client. |
+| [8323](https://www.rfc-editor.org/rfc/rfc8323) | TCP, TLS, WebSockets | Part | WebSocket server, and framing for TCP. No TCP connections and no client. The WebSocket server also answers a request that arrives before the CSM message. |
 | [8516](https://www.rfc-editor.org/rfc/rfc8516) | 4.29 Too Many Requests | Names only | The client does not wait and try again. |
-| [8768](https://www.rfc-editor.org/rfc/rfc8768) | Hop-Limit | Names only | Only a proxy needs the rules. |
-| [8974](https://www.rfc-editor.org/rfc/rfc8974) | Extended tokens | Part | Tokens up to 65,804 bytes on all transports. No stateless client. |
-| [9175](https://www.rfc-editor.org/rfc/rfc9175) | Echo, Request-Tag | Part | Echo in client and server. The server separates uploads by Request-Tag; the client does not send it. |
-| [9177](https://www.rfc-editor.org/rfc/rfc9177) | Q-Block | Names only | |
+| [8768](https://www.rfc-editor.org/rfc/rfc8768) | Hop-Limit | Part | `proxy` applies the rules to a request that you forward. The library has no proxy. |
+| [8974](https://www.rfc-editor.org/rfc/rfc8974) | Extended tokens | Part | Tokens of 0 to 65,804 bytes on all transports. No stateless client. |
+| [9175](https://www.rfc-editor.org/rfc/rfc9175) | Echo, Request-Tag | Part | Echo and Request-Tag in client and server. A new token for each message. On by default in the UDP servers and the gateway. |
+| [9177](https://www.rfc-editor.org/rfc/rfc9177) | Q-Block | Part | Rust client and server, tested with libcoap. Not in TypeScript, Python or the gateway. |
 | [9876](https://www.rfc-editor.org/rfc/rfc9876) | Content-Format registry | Yes | A test compares our table with the IANA registry. |
-| [10020](https://www.rfc-editor.org/rfc/rfc10020) | Group communication | No | Replaces RFC 7390. |
+| [10020](https://www.rfc-editor.org/rfc/rfc10020) | Group communication | Part | Rust. Multicast requests, random delay, no error answers. No group discovery and no observation of a group. |
 
 ## Discovery, mapping and data formats
 
@@ -45,12 +45,12 @@ Checked on 2026-12-24 against the [RFC Editor index](https://www.rfc-editor.org/
 
 | RFC | Subject | Status | Notes |
 |---|---|---|---|
-| [8613](https://www.rfc-editor.org/rfc/rfc8613) | OSCORE | Part | Rust. Gives the same bytes as vectors 4 to 8 of Appendix C; works with aiocoap and libcoap. No uploads above one datagram, no key update (Appendix B.2), and the server does not recover its replay window by itself (B.1.2). No independent review. |
-| [9146](https://www.rfc-editor.org/rfc/rfc9146) | DTLS Connection ID | No | |
-| [9528](https://www.rfc-editor.org/rfc/rfc9528) | EDHOC | No | [lakers](https://crates.io/crates/lakers) implements it in Rust. |
-| [9668](https://www.rfc-editor.org/rfc/rfc9668) | EDHOC with OSCORE | Names only | |
+| [8613](https://www.rfc-editor.org/rfc/rfc8613) | OSCORE | Part | Rust. Gives the same bytes as vectors 4 to 8 of Appendix C; works with aiocoap and libcoap. No uploads above one datagram, no key update (Appendix B.2). Safe after power loss (B.1). No independent review. |
+| [9146](https://www.rfc-editor.org/rfc/rfc9146) | DTLS Connection ID | Yes | In the gateway, DTLS 1.2, tested with Mbed TLS. |
+| [9528](https://www.rfc-editor.org/rfc/rfc9528) | EDHOC | Part | Rust. Method 3 with cipher suite 2 only. Gives the messages of the RFC 9529 example; works with lakers. No independent review. |
+| [9668](https://www.rfc-editor.org/rfc/rfc9668) | EDHOC with OSCORE | Part | The combined request (option 21), tested with aiocoap. |
 | [9952](https://www.rfc-editor.org/rfc/rfc9952) | ALPN for CoAP over DTLS | No | |
-| [10021](https://www.rfc-editor.org/rfc/rfc10021) | Group OSCORE | No | |
+| [10021](https://www.rfc-editor.org/rfc/rfc10021) | Group OSCORE | Part | Rust. Group and pairwise mode with ES256, tested with aiocoap. No key distribution. No independent review. |
 
 ## Access control and certificates
 
@@ -70,8 +70,8 @@ registries and identifiers.
 ## Order of work
 
 1. OSCORE in the TypeScript and Python packages, and a client for both.
-2. Observe and Echo in the gateway.
-3. EDHOC (9528, 9668), with an existing implementation, so that devices do not need shared keys from the factory.
-4. CoAP over TCP, Resource Directory, group communication.
+2. Observe in the gateway.
+3. EDHOC and Group OSCORE in the TypeScript and Python packages, and key distribution for groups.
+4. CoAP over TCP, Resource Directory, DTLS 1.3.
 
 Internet drafts, such as publish-subscribe, wait until they are RFCs.

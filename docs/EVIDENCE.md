@@ -1,0 +1,114 @@
+# Evidence
+
+Do not trust this library because its tests pass. The author of the code also wrote most of the tests, and an
+AI assistant wrote much of both (the commits name it). A test that repeats the author's misunderstanding
+passes. So this page lists evidence that does not depend on the author, the command to get it again, and what is
+still open.
+
+## Independent judges
+
+| Judge | Question | Result | Run it |
+|---|---|---|---|
+| libcoap 4.3.5b, the C reference | Do both parsers read the same bytes in the same way? | 10 million inputs, half of them without debug assertions: no unexplained difference | `scripts/fuzz.sh` |
+| Kani, a model checker | Can any input break a rule? | 7 proofs hold | `cargo kani --features oscore` |
+| aiocoap clients | Is the server correct if the network loses 15% of the packets? | No wrong answer and no request that ran two times. In the last two runs of 180 exchanges, 359 were correct and 1 ended with a timeout | `python tests/interop/chaos.py` |
+| Eclipse Californium, the Java reference | Does our server pass the ETSI plugtests? | 46 of 46 | `python tests/interop/etsi.py` |
+| lakers, Mbed TLS, aiocoap and libcoap | Do other implementations work with ours? | 10 server setups; DTLS 23 checks, Connection IDs 18, OSCORE and client 15, EDHOC 13, Q-Block 12, groups 11 | [`tests/interop`](../tests/interop) |
+| The heap itself | Can an attacker fill the memory? | At most 25 MiB in 8 attacks, each in 2 modes | `cargo test --release --test memory_limits -- --nocapture` |
+| Mutation testing | If someone breaks the code, do the tests see it? | First run on the server, client and parser: 999 of 1,401 changes caught, 92 missed, 13 did not end, 297 did not compile. We then added tests. No complete run since | [`mutation.yml`](../.github/workflows/mutation.yml) |
+| A second, simple server | Does our server do the same as a slow server of about 200 lines that only follows the rules? | 100,000 random conversations with 4.4 million requests: no difference. A run of 400,000 before the last repairs: no difference | `MODEL_RUNS=100000 cargo test --release --test model` |
+| Our own server without a heap | Do both servers send the same bytes? | 6,000 conversations: no difference, except four that the RFCs permit | `cargo test --test fixed` |
+| Simulated time | What happens in months, with crashes and damaged memory? | 120 days, 20,494 crashes, 94,309 replays: no number used two times, no replay accepted | `cargo test --release --features oscore --test simulation` |
+| Small limits, loss, restarts, new addresses | Does a client ever get a wrong body? | 300,000 random networks: no | `SCENARIO_RUNS=300000 cargo test --release --test scenarios` |
+| Miri, an interpreter for Rust | Is the code right on other processors? | The main tests pass on emulated big-endian (s390x) and 32-bit (i686) processors | the `processors` job in [`ci.yml`](../.github/workflows/ci.yml) |
+| Wireshark | Does its dissector accept our messages? | 68 messages of two full sessions, in CI | `scripts/check_tshark.sh` |
+| RFC 8613 and IANA | Do we give the published bytes and numbers? | Test vectors 4 to 8, and each registry entry | `cargo test --features oscore` |
+
+Measured on 2026-12-24 and 2026-12-25 on an Apple computer. [CI](../.github/workflows/ci.yml) runs these checks for each pull request.
+[Each night](../.github/workflows/nightly.yml), the fuzzers and the random tests search for longer, with new random numbers.
+[Each Sunday](../.github/workflows/mutation.yml), mutation testing checks all lines. [SECURITY.md](SECURITY.md) has the result for each kind of attack.
+
+## What the judges found
+
+These faults were in the code while all of its own tests passed.
+
+| Fault | Found by |
+|---|---|
+| **An attacker could fill about 600 MB** with 10,000 requests that have a token or options of 60,000 bytes. The limit counted requests, not bytes. | heap measurement |
+| **A recorded "unlock" worked again after the server lost power.** The program had to save the state after each message, and nothing forced it. | attack test |
+| **Our client could be made to deliver an upload that it never sent**, with blocks of two uploads. | attack test from the IETF draft |
+| **A request of 12 bytes could send 1,047 bytes to a victim** with default settings. | attack test |
+| One peer could use all places for uploads or for slow requests. | attack test |
+| The first fix for large answers to false addresses could go 9 bytes over its limit. | our fuzzer |
+| The first fix for uploads lost the rest of a large answer. | simulated bad network |
+| The first fix for false addresses stopped aiocoap clients, which have no Echo option for plain messages. Now they get small blocks. | aiocoap |
+| **Tokens of 9 to 12 bytes were refused.** RFC 8974 permits them. Three of our tests had the same mistake. | libcoap |
+| Unfinished uploads stayed in memory after their time was over. | heap measurement |
+| The gateway removed the path of each request. A change during development, never released. | aiocoap |
+| Our client, our Q-Block client and OSCORE gave the program a response with an unknown critical option. The server accepted the path segments `.` and `..`. | [reading each rule of the RFC](RFC7252-RULES.md) |
+| Any option that contained the byte `0xFF` was refused, and a message of 7 bytes could stop a debug build (version 0.1). | code review |
+
+## Second round: we looked for faults that need many steps
+
+All tests above passed when we started. Then we read each module as an attacker and built the simple server, the
+simulated networks and the comparison of our two servers. These faults were in our code:
+
+| Fault | Found by |
+|---|---|
+| **Our client could send a large upload again with an empty body**, if the server asked for a proof between two blocks of the answer. | reading |
+| **Somebody with false addresses, or one busy client, could make the server forget the requests of others.** A repeated "unlock" then ran two times. | attack test |
+| **The gateway let a removed device finish its handshake**, if the removal came at the same time. | attack test |
+| **One device could end the sessions of other devices** in the gateway, or take the address of a different device. | attack test |
+| Registrations at the same time went over the limit for observers. | attack test |
+| Someone who opened many EDHOC exchanges locked out all others. | reading |
+| `close()` in a handler stopped Node.js. A handler with an invalid answer gave no answer at all, in Python and TypeScript. | attack test |
+| The last block of an upload destroyed the upload if its client was busy. | the simple server, first conversation |
+| An upload failed if the answer to one block was lost and the client sent the block again with a new message ID. One block of a wrong size also ended it. | comparison of our two servers |
+| Our client kept memory for old message IDs and could lose notifications. | reading |
+| Q-Block stopped at a block without an ETag. | simulated bad network |
+| The library did not build with Rust 1.82, which we promise. | build with 1.82 |
+| A credential with the same field two times was accepted, and the last one counted. It comes from your configuration, not from the network. | reading, after advice on CBOR parsers |
+| A damaged saved number near the maximum became a small number in a release build. After one more restart, OSCORE could then use old numbers again. Our own storage format has a checksum, so this needs a different format. | reading |
+
+The big-endian test also found a difference in `coap-lite` 0.13.3, which we use only for comparison: it reads large
+option numbers in the wrong byte order there. We skip that comparison on such processors.
+
+## What the proofs cover
+
+Kani checks all possible inputs of a limited size, not examples ([`src/proofs.rs`](../src/proofs.rs)):
+
+- A datagram of up to 10 bytes, or a TCP input of up to 9 bytes, cannot cause a panic, an integer overflow or a
+  read out of bounds. Each byte of an accepted datagram belongs to exactly one field.
+- The sum of option numbers cannot wrap. In libcoap 4.3.5b, option 65536 becomes option 0.
+- The parser reads back what the encoder wrote: all types, codes, message IDs and option numbers, for messages with
+  one option of 2 bytes.
+- All 32-bit integers and all Block values survive encoding and decoding.
+- The OSCORE replay window never accepts a sequence number two times. This one is by induction, so it is true for
+  any number of messages.
+
+The proofs do **not** cover longer datagrams (the fuzzers do), the server, the client, the cryptography or the
+gateway. If you break the replay window or the option sum on purpose, the proofs fail. We tried it.
+
+## Known differences from libcoap
+
+The fuzzer permits only these, and each one is a line in
+[`parse_vs_libcoap.rs`](../fuzz/fuzz_targets/parse_vs_libcoap.rs):
+
+- libcoap refuses a message if a known option has a wrong length. We apply RFC 7252 section 5.4.3 one layer
+  higher: ignore an elective option, answer 4.02 for a critical one.
+- libcoap refuses an empty Uri-Query. RFC 7252 permits it.
+- libcoap 4.3.5b refuses option 65535 and reads option 65536 as 0. We do the opposite.
+- libcoap checks the options of signalling codes (7.xx), which are not for UDP.
+
+## Still open
+
+- **No independent person has reviewed the code**, and no expert has reviewed OSCORE, Group OSCORE, EDHOC and DTLS.
+- Nobody uses it in production that we know of. It has not run in a real cloud account.
+- No test with real radio hardware (Thread, 6LoWPAN).
+- [CHECKLIST.md](CHECKLIST.md) lists 22 properties, and what is missing in each.
+- [SECURITY.md](SECURITY.md) lists the attacks that still work, in each area under "Open".
+- After a crash of the server, a command can run two times (RFC 8613 Appendix B.1.2 has the same limit). Without OSCORE
+  this also happens if the address of a device changes between two copies. Put your own command number in the message.
+- An observer that goes away is removed only when the next notification fails.
+
+If you find a fault, send the bytes: put them in `fuzz/seeds/messages` and open an issue.

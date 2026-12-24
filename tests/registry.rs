@@ -78,10 +78,10 @@ fn content_formats() {
     }
 }
 
-/// RFC 8974: tokens of 13 bytes and more.
+/// RFC 8974: tokens of 0 to 65804 bytes.
 #[test]
 fn extended_tokens() {
-    for len in [0, 1, 8, 13, 14, 268, 269, 270, 5000, 65804] {
+    for len in [0, 1, 8, 9, 12, 13, 14, 268, 269, 270, 5000, 65804] {
         let token = vec![0xff; len];
         let m = Message::new(Type::Confirmable, Code::GET, 7)
             .token(&token)
@@ -115,10 +115,9 @@ fn extended_tokens() {
     // The 13-byte form for 13 bytes, as in RFC 8974 section 2.1.
     let m = Message::new(Type::Confirmable, Code::GET, 1).token(&[9; 13]);
     assert_eq!(m.to_vec().unwrap()[..6], [0x4d, 1, 0, 1, 0, 9]);
-    for len in [9, 12, 65805] {
-        assert!(Message::new(Type::Confirmable, Code::GET, 1)
-            .token(&vec![0; len])
-            .to_vec()
-            .is_err());
-    }
+    // The largest length that the 4-bit field holds by itself.
+    let m = Message::new(Type::Confirmable, Code::GET, 1).token(&[9; 12]);
+    assert_eq!(m.to_vec().unwrap()[..5], [0x4c, 1, 0, 1, 9]);
+    let m = Message::new(Type::Confirmable, Code::GET, 1).token(&[0; 65805]);
+    assert!(m.to_vec().is_err());
 }

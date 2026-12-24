@@ -31,7 +31,7 @@ pub(crate) fn split_body(body: &[u8]) -> ParseResult<(&[u8], &[u8])> {
 /// Size of the extended token length field (RFC 8974 section 2.1).
 pub(crate) fn token_ext_len(first: u8) -> ParseResult<usize> {
     match first & 0x0f {
-        0..=8 => Ok(0),
+        0..=12 => Ok(0),
         13 => Ok(1),
         14 => Ok(2),
         n => Err(CoapError::InvalidTokenLength(usize::from(n))),
@@ -59,8 +59,8 @@ pub(crate) fn split_token(first: u8, bytes: &[u8]) -> ParseResult<(&[u8], &[u8])
 /// The 4-bit token length and its extension bytes. `check_message` has checked the length.
 fn token_field(len: usize) -> (u8, [u8; 2], usize) {
     match len {
-        0..=8 => (len as u8, [0; 2], 0),
-        9..=268 => (13, (len.saturating_sub(13) as u16).to_be_bytes(), 1),
+        0..=12 => (len as u8, [0; 2], 0),
+        13..=268 => (13, ((len - 13) as u16).to_be_bytes(), 1),
         _ => (14, ((len - 269) as u16).to_be_bytes(), 2),
     }
 }
@@ -216,8 +216,8 @@ pub(crate) fn check_message(
     options: &[CoapOption<'_>],
     payload: &[u8],
 ) -> ParseResult<()> {
-    // 9 to 12 bytes have no encoding (RFC 8974 section 2.1).
-    if matches!(token.len(), 9..=12 | 65805..) {
+    // The largest length with an encoding (RFC 8974 section 2.1).
+    if token.len() > 65_804 {
         return Err(CoapError::InvalidTokenLength(token.len()));
     }
     if Code::new(code.class, code.detail).is_none() {

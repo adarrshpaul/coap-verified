@@ -23,7 +23,12 @@ test('notify sends the new state to observers', async () => {
   try {
     client.send(get('plain', 1, [6, new Uint8Array()]));
     assert.equal(number(await receive()), undefined);
+    // An observation needs a proof of the address (RFC 9175).
     client.send(get('counter', 2, [6, new Uint8Array()]));
+    const challenge = await receive();
+    assert.equal(number(challenge), undefined);
+    const echo = challenge.options.find(([n]) => n === 252);
+    client.send(get('counter', 3, [6, new Uint8Array()], echo));
     const first = await receive();
     value = 7;
     const [second] = await Promise.all([receive(), server.notify('/counter')]);

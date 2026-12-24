@@ -114,6 +114,14 @@ interface Route {
 
 export interface CoapAppOptions {
   /**
+   * Called with each request before its handler, also for `/.well-known/core`. Return `true` to
+   * permit it. Any other result gives 4.03 (Forbidden), and an exception gives 5.00.
+   * `request.identity` is the device name that coap-gateway verified.
+   */
+  authorize?: (request: CoapRequest) => boolean | Promise<boolean>;
+  /** `false` hides the list of resources at `/.well-known/core`. */
+  discovery?: boolean;
+  /**
    * If set, HTTP and WebSocket callers must send `Authorization: Bearer <token>`.
    * Workers can pass a function to read the secret from `env`. If the function returns
    * nothing, every call is refused.
@@ -167,6 +175,17 @@ function toResponse(result: Result, method: Method): CoapResponse {
   return new CoapResponse(JSON.stringify(result), { code, contentFormat: ContentFormat.Json });
 }
 
+/** Throws for a response that the core cannot write, so that the client gets a 5.00. */
+function checked(r: CoapResponse): CoapResponse {
+  parseCode(r.code);
+  for (const [number, value] of r.options) {
+    if (!Number.isInteger(number) || number < 0 || number > 65535 || !(value instanceof Uint8Array)) {
+      throw new TypeError(`invalid option ${number}`);
+    }
+  }
+  return r;
+}
+
 /** Compares in a time that does not depend on the position of the first difference. */
 function sameSecret(a: string, b: string): boolean {
   const [x, y] = [new TextEncoder().encode(a), new TextEncoder().encode(b)];
@@ -187,11 +206,15 @@ function sameSecret(a: string, b: string): boolean {
 export class CoapApp {
   readonly recognize: Uint16Array;
   readonly #token: CoapAppOptions['token'];
+  readonly #authorize: CoapAppOptions['authorize'];
+  readonly #discovery: boolean;
   readonly #routes: Route[] = [];
 
   constructor(options: CoapAppOptions = {}) {
     if (options.token === '') throw new TypeError('token is empty');
     this.#token = options.token;
+    this.#authorize = options.authorize;
+    this.#discovery = options.discovery ?? true;
     this.recognize = Uint16Array.from(options.recognize ?? []);
   }
 
@@ -240,6 +263,15 @@ export class CoapApp {
   /** Runs the handler for a request that the Rust core accepted. */
   async dispatch(raw: RawRequest, identity?: string, canObserve = false): Promise<CoapResponse> {
     const method = METHODS[raw.method] as Method;
+    if (this.#authorize) {
+      try {
+        const allowed = await this.#authorize(new CoapRequest(raw, {}, identity));
+        if (allowed !== true) return new CoapResponse(null, { code: '4.03' });
+      } catch (error) {
+        console.error(`authorize for ${method} /${raw.path.join('/')} failed`, error);
+        return new CoapResponse(null, { code: '5.00' });
+      }
+    }
     let found = false;
     for (const route of this.#routes) {
       const params = match(route.pattern, raw.path);
@@ -247,7 +279,7 @@ export class CoapApp {
       found = true;
       if (route.method !== method) continue;
       try {
-        const r = toResponse(await route.handler(new CoapRequest(raw, params, identity)), method);
+        const r = checked(toResponse(await route.handler(new CoapRequest(raw, params, identity)), method));
         // The core writes the number, and drops the option if the client did not ask for it.
         const observe = canObserve && route.attributes.obs === true && r.code.startsWith('2');
         return observe ? new CoapResponse(r.payload, { code: r.code, options: [...r.options, [OBSERVE, uint(0)]] }) : r;
@@ -256,7 +288,7 @@ export class CoapApp {
         return new CoapResponse(null, { code: '5.00' });
       }
     }
-    if (!found && raw.path.join('/') === '.well-known/core') {
+    if (this.#discovery && !found && raw.path.join('/') === '.well-known/core') {
       return method === 'GET' ? this.#links() : new CoapResponse(null, { code: '4.05' });
     }
     return new CoapResponse(null, { code: found ? '4.05' : '4.04' });

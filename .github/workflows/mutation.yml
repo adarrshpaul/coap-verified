@@ -1,0 +1,55 @@
+name: Mutation testing
+
+# Breaks the code in small ways, one at a time, and looks if a test fails. Each Sunday, and on demand. A missed
+# change does not fail the run: it is a lead, because some changes make no difference. The summary lists each one.
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 2 * * 0"
+
+permissions:
+  contents: read
+
+jobs:
+  mutants:
+    name: part ${{ matrix.part }} of 12
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo install cargo-mutants --version 27.1.0 --locked
+      - name: Break the code
+        env:
+          PROPTEST_CASES: 32
+          MODEL_RUNS: 200
+          SCENARIO_RUNS: 200
+        run: |
+          set +e
+          # Some changes make a loop that takes all the memory, and GitHub then stops the whole part.
+          ulimit -v 7000000
+          cargo mutants -p coap-verified --features group --jobs 2 --timeout 120 \
+            --exclude 'src/proofs.rs' --exclude 'src/*_audit.rs' --exclude 'src/edhoc_vectors.rs' \
+            --shard ${{ matrix.part }}/12 -o /tmp/result -- --lib --tests
+          code=$?
+          cd /tmp/result/mutants.out 2> /dev/null || exit $code
+          {
+            for kind in caught missed timeout unviable; do
+              echo "- $kind: $(wc -l < $kind.txt)"
+            done
+            echo '```'
+            cat missed.txt timeout.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          # 2: a change was missed. 3: a test did not end. All other codes are real errors.
+          case $code in 0 | 2 | 3) exit 0 ;; *) exit $code ;; esac
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mutants-${{ matrix.part }}
+          path: /tmp/result/mutants.out/*.txt
+          if-no-files-found: ignore

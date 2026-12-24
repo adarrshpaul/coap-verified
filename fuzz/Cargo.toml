@@ -1,0 +1,85 @@
+[package]
+name = "coap-verified-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+coap-verified = { path = "..", features = ["group"] }
+libfuzzer-sys = "0.4"
+
+[build-dependencies]
+cc = "1"
+
+[features]
+# Compares with the C library libcoap. `scripts/fuzz.sh` builds it.
+libcoap = []
+
+[[bin]]
+name = "parse_vs_libcoap"
+path = "fuzz_targets/parse_vs_libcoap.rs"
+test = false
+doc = false
+bench = false
+required-features = ["libcoap"]
+
+[[bin]]
+name = "codec"
+path = "fuzz_targets/codec.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "endpoint"
+path = "fuzz_targets/endpoint.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "client"
+path = "fuzz_targets/client.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "edhoc"
+path = "fuzz_targets/edhoc.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fixed"
+path = "fuzz_targets/fixed.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "qblock"
+path = "fuzz_targets/qblock.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "group"
+path = "fuzz_targets/group.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "oscore"
+path = "fuzz_targets/oscore.rs"
+test = false
+doc = false
+bench = false

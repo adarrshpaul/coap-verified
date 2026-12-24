@@ -2,7 +2,7 @@
 //! Time is simulated, so the tests do not sleep. Each seed gives the same run each time.
 
 mod common;
-use common::Peer;
+use common::{trusted, Peer};
 use std::collections::{BTreeMap, BTreeSet};
 
 use coap_verified::endpoint::*;
@@ -208,7 +208,7 @@ fn simulate(seed: u64, clients: u16, net: Network) -> Sim {
         jobs: BTreeMap::new(),
         rng,
         net,
-        server: Endpoint::new(Config::default(), seed),
+        server: Endpoint::new(trusted(), u128::from(seed)),
         clients,
         runs: BTreeMap::new(),
     };
@@ -304,7 +304,7 @@ fn get(mid: u16) -> Vec<u8> {
 fn a_flood_of_false_peers_has_a_memory_limit() {
     let config = Config {
         max_exchanges: 100,
-        ..Config::default()
+        ..trusted()
     };
     let mut e: Endpoint<u32> = Endpoint::new(config, 1);
     for peer in 0..50_000 {
@@ -318,7 +318,7 @@ fn a_flood_of_false_peers_has_a_memory_limit() {
     let mut e: Endpoint<u32> = Endpoint::new(
         Config {
             max_exchanges: 2,
-            ..Config::default()
+            ..trusted()
         },
         1,
     );
@@ -333,7 +333,7 @@ fn a_flood_of_false_peers_has_a_memory_limit() {
 
 #[test]
 fn message_ids_are_free_after_the_exchange_lifetime() {
-    let mut e: Endpoint<u32> = Endpoint::new(Config::default(), 1);
+    let mut e: Endpoint<u32> = Endpoint::new(trusted(), 1);
     let Event::Request(id, _) = e.receive(1, &get(7), 0) else {
         panic!()
     };
@@ -375,7 +375,7 @@ fn bad_uploads() {
     let config = Config {
         max_body: 40,
         max_transfers: 2,
-        ..Config::default()
+        ..trusted()
     };
     let mut e: Endpoint<u32> = Endpoint::new(config, 1);
     let b = [1; 16];
@@ -426,7 +426,7 @@ fn bad_uploads() {
 
 #[test]
 fn a_skipped_block_does_not_damage_the_body() {
-    let mut e: Endpoint<u32> = Endpoint::new(Config::default(), 1);
+    let mut e: Endpoint<u32> = Endpoint::new(trusted(), 1);
     let b = |n: u8| [n; 16];
     assert_eq!(
         code(e.receive(1, &block(1, 0, true, &b(0)), 0)),
@@ -449,7 +449,7 @@ fn a_skipped_block_does_not_damage_the_body() {
 fn uploads_share_one_byte_limit() {
     let config = Config {
         max_transfer_bytes: 32,
-        ..Config::default()
+        ..trusted()
     };
     let mut e: Endpoint<u32> = Endpoint::new(config, 1);
     let b = [1; 16];

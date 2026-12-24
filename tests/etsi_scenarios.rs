@@ -5,13 +5,13 @@
 //! OBS tests (Observe is not implemented).
 
 mod common;
-use coap_verified::endpoint::{Config, Event};
+use coap_verified::endpoint::Event;
 use coap_verified::*;
 use common::*;
 use OptionNumber as N;
 
 fn server() -> Server {
-    let mut config = Config::default();
+    let mut config = trusted();
     config.policy.recognize.push(N::IF_NONE_MATCH);
     Server::new(config)
 }
@@ -155,10 +155,7 @@ fn core_23_if_none_match() {
     let req = con(Code::PUT, 1, "create1").option(N::IF_NONE_MATCH, b"");
     assert_eq!(server().ask(req.clone()).code, Code::PRECONDITION_FAILED);
     // A server that does not process the condition must refuse it.
-    assert_eq!(
-        Server::new(Config::default()).ask(req).code,
-        Code::BAD_OPTION
-    );
+    assert_eq!(Server::new(trusted()).ask(req).code, Code::BAD_OPTION);
 }
 
 #[test]

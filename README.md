@@ -30,12 +30,43 @@ handler = app.lambda_handler
 ```
 
 > **Status: 0.2, not published to crates.io, npm or PyPI yet.** Build from source (below).
-> "Verified" means tested as listed under [Tests](#tests). It is not a formal proof or a certificate.
+> "Verified" means that judges outside this project check it: libcoap reads the same bytes as our parser, the
+> Kani model checker proves 7 properties, and independent clients use it over a bad network.
+> [**Evidence**](docs/EVIDENCE.md) has the results, the faults that they found, and what is still open. It is not a
+> certificate, and no independent person has reviewed the code yet.
+
+## Tests that try to break it
+
+[![Mutation testing](https://github.com/adarrshpaul/coap-verified/actions/workflows/mutation.yml/badge.svg)](https://github.com/adarrshpaul/coap-verified/actions/workflows/mutation.yml)
+
+All of these run on GitHub, so you can read the logs and do not have to trust us:
+
+- **Fuzzing:** libcoap and our parser read the same random bytes. Nine targets, each with and without debug checks. One of
+  them gets behind the encryption, where random bytes never come.
+- **Proofs:** Kani checks 7 properties for all inputs of a limited size.
+- **A second, simple server:** random conversations must give the same result on both.
+- **Bad networks:** loss, restarts, new addresses, and 120 simulated days with crashes and damaged memory.
+- **Other programs:** aiocoap, libcoap, lakers, Mbed TLS, Wireshark and the 46 ETSI tests of Eclipse Californium.
+- **Other processors:** emulated big-endian and 32-bit.
+- **Mutation testing:** each week we break the code on purpose and look if a test notices.
+
+| When | What runs | Where |
+|---|---|---|
+| Before a commit, about a minute | format, lint, all Rust tests with fewer random cases | your computer: `scripts/check.sh` |
+| Each pull request | everything above, with a short fuzz run | [GitHub](.github/workflows/ci.yml) |
+| Each night | 9 fuzz targets for 25 minutes in each of 2 modes, and 1.2 million random conversations and as many networks | [GitHub](.github/workflows/nightly.yml) |
+| Each Sunday | mutation testing of all lines | [GitHub](.github/workflows/mutation.yml) |
+
+`scripts/check.sh clean` deletes the build output.
+
+**We found and repaired many faults in our own code this way.** [All 27 entries](docs/EVIDENCE.md#what-the-judges-found)
+say what was wrong and what found it, including the serious ones: a replayed "unlock" that worked after a power loss, and
+a flood that made a command run two times. [What is still open](docs/EVIDENCE.md#still-open) is there too.
 
 ## How it works on serverless platforms
 
-Lambda, Cloud Run, Azure Functions and Workers do not accept UDP from devices. A small gateway does
-the UDP work and calls your function over HTTPS:
+Lambda, Cloud Run and Azure Functions do not accept UDP from devices. A small gateway does
+the UDP work and calls your function over HTTPS. It also works for Workers:
 
 ```text
 device ──CoAPs/UDP─▶ coap-gateway ──HTTPS POST──▶ your function
@@ -54,6 +85,7 @@ so use a UDP load balancer with source-address affinity if you run more than one
 | UDP server | `serveUdp(app)` | `app.run_udp()` | aiocoap client |
 | Google Cloud Run, containers | `createServer(app.node)` | `uvicorn main:app` | aiocoap through the gateway |
 | Cloudflare Workers | `{ fetch: app.fetch }` | not available | aiocoap, local `workerd` runtime |
+| Cloudflare Workers, UDP (beta) | `{ connect: serveUdpFlow(app, { insecure: true }) }` | not available | aiocoap, local `workerd` runtime |
 | Workers, CoAP over WebSockets ([RFC 8323](https://www.rfc-editor.org/rfc/rfc8323)) | `{ fetch: app.fetch }` | not available | aiocoap, local `workerd` runtime |
 | AWS Lambda | `app.lambda` | `app.lambda_handler` | unit tests with sample events |
 | Azure Functions | `app.azure` | `app.azure_function` | unit tests (TypeScript only) |
@@ -61,6 +93,20 @@ so use a UDP load balancer with source-address affinity if you run more than one
 
 Nothing in this table has run in a real cloud account yet. Complete examples:
 [TypeScript](examples/typescript), [Python](examples/python).
+
+### UDP on Cloudflare Workers, without the gateway
+
+Since 2026-12-16, Workers [receive UDP](https://developers.cloudflare.com/workers/runtime-apis/handlers/connect/) through
+Spectrum, in public beta. Spectrum needs a paid plan. [`worker-udp.mjs`](examples/typescript/worker-udp.mjs) is a complete example.
+Know these limits before you use it:
+
+- **No encryption.** `serveUdpFlow` starts only with `insecure: true`. Use the gateway for DTLS.
+- **The state ends with the flow.** Cloudflare ends a flow when the client is quiet or gets a new address. A command
+  that is repeated after that runs again, and an upload starts again with 4.08. Clients cannot observe for long.
+- **Messages must stay below 1,200 bytes.** Spectrum drops fragments. Our blocks fit. Do not send very long options.
+
+We tested this with a short idle timeout, a changed port, empty datagrams and a burst larger than the queue, all in the
+local runtime.
 
 ### Push changes to clients
 
@@ -91,7 +137,8 @@ Cloudflare. You choose the cloud of the gateway and the cloud of each function s
 
 ### The gateway
 
-- DTLS 1.2 with a different key for each device, or with X.509 certificates.
+- DTLS 1.2 with a different key for each device, or with X.509 certificates. With Connection IDs (RFC 9146), a session
+  survives when the address of the device changes.
 - Your function gets the verified device name as `request.identity`.
 - Routes: send `/telemetry` to one cloud and `/alerts` to another.
 - `/healthz`, `/readyz` and Prometheus `/metrics`. Limits for each address. SIGTERM finishes running requests.
@@ -116,15 +163,20 @@ fn answer(datagram: &[u8]) -> Option<Vec<u8>> {
 }
 ```
 
-The core has no dependencies (except with the `oscore` feature), no `unsafe`, no sockets and no clock.
+The core has no dependencies (except with the features for encryption), no `unsafe`, no sockets and no clock.
 
 | Layer | Needs | Contents |
 |---|---|---|
 | `CoapPacket`, `CoapEncoder`, `stream`, `BlockValue` | `core` only | zero-copy codec for UDP, TCP and WebSockets |
 | `server` | `alloc` | stateless rules: critical options, Reset, Accept, Block2 |
-| `endpoint` | `alloc` | UDP server state: deduplication, separate responses, retransmission, Block1 and Block2, Observe, Echo, memory limits |
+| `endpoint` | `alloc` | UDP server state: deduplication, separate responses, retransmission, Block1 and Block2, Observe, address check with Echo, memory limits |
 | `client` | `alloc` | client state: retransmission, Block1 and Block2, Observe, Echo |
+| `fixed` | `core` only | a full UDP server without a heap, for microcontrollers |
+| `qblock` | `alloc` | faster block-wise transfer on bad networks (RFC 9177) |
+| `proxy` | `alloc` | loop protection for proxies (RFC 8768) |
 | `oscore` | feature `oscore` | end-to-end encryption (RFC 8613), with the RustCrypto crates |
+| `edhoc` | feature `edhoc` | key exchange for OSCORE (RFC 9528, RFC 9668) |
+| `group` | feature `group` | multicast with Group OSCORE (RFC 10020, RFC 10021) |
 
 [`examples/udp_server.rs`](examples/udp_server.rs) is a full server that uses only the standard library.
 [`examples/client.rs`](examples/client.rs) is a command-line client.
@@ -132,27 +184,44 @@ The core has no dependencies (except with the `oscore` feature), no `unsafe`, no
 
 ## Security
 
+[**The security page**](docs/SECURITY.md) lists ten areas: which attacks fail, which ones worked until we fixed them,
+the test for each, and what is still open. In short:
+
 - **Use `COAPS_LISTEN` (DTLS) for each network that you do not control.** `COAP_LISTEN` is plain text and
   the sender address can be false.
 - The DTLS code is OpenSSL. The part that connects it to many devices is ours. Nobody outside this
   project has reviewed it.
 - The gateway decrypts DTLS, so it is a trusted part of the system. OSCORE encrypts from end to end, but only the Rust
-  library has it. Save `oscore::Context::state`: a sequence number that is used twice breaks the encryption.
+  library has it. Save the result of `oscore::Context::reserve` before you send: a sequence number that is used twice breaks the encryption.
 - `request.identity` is empty if the app has no token, because anyone could then send a false name.
 - Give the gateway and the function the same `COAP_TOKEN`. Without it, anyone can call the function.
-- With DTLS, a false sender address gets one answer that is smaller than its request. Without DTLS it can
-  direct responses of up to 1024 bytes at a victim, because the gateway
-  does not use the Echo option (RFC 9175) yet. In Rust, set `Config::echo_secret`.
+- With DTLS, a false sender address gets one answer that is smaller than its request. Without DTLS it gets at most
+  about 136 bytes, until the client proves its address with an Echo option (RFC 9175). Clients without this option, such
+  as aiocoap, still work, but with small blocks and without Observe. To change that, see `verify_addresses`
+  (`COAP_VERIFY_ADDRESSES` in the gateway).
+- `serveUdp` and `serve_udp` have no encryption. They need `insecure` to listen on the network.
+- Use `authorize` to decide which device may use which resource:
+
+```ts
+new CoapApp({ token, authorize: (r) => r.method === 'GET' || r.identity === 'admin' });
+```
+
+```python
+App(token=token, authorize=lambda r: r.method == "GET" or r.identity == "admin")
+```
 
 ## Which RFCs work
 
-[**RFC coverage**](docs/RFC-COVERAGE.md) lists each CoAP RFC with its status. The largest gaps are EDHOC, multicast,
-proxying, CoAP over TCP connections, DTLS 1.3 and Connection IDs. OSCORE and the client are in Rust only.
+[**RFC coverage**](docs/RFC-COVERAGE.md) lists each CoAP RFC with its status. The largest gaps are proxying,
+CoAP over TCP connections, DTLS 1.3 and key distribution for groups. The client and end-to-end encryption are in Rust only.
 
 If you need these today, look at [aiocoap](https://github.com/chrysn/aiocoap),
 [libcoap](https://libcoap.net) and [coap-rs](https://github.com/Covertness/coap-rs).
 
 ## Tests
+
+Start with [the evidence that does not depend on us](docs/EVIDENCE.md),
+[the checklist with 22 properties](docs/CHECKLIST.md) and [the rules of RFC 7252](docs/RFC7252-RULES.md). The full list:
 
 | What | Where |
 |---|---|
@@ -160,19 +229,31 @@ If you need these today, look at [aiocoap](https://github.com/chrysn/aiocoap),
 | Random and damaged messages, compared field by field with the `coap-lite` parser | [`codec_properties`](tests/codec_properties.rs) |
 | Server side of 28 scenarios from the ETSI CoAP#4 list, our own reading | [`etsi_scenarios`](tests/etsi_scenarios.rs) |
 | Simulated networks with 25% loss, duplicates and reordering: a request never runs two times | [`network_scenarios`](tests/network_scenarios.rs) |
+| 29 attacks with well-formed messages | [`attacks`](tests/attacks.rs) |
+| Our parser and libcoap with the same random bytes; random sequences for the server and the client | [`fuzz`](fuzz) |
+| Proofs for all inputs of a limited size | [`proofs.rs`](src/proofs.rs) |
+| The heap during 8 attacks | [`memory_limits`](tests/memory_limits.rs) |
+| aiocoap clients over a network that loses 15% of the packets | [`chaos.py`](tests/interop/chaos.py) |
+| A simple server as the reference, random networks with small limits, simulated months with crashes | [`model`](tests/model.rs), [`scenarios`](tests/scenarios.rs), [`simulation`](tests/simulation.rs) |
+| Both of our servers send the same bytes in random conversations | [`fixed`](tests/fixed.rs) |
+| Clock jumps, largest block numbers, wrong UTF-8 | [`pockets`](tests/pockets.rs) |
 | Floods, limits, bad uploads, expiry | [`network_scenarios`](tests/network_scenarios.rs), [`server_rules`](tests/server_rules.rs) |
 | The independent aiocoap client against seven server setups | [`tests/interop`](tests/interop) |
 | The independent libcoap client with DTLS: wrong keys, false certificates, removed devices, loss, floods, shutdown | [`secure.py`](tests/interop/secure.py) |
 | DTLS attacks: false addresses, replay, damaged records, handshake floods | [`dtls.rs`](gateway/src/dtls.rs) |
 | Cloud modules with mock APIs, and each function package as its platform calls it | [`deploy`](deploy) |
+| Exact limits and rare paths that mutation testing showed were unguarded, and a recount of all memory counters after each random step | [`precise_rules`](tests/precise_rules.rs), [`endpoint_audit`](src/endpoint_audit.rs) |
 | OSCORE test vectors of RFC 8613, replay, and every single-bit change of a message | [`oscore`](tests/oscore.rs) |
 | OSCORE, Observe, Echo and our client with aiocoap and libcoap | [`oscore.py`](tests/interop/oscore.py) |
 | Our option, code and Content-Format tables against the IANA registries | [`registry`](tests/registry.rs) |
 | Each claim of the demo page | [`claims.rs`](demo/tests/claims.rs) |
+| EDHOC with lakers and aiocoap, Q-Block with libcoap, groups with aiocoap | [`edhoc.py`](tests/interop/edhoc.py), [`qblock.py`](tests/interop/qblock.py), [`group.py`](tests/interop/group.py) |
+| DTLS Connection IDs with Mbed TLS | [`cid.py`](tests/interop/cid.py) |
+| The 46 ETSI tests of the Eclipse Californium checker | [`etsi.py`](tests/interop/etsi.py) |
 | Wireshark's dissector reads our messages (CI) | [`check_tshark.sh`](scripts/check_tshark.sh) |
 
 ```bash
-cargo test --features oscore
+cargo test --features group
 ```
 
 Packages (needs Node 20 or later, `wasm-pack` and `maturin`):

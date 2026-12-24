@@ -9,16 +9,18 @@
 //! - keeps a large response to POST, PUT, PATCH or DELETE so that later blocks do not run
 //!   the request again;
 //! - keeps observers and sends them notifications (RFC 7641): see [`Endpoint::notify`];
-//! - can ask a new peer to prove its address before it runs a request (RFC 9175).
+//! - asks a new peer to prove its address before it sends a large response or keeps state for
+//!   the peer (RFC 9175).
 //!
 //! All memory has a limit. Call [`Endpoint::poll`] when [`Endpoint::next_deadline`] passes.
 
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::vec::Vec;
-use core::hash::{Hash, Hasher};
+use core::hash::Hash;
 
 use crate::block::BlockValue;
 use crate::codec::CoapPacket;
+use crate::hash::{echo_value, same_secret};
 use crate::message::{Code, Type};
 use crate::option::OptionNumber as N;
 use crate::owned::OwnedOption;
@@ -32,14 +34,27 @@ pub const EXCHANGE_LIFETIME_MS: u64 = 247_000;
 /// The same for a Non-confirmable request.
 pub const NON_LIFETIME_MS: u64 = 145_000;
 
+/// Largest response to a peer that did not prove its address (RFC 9175 section 2.4).
+pub const UNVERIFIED_LIMIT: usize = 136;
+
+/// Longest random wait before the answer to a multicast request (RFC 10020 section 3.6.1).
+pub const DEFAULT_LEISURE_MS: u64 = 10_000;
+
 /// Limits and timers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
     pub policy: Policy,
     /// Remembered requests, for deduplication.
     pub max_exchanges: usize,
+    /// Total bytes of tokens, options and replies in the remembered requests, and separately
+    /// in the open observations. One datagram can have 64 KiB of them.
+    pub max_exchange_bytes: usize,
     /// Largest joined Block1 body.
     pub max_body: usize,
+    /// Requests in progress, uploads, stored large responses and observations of one peer, each
+    /// counted separately.
+    /// One peer cannot use all places.
+    pub max_per_peer: usize,
     /// Uploads in progress, and separately stored large responses.
     pub max_transfers: usize,
     /// Total bytes in uploads in progress, and separately in stored large responses.
@@ -51,10 +66,18 @@ pub struct Config {
     /// Open observations (RFC 7641). The default is 0: set it only if your program calls
     /// [`Endpoint::notify`], or clients wait for changes that never come.
     pub max_observers: usize,
-    /// A random secret. With it, a new peer first gets 4.01 with an Echo option and must
-    /// repeat the request (RFC 9175 section 2.4). Use it without DTLS, so that a false
-    /// sender address cannot direct large responses at a victim.
-    pub echo_secret: Option<[u8; 16]>,
+    /// Protects victims of false sender addresses. The default is `true`. Until a peer proves
+    /// its address with an Echo option (RFC 9175 section 2.4), it gets at most
+    /// about [`UNVERIFIED_LIMIT`] bytes for each request, in small blocks, and it cannot observe.
+    /// Uploads need the proof only when the space for them is half full. Use `false` only below
+    /// DTLS, or call [`Endpoint::trust`] for DTLS peers.
+    pub verify_addresses: bool,
+    /// For [`Endpoint::receive_multicast`]: the answer waits for a random time up to this
+    /// value, so that not all members of the group answer at the same moment.
+    pub leisure_ms: u64,
+    /// Accept multicast requests without OSCORE. The default is `false`. RFC 10020 section 4
+    /// does not recommend it, and forbids it on the public internet.
+    pub insecure_multicast: bool,
 }
 
 impl Default for Config {
@@ -62,13 +85,17 @@ impl Default for Config {
         Self {
             policy: Policy::default(),
             max_exchanges: 10_000,
+            max_exchange_bytes: 16 * 1024 * 1024,
             max_body: 1024 * 1024,
+            max_per_peer: 64,
             max_transfers: 256,
             max_transfer_bytes: 32 * 1024 * 1024,
             ack_delay_ms: 1_000,
             transfer_lifetime_ms: EXCHANGE_LIFETIME_MS,
             max_observers: 0,
-            echo_secret: None,
+            verify_addresses: true,
+            leisure_ms: DEFAULT_LEISURE_MS,
+            insecure_multicast: false,
         }
     }
 }
@@ -112,6 +139,14 @@ struct Exchange<P> {
     /// Where to store a large response for later blocks.
     store_as: Option<TransferKey<P>>,
     state: State,
+    /// The sender address can be false.
+    unverified: bool,
+    /// The peer asked for an observation without a proof of its address.
+    wants_proof: bool,
+    /// Bytes that the sender chose. Part of `exchange_bytes`.
+    size: usize,
+    /// The key in `finished`.
+    place: Option<u64>,
 }
 
 struct Outgoing<P> {
@@ -128,10 +163,11 @@ struct Observer<P> {
     request: Request,
     /// The newest state, if an earlier notification has no acknowledgement yet.
     next: Option<Response>,
+    size: usize,
 }
 
 /// Peer, method and all options that select the resource (RFC 7959 section 2.4).
-type TransferKey<P> = (P, Code, Vec<OwnedOption>);
+pub(crate) type TransferKey<P> = (P, Code, Vec<OwnedOption>);
 
 struct Transfer<T> {
     value: T,
@@ -171,12 +207,25 @@ impl<P: Ord + Clone, T> Transfers<P, T> {
     }
 
     /// Returns false if there is no space.
-    fn insert(&mut self, key: TransferKey<P>, t: Transfer<T>, config: &Config, now: u64) -> bool {
+    fn insert(
+        &mut self,
+        key: TransferKey<P>,
+        t: Transfer<T>,
+        config: &Config,
+        unverified: bool,
+        now: u64,
+    ) -> bool {
         self.remove(&key);
-        if self.is_full(t.size, config) {
+        let t = Transfer {
+            size: t.size + options_size(&key.2),
+            ..t
+        };
+        // False addresses cannot take the space of peers that proved their address.
+        let share = if unverified { 2 } else { 1 };
+        if self.is_full(&key.0, t.size, config, share) {
             self.expire(now);
         }
-        if self.is_full(t.size, config) {
+        if self.is_full(&key.0, t.size, config, share) {
             return false;
         }
         self.bytes += t.size;
@@ -184,8 +233,14 @@ impl<P: Ord + Clone, T> Transfers<P, T> {
         true
     }
 
-    fn is_full(&self, size: usize, config: &Config) -> bool {
-        self.map.len() >= config.max_transfers || self.bytes + size > config.max_transfer_bytes
+    fn is_full(&self, peer: &P, size: usize, config: &Config, share: usize) -> bool {
+        let own = self.map.iter().filter(|(k, _)| k.0 == *peer);
+        let (count, bytes) = own.fold((0, 0), |(n, sum), (_, t)| (n + 1, sum + t.size));
+        self.map.len() >= config.max_transfers / share
+            || self.bytes + size > config.max_transfer_bytes / share
+            || count >= config.max_per_peer
+            // One peer can use half of the bytes, or one transfer.
+            || count > 0 && bytes + size > config.max_transfer_bytes / 2
     }
 }
 
@@ -194,16 +249,30 @@ enum Timer {
     Ack(u64),
     Expire(u64),
     Retransmit(u64),
+    /// The answer to a multicast request.
+    Leisure(u64),
 }
 
 /// A CoAP server for many peers. `P` is the peer address.
 pub struct Endpoint<P> {
     config: Config,
     exchanges: BTreeMap<u64, Exchange<P>>,
+    exchange_bytes: usize,
+    observer_bytes: usize,
     by_mid: BTreeMap<(P, u16), u64>,
-    finished: VecDeque<u64>,
+    finished: BTreeMap<u64, u64>,
+    /// The same requests by client: their places in `finished`, and their bytes.
+    finished_of: BTreeMap<P, (BTreeSet<u64>, usize)>,
+    /// The same for requests from addresses without proof. These are forgotten first.
+    finished_unverified: VecDeque<u64>,
+    /// Number and bytes of all exchanges of addresses without proof.
+    unverified: (usize, usize),
+    /// Number of requests in progress for each peer.
+    busy: BTreeMap<P, usize>,
     outgoing: BTreeMap<u64, Outgoing<P>>,
     outgoing_by_mid: BTreeMap<(P, u16), u64>,
+    /// Answers to multicast requests that wait for their random time.
+    waiting: BTreeMap<u64, (P, Vec<u8>)>,
     timers: BTreeSet<(u64, Timer)>,
     uploads: Transfers<P, Vec<u8>>,
     responses: Transfers<P, Response>,
@@ -213,20 +282,34 @@ pub struct Endpoint<P> {
     verified: BTreeMap<P, u64>,
     observe_seq: u32,
     next_id: u64,
+    next_place: u64,
     next_mid: u16,
     random: u64,
+    secret: [u8; 16],
 }
 
 impl<P: Ord + Clone + Hash> Endpoint<P> {
-    /// `seed` sets the first message ID and the timer jitter. Use a random number.
-    pub fn new(config: Config, seed: u64) -> Self {
+    /// `secret` must be a random number from the operating system or the hardware. A peer that
+    /// can guess it can use a false address.
+    pub fn new(config: Config, secret: u128) -> Self {
+        let secret = secret.to_be_bytes();
+        // The message IDs are visible to all, so they must not show the secret.
+        let seed = u64::from_be_bytes(echo_value(&secret, "timers", 0));
         Self {
+            secret,
             config,
             exchanges: BTreeMap::new(),
+            exchange_bytes: 0,
+            observer_bytes: 0,
             by_mid: BTreeMap::new(),
-            finished: VecDeque::new(),
+            finished: BTreeMap::new(),
+            finished_of: BTreeMap::new(),
+            finished_unverified: VecDeque::new(),
+            unverified: (0, 0),
+            busy: BTreeMap::new(),
             outgoing: BTreeMap::new(),
             outgoing_by_mid: BTreeMap::new(),
+            waiting: BTreeMap::new(),
             timers: BTreeSet::new(),
             uploads: Transfers::new(),
             responses: Transfers::new(),
@@ -235,6 +318,7 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
             verified: BTreeMap::new(),
             observe_seq: 0,
             next_id: 0,
+            next_place: 0,
             next_mid: (seed >> 16) as u16,
             random: seed | 1,
         }
@@ -282,6 +366,50 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
         }
     }
 
+    /// Processes a datagram that came to a multicast address (RFC 10020). Do not use
+    /// [`Endpoint::receive`] for it.
+    ///
+    /// Only a Non-confirmable request gets through, only with OSCORE (see
+    /// [`Config::insecure_multicast`]), and never a part of an upload. Then continue as usual:
+    /// [`Endpoint::complete`] returns `None`, and [`Endpoint::poll`] returns the answer after a
+    /// random time. Errors get no answer.
+    pub fn receive_multicast(&mut self, peer: P, bytes: &[u8], now: u64) -> Event {
+        let Ok(p) = CoapPacket::parse(bytes) else {
+            return Event::None;
+        };
+        let mid = p.message_id.0;
+        if p.msg_type != Type::NonConfirmable || self.duplicate(&(peer.clone(), mid), now).is_some()
+        {
+            return Event::None;
+        }
+        let Incoming::Request(mut request) = classify(bytes, &self.config.policy) else {
+            return Event::None;
+        };
+        let secure = request.option(N::OSCORE).is_some();
+        if !secure && !self.config.insecure_multicast || request.context.block1.is_some() {
+            return Event::None;
+        }
+        request.context.multicast = true;
+        match self.admit(peer.clone(), mid, request, now) {
+            // A later block of a stored response.
+            Event::Send(bytes) => {
+                let Some(&id) = self.by_mid.get(&(peer.clone(), mid)) else {
+                    return Event::None;
+                };
+                self.wait(id, peer, bytes, now);
+                Event::None
+            }
+            event => event,
+        }
+    }
+
+    fn wait(&mut self, id: u64, peer: P, bytes: Vec<u8>, now: u64) {
+        self.jitter();
+        let at = now + self.random % (self.config.leisure_ms + 1);
+        self.timers.insert((at, Timer::Leisure(id)));
+        self.waiting.insert(id, (peer, bytes));
+    }
+
     fn duplicate(&mut self, key: &(P, u16), now: u64) -> Option<Event> {
         let id = *self.by_mid.get(key)?;
         let exchange = self.exchanges.get_mut(&id)?;
@@ -307,8 +435,11 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
     }
 
     fn admit(&mut self, peer: P, mid: u16, mut request: Request, now: u64) -> Event {
-        if let Some(challenge) = self.challenge(&peer, &request, now) {
-            return challenge;
+        let unverified = !self.is_verified(&peer, &request, now);
+        // The response has an Echo option, so the client can register again with the proof.
+        let wants_proof = unverified && request.context.observe == Some(0);
+        if wants_proof {
+            request.context.observe = None;
         }
         // Cancel, or replace an observation with the same token (RFC 7641 section 4.1).
         if request.context.observe.is_some() {
@@ -319,7 +450,7 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
         }
         let block1 = request.context.block1;
         let block2 = request.context.block2;
-        let key = transfer_key(&peer, &request);
+        let key = transfer_key(&peer, request.method, &request.options);
 
         // A later block of a response that is already made.
         if block2.is_some_and(|b| b.num() > 0) && block1.is_none_or(|b| b.num() == 0) {
@@ -327,7 +458,7 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
                 if t.expires > now {
                     t.expires = now + self.config.transfer_lifetime_ms;
                     let response = t.value.clone();
-                    return self.answer(peer, mid, request.context, &response, now);
+                    return self.answer(peer, mid, request.context, &response, unverified, now);
                 }
             }
             if !matches!(request.method, Code::GET | Code::FETCH) {
@@ -336,32 +467,58 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
                     "response is no longer stored",
                 );
                 request.context.block2 = None;
-                return self.answer(peer, mid, request.context, &r, now);
+                return self.answer(peer, mid, request.context, &r, unverified, now);
             }
         }
 
+        // Before the last block ends the upload, because the client will try again.
+        let busy = self.busy.get(&peer).copied().unwrap_or(0) >= self.config.max_per_peer;
+        if busy && !block1.is_some_and(BlockValue::more) {
+            return Event::None;
+        }
+
         if let Some(block) = block1.filter(|b| b.more() || b.num() > 0) {
-            match self.join(&key, block, &request.payload, now) {
+            match self.join(&key, block, &request.payload, unverified, now) {
                 Ok(Some(body)) => request.payload = body,
                 Ok(None) => {
                     let r = Response::new(Code::CONTINUE);
-                    return self.answer(peer, mid, request.context, &r, now);
+                    return self.answer(peer, mid, request.context, &r, unverified, now);
                 }
-                Err(r) => return self.answer(peer, mid, request.context, &r, now),
+                Err(r) => return self.answer(peer, mid, request.context, &r, false, now),
             }
         }
 
         let confirmable = request.context.is_confirmable();
         let ack_at = confirmable.then_some(now + self.config.ack_delay_ms);
+        let observe = (request.context.observe == Some(0)
+            && matches!(request.method, Code::GET | Code::FETCH))
+        .then(|| request.clone());
+        let size = request.context.token().len()
+            + options_size(&key.2)
+            + observe.as_ref().map_or(0, request_size);
         let state = State::Processing {
             context: request.context.clone(),
             acked: false,
-            observe: (request.context.observe == Some(0)
-                && matches!(request.method, Code::GET | Code::FETCH))
-            .then(|| request.clone()),
+            observe,
         };
-        match self.remember(peer, mid, confirmable, ack_at, Some(key), state, now) {
-            Some(id) => Event::Request(ExchangeId(id), request),
+        let store_as = Some(key);
+        match self.remember(
+            peer,
+            mid,
+            confirmable,
+            ack_at,
+            store_as,
+            state,
+            size,
+            unverified,
+            now,
+        ) {
+            Some(id) => {
+                if let Some(e) = self.exchanges.get_mut(&id) {
+                    e.wants_proof = wants_proof;
+                }
+                Event::Request(ExchangeId(id), request)
+            }
             // Every slot holds a request in progress. The client will try again.
             None => Event::None,
         }
@@ -373,28 +530,41 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
         key: &TransferKey<P>,
         block: BlockValue,
         payload: &[u8],
+        unverified: bool,
         now: u64,
     ) -> Result<Option<Vec<u8>>, Response> {
-        let mut body = if block.num() == 0 {
-            Vec::new()
-        } else {
-            let stored = self.uploads.map.get(key);
-            if !stored.is_some_and(|t| t.expires > now && t.value.len() == block.offset()) {
-                return Err(Response::error(
-                    Code::REQUEST_ENTITY_INCOMPLETE,
-                    "missing block",
-                ));
-            }
-            self.uploads.remove(key).unwrap_or_default()
-        };
         let size_ok = if block.more() {
             payload.len() == block.size()
         } else {
             payload.len() <= block.size()
         };
-        if !size_ok {
-            return Err(Response::error(Code::BAD_REQUEST, "wrong block length"));
-        }
+        let wrong_size = || Err(Response::error(Code::BAD_REQUEST, "wrong block length"));
+        let mut body = if block.num() == 0 {
+            if !size_ok {
+                return wrong_size();
+            }
+            Vec::new()
+        } else {
+            let stored = self.uploads.map.get(key).filter(|t| t.expires > now);
+            let stored = stored.map_or(&[][..], |t| &t.value);
+            // The client did not get the answer to its newest block and sends it again, with a
+            // new message ID.
+            let repeated = stored.get(block.offset()..) == Some(payload);
+            if block.more() && size_ok && repeated {
+                return Ok(None);
+            }
+            if stored.len() != block.offset() {
+                return Err(Response::error(
+                    Code::REQUEST_ENTITY_INCOMPLETE,
+                    "missing block",
+                ));
+            }
+            // One bad block does not end the upload.
+            if !size_ok {
+                return wrong_size();
+            }
+            self.uploads.remove(key).unwrap_or_default()
+        };
         if body.len() + payload.len() > self.config.max_body {
             return Err(Response::new(Code::REQUEST_ENTITY_TOO_LARGE)
                 .option_uint(N::SIZE1, self.config.max_body as u32));
@@ -410,9 +580,11 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
         };
         if self
             .uploads
-            .insert(key.clone(), transfer, &self.config, now)
+            .insert(key.clone(), transfer, &self.config, unverified, now)
         {
             Ok(None)
+        } else if unverified {
+            Err(self.challenge(&key.0, now))
         } else {
             Err(Response::error(
                 Code::SERVICE_UNAVAILABLE,
@@ -428,15 +600,30 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
         mid: u16,
         context: ReplyContext,
         response: &Response,
+        unverified: bool,
         now: u64,
     ) -> Event {
         let fresh = self.message_id();
-        let bytes = context.reply(response, &self.config.policy, fresh);
+        let mut bytes = context.reply(response, &self.config.policy, fresh);
+        if unverified && bytes.len() > UNVERIFIED_LIMIT {
+            bytes = context.reply(response, &small(&self.config.policy), fresh);
+        }
         let confirmable = context.is_confirmable();
         let state = State::Done {
             reply: (confirmable && !bytes.is_empty()).then(|| bytes.clone()),
         };
-        self.remember(peer, mid, confirmable, None, None, state, now);
+        let size = if confirmable { bytes.len() } else { 0 };
+        self.remember(
+            peer,
+            mid,
+            confirmable,
+            None,
+            None,
+            state,
+            size,
+            unverified,
+            now,
+        );
         if bytes.is_empty() {
             return Event::None;
         }
@@ -452,10 +639,26 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
         ack_at: Option<u64>,
         store_as: Option<TransferKey<P>>,
         state: State,
+        size: usize,
+        unverified: bool,
         now: u64,
     ) -> Option<u64> {
-        while self.exchanges.len() >= self.config.max_exchanges {
-            let oldest = self.finished.pop_front()?;
+        let (max, max_bytes) = (self.config.max_exchanges, self.config.max_exchange_bytes);
+        if size > max_bytes {
+            return None;
+        }
+        // False addresses can use half of the table. So they cannot make this server forget
+        // the newest requests of real clients, which would then run again if they are repeated.
+        while unverified
+            && (self.unverified.0 >= max.div_ceil(2)
+                || self.unverified.0 > 0 && self.unverified.1 + size > max_bytes / 2)
+        {
+            let oldest = self.finished_unverified.pop_front()?;
+            self.forget(oldest);
+        }
+        while self.exchanges.len() >= max || self.exchange_bytes + size > max_bytes {
+            let oldest = self.finished_unverified.pop_front();
+            let oldest = oldest.or_else(|| self.oldest_finished(&peer))?;
             self.forget(oldest);
         }
         let id = self.next_id;
@@ -470,10 +673,18 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
         if let Some(at) = ack_at {
             self.timers.insert((at, Timer::Ack(id)));
         }
+        let mut finished = false;
         if matches!(state, State::Done { .. }) {
-            self.finished.push_back(id);
+            finished = true;
+        } else {
+            *self.busy.entry(peer.clone()).or_default() += 1;
         }
         self.by_mid.insert((peer.clone(), mid), id);
+        self.exchange_bytes += size;
+        if unverified {
+            self.unverified.0 += 1;
+            self.unverified.1 += size;
+        }
         self.exchanges.insert(
             id,
             Exchange {
@@ -483,15 +694,82 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
                 expires,
                 store_as,
                 state,
+                unverified,
+                wants_proof: false,
+                size,
+                place: None,
             },
         );
+        if finished {
+            self.finish(id);
+        }
         Some(id)
+    }
+
+    /// The request to forget when a client with an address proof needs a place. A client that
+    /// uses a quarter of the table, or of the bytes, loses its own oldest request. Then it cannot
+    /// make this server forget the requests of others.
+    fn oldest_finished(&self, peer: &P) -> Option<u64> {
+        let own = self.finished_of.get(peer).filter(|(places, bytes)| {
+            places.len() >= self.config.max_exchanges.div_ceil(4)
+                || *bytes >= self.config.max_exchange_bytes / 4
+        });
+        let place = own.and_then(|(places, _)| places.first());
+        match place {
+            Some(place) => self.finished.get(place).copied(),
+            None => self.finished.values().next().copied(),
+        }
+    }
+
+    fn finish(&mut self, id: u64) {
+        let Some(e) = self.exchanges.get_mut(&id) else {
+            return;
+        };
+        if e.unverified {
+            self.finished_unverified.push_back(id);
+            return;
+        }
+        let place = self.next_place;
+        self.next_place += 1;
+        e.place = Some(place);
+        self.finished.insert(place, id);
+        let (places, bytes) = self.finished_of.entry(e.peer.clone()).or_default();
+        places.insert(place);
+        *bytes += e.size;
+    }
+
+    /// One request of this peer is no longer in progress.
+    fn idle(&mut self, peer: &P) {
+        if let Some(n) = self.busy.get_mut(peer) {
+            *n -= 1;
+            if *n == 0 {
+                self.busy.remove(peer);
+            }
+        }
     }
 
     fn forget(&mut self, id: u64) {
         let Some(e) = self.exchanges.remove(&id) else {
             return;
         };
+        if matches!(e.state, State::Processing { .. }) {
+            self.idle(&e.peer);
+        }
+        self.exchange_bytes -= e.size;
+        if e.unverified {
+            self.unverified.0 -= 1;
+            self.unverified.1 -= e.size;
+        }
+        if let Some(place) = e.place {
+            self.finished.remove(&place);
+            if let Some((places, bytes)) = self.finished_of.get_mut(&e.peer) {
+                places.remove(&place);
+                *bytes -= e.size;
+                if places.is_empty() {
+                    self.finished_of.remove(&e.peer);
+                }
+            }
+        }
         self.timers.remove(&(e.expires, Timer::Expire(id)));
         if let Some(at) = e.ack_at {
             self.timers.remove(&(at, Timer::Ack(id)));
@@ -500,6 +778,7 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
         if self.by_mid.get(&key) == Some(&id) {
             self.by_mid.remove(&key);
         }
+        self.waiting.remove(&id);
         self.drop_outgoing(id);
     }
 
@@ -518,6 +797,19 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
         now: u64,
     ) -> Option<(P, Vec<u8>)> {
         let fresh = self.message_id();
+        let peer = self.exchanges.get(&id.0)?.peer.clone();
+        let challenge = self.challenge(&peer, now);
+        let first = (peer.clone(), Vec::new());
+        let observing = self.observer_by_token.range(first..);
+        let observing = observing.take_while(|(k, _)| k.0 == peer).count();
+        // Another registration with the same token can have finished in the meantime.
+        let token = match &self.exchanges.get(&id.0)?.state {
+            State::Processing { context, .. } => context.token().to_vec(),
+            State::Done { .. } => return None,
+        };
+        let same_token = self.observer_by_token.get(&(peer.clone(), token)).copied();
+        let mut replaced = None;
+        let mut outgoing = id.0;
         let exchange = self.exchanges.get_mut(&id.0)?;
         let State::Processing {
             context,
@@ -527,9 +819,12 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
         else {
             return None;
         };
+        let observer_size = observe.as_ref().map_or(0, request_size);
         let accepted = response.code.class == 2
             && response.options.iter().any(|(n, _)| *n == N::OBSERVE)
-            && self.observers.len() < self.config.max_observers;
+            && self.observers.len() < self.config.max_observers
+            && observing < self.config.max_per_peer
+            && self.observer_bytes + observer_size <= self.config.max_exchange_bytes;
         let observe = observe.take().filter(|_| accepted);
         let mut response = response.clone();
         response.options.retain(|(n, _)| *n != N::OBSERVE);
@@ -540,16 +835,33 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
                 peer: exchange.peer.clone(),
                 next: None,
                 request,
+                size: observer_size,
             };
+            self.observer_bytes += observer_size;
             let key = (exchange.peer.clone(), context.token().to_vec());
+            replaced = same_token;
+            // A Reset or no answer to a separate response also ends the observation.
+            outgoing = self.next_id;
             self.observer_by_token.insert(key, self.next_id);
             self.observers.insert(self.next_id, observer);
             self.next_id += 1;
         }
-        let response = &response;
         let separate = *acked;
-        let peer = exchange.peer.clone();
-        let policy = &self.config.policy;
+        let multicast = context.is_multicast();
+        let mut policy = self.config.policy.clone();
+        if exchange.unverified {
+            // With this value the client can continue without the limits.
+            let mut proof = response.clone();
+            proof.options.extend(challenge.options);
+            let large = context.reply(&response, &policy, fresh).len() > UNVERIFIED_LIMIT;
+            if large || exchange.wants_proof {
+                response = proof;
+            }
+            if context.reply(&response, &policy, fresh).len() > UNVERIFIED_LIMIT {
+                policy = small(&policy);
+            }
+        }
+        let (response, policy) = (&response, &policy);
         let cut = context.is_cut(response, policy);
         let (bytes, reply) = if separate {
             let bytes = context.reply_as(response, policy, Type::Confirmable, fresh);
@@ -562,6 +874,13 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
         if let Some(at) = exchange.ack_at.take() {
             self.timers.remove(&(at, Timer::Ack(id.0)));
         }
+        let before = exchange.size;
+        exchange.size = reply.as_ref().map_or(0, Vec::len);
+        self.exchange_bytes = self.exchange_bytes - before + exchange.size;
+        let unverified = exchange.unverified;
+        if unverified {
+            self.unverified.1 = self.unverified.1 - before + exchange.size;
+        }
         exchange.state = State::Done { reply };
         // A GET or FETCH can run again for each block. Other methods must not.
         let key = exchange.store_as.take();
@@ -571,14 +890,23 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
                 value: response.clone(),
                 expires: now + self.config.transfer_lifetime_ms,
             };
-            self.responses.insert(key, transfer, &self.config, now);
+            self.responses
+                .insert(key, transfer, &self.config, unverified, now);
         }
-        self.finished.push_back(id.0);
+        self.finish(id.0);
+        self.idle(&peer);
+        if let Some(old) = replaced {
+            self.cancel(ObserverId(old));
+        }
         if bytes.is_empty() {
             return None;
         }
+        if multicast {
+            self.wait(id.0, peer, bytes, now);
+            return None;
+        }
         if separate {
-            self.send_reliably(id.0, peer.clone(), fresh, bytes.clone(), now);
+            self.send_reliably(outgoing, peer.clone(), fresh, bytes.clone(), now);
         }
         Some((peer, bytes))
     }
@@ -610,7 +938,10 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
     pub fn cancel(&mut self, id: ObserverId) {
         if let Some(o) = self.observers.remove(&id.0) {
             let key = (o.peer, o.request.context.token().to_vec());
-            self.observer_by_token.remove(&key);
+            if self.observer_by_token.get(&key) == Some(&id.0) {
+                self.observer_by_token.remove(&key);
+            }
+            self.observer_bytes -= o.size;
             self.drop_outgoing(id.0);
         }
     }
@@ -653,34 +984,69 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
         Some((peer, bytes))
     }
 
-    /// The answer to a peer that did not prove its address yet. It uses no memory, so a flood
-    /// with false addresses costs nothing.
-    fn challenge(&mut self, peer: &P, request: &Request, now: u64) -> Option<Event> {
+    /// The peer proved its address in a different way, for example with a DTLS handshake. Call
+    /// this before [`Endpoint::receive`] for each datagram of the peer.
+    pub fn trust(&mut self, peer: P, now: u64) {
         const VERIFIED_MS: u64 = 300_000;
-        let secret = self.config.echo_secret?;
-        if self.verified.get(peer).is_some_and(|until| *until > now) {
-            return None;
+        if self.verified.len() >= self.config.max_exchanges {
+            self.verified.retain(|_, until| *until > now);
+        }
+        if self.verified.len() < self.config.max_exchanges || self.verified.contains_key(&peer) {
+            self.verified.insert(peer, now + VERIFIED_MS);
+        }
+    }
+
+    /// Ends the effect of [`Endpoint::trust`], for example when the address of a DTLS session
+    /// changed.
+    pub fn distrust(&mut self, peer: &P) {
+        self.verified.remove(peer);
+    }
+
+    /// The peer proved its address earlier, or no proof is necessary.
+    pub fn is_trusted(&self, peer: &P, now: u64) -> bool {
+        !self.config.verify_addresses || self.verified.get(peer).is_some_and(|until| *until > now)
+    }
+
+    pub(crate) fn random(&mut self) -> u64 {
+        self.jitter()
+    }
+
+    /// One more Confirmable response to an old request, with retransmission.
+    pub(crate) fn push_reliably(
+        &mut self,
+        peer: &P,
+        token: &[u8],
+        response: &Response,
+        now: u64,
+    ) -> Vec<u8> {
+        let mid = self.message_id();
+        let bytes = crate::qblock::response_bytes(Type::Confirmable, mid, token, response);
+        self.next_id += 1;
+        self.send_reliably(self.next_id - 1, peer.clone(), mid, bytes.clone(), now);
+        bytes
+    }
+
+    fn is_verified(&mut self, peer: &P, request: &Request, now: u64) -> bool {
+        if self.is_trusted(peer, now) {
+            return true;
         }
         // The value changes each 65 seconds. The value before it is also valid.
         let period = now >> 16;
         let given = request.option(N::ECHO);
-        let valid = |period: u64| given == Some(&echo_value(&secret, peer, period)[..]);
-        if valid(period) || period > 0 && valid(period - 1) {
-            if self.verified.len() >= self.config.max_exchanges {
-                self.verified.retain(|_, until| *until > now);
-            }
-            if self.verified.len() < self.config.max_exchanges {
-                self.verified.insert(peer.clone(), now + VERIFIED_MS);
-            }
-            return None;
+        let valid = |period: u64| {
+            given.is_some_and(|v| same_secret(v, &echo_value(&self.secret, peer, period)))
+        };
+        let proof = valid(period) || period > 0 && valid(period - 1);
+        if proof {
+            self.trust(peer.clone(), now);
         }
-        let mut context = request.context.clone();
-        context.no_response = 0;
-        context.block1 = None;
-        let r =
-            Response::new(Code::UNAUTHORIZED).option(N::ECHO, &echo_value(&secret, peer, period));
-        let mid = self.message_id();
-        Some(Event::Send(context.reply(&r, &self.config.policy, mid)))
+        proof
+    }
+
+    /// 4.01 with a value that only the owner of the address can repeat.
+    fn challenge(&self, peer: &P, now: u64) -> Response {
+        let value = echo_value(&self.secret, peer, now >> 16);
+        Response::new(Code::UNAUTHORIZED).option(N::ECHO, &value)
     }
 
     /// The time at which [`Endpoint::poll`] has work.
@@ -707,6 +1073,7 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
                         }
                     }
                 }
+                Timer::Leisure(id) => out.extend(self.waiting.remove(&id)),
                 Timer::Retransmit(id) => {
                     let Some(o) = self.outgoing.get_mut(&id) else {
                         continue;
@@ -724,12 +1091,15 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
                 }
             }
         }
+        self.uploads.expire(now);
+        self.responses.expire(now);
         // Finished IDs whose exchange has expired are at the front.
-        while let Some(id) = self.finished.front() {
-            if self.exchanges.contains_key(id) {
-                break;
-            }
-            self.finished.pop_front();
+        let queue = &mut self.finished_unverified;
+        while queue
+            .front()
+            .is_some_and(|id| !self.exchanges.contains_key(id))
+        {
+            queue.pop_front();
         }
         out
     }
@@ -737,11 +1107,14 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
     fn drop_outgoing(&mut self, id: u64) {
         if let Some(o) = self.outgoing.remove(&id) {
             self.timers.remove(&(o.at, Timer::Retransmit(id)));
-            self.outgoing_by_mid.remove(&(o.peer, o.mid));
+            let key = (o.peer, o.mid);
+            if self.outgoing_by_mid.get(&key) == Some(&id) {
+                self.outgoing_by_mid.remove(&key);
+            }
         }
     }
 
-    fn message_id(&mut self) -> u16 {
+    pub(crate) fn message_id(&mut self) -> u16 {
         self.next_mid = self.next_mid.wrapping_add(1);
         self.next_mid
     }
@@ -755,24 +1128,20 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
     }
 }
 
-/// SipHash-2-4 of the peer and the period, with a secret key.
-fn echo_value<P: Hash>(secret: &[u8; 16], peer: &P, period: u64) -> [u8; 8] {
-    let word = |i: usize| {
-        let mut w = [0; 8];
-        w.copy_from_slice(&secret[i..i + 8]);
-        u64::from_le_bytes(w)
-    };
-    // The replacement in `std` has no keys, and this crate has no dependencies.
-    #[allow(deprecated)]
-    let mut h = core::hash::SipHasher::new_with_keys(word(0), word(8));
-    peer.hash(&mut h);
-    period.hash(&mut h);
-    h.finish().to_be_bytes()
+/// Blocks of 64 bytes, which fit in [`UNVERIFIED_LIMIT`].
+fn small(policy: &Policy) -> Policy {
+    Policy {
+        block_szx: Some(2),
+        ..policy.clone()
+    }
 }
 
-fn transfer_key<P: Clone>(peer: &P, request: &Request) -> TransferKey<P> {
-    let options = request
-        .options
+pub(crate) fn transfer_key<P: Clone>(
+    peer: &P,
+    method: Code,
+    options: &[OwnedOption],
+) -> TransferKey<P> {
+    let options = options
         .iter()
         .filter(|(n, _)| {
             !matches!(
@@ -782,5 +1151,18 @@ fn transfer_key<P: Clone>(peer: &P, request: &Request) -> TransferKey<P> {
         })
         .cloned()
         .collect();
-    (peer.clone(), request.method, options)
+    (peer.clone(), method, options)
 }
+
+fn options_size(options: &[OwnedOption]) -> usize {
+    let each = core::mem::size_of::<OwnedOption>();
+    options.iter().map(|(_, v)| each + v.len()).sum()
+}
+
+fn request_size(r: &Request) -> usize {
+    r.context.token().len() + options_size(&r.options) + r.payload.len()
+}
+
+#[cfg(test)]
+#[path = "endpoint_audit.rs"]
+mod audit;

@@ -166,3 +166,84 @@ def test_ipv6_udp():
         return decode(data)
 
     assert asyncio.run(run())[5] == b"22.3 C"
+
+
+def _app_with_rules():
+    # Only the device "admin" can write. Everybody can read, but not the list of resources.
+    def rules(r):
+        if r.path == "/crash":
+            raise RuntimeError("rule failed")
+        if r.path == "/none":
+            return None
+        return r.method == "GET" and r.path != "/.well-known/core" or r.identity == "admin"
+
+    a = App(authorize=rules)
+    calls = []
+    for path in ("/lock", "/crash", "/none"):
+        a.get(path)(lambda r: calls.append(r.method) or "ok")
+        a.put(path)(lambda r: calls.append(r.method) or "ok")
+    return a, calls
+
+
+@pytest.mark.parametrize(
+    "method,path,identity,code",
+    [
+        (1, "lock", None, 0x45),
+        (3, "lock", None, 0x83),
+        (3, "lock", "sensor", 0x83),
+        (3, "lock", "admin", 0x44),
+        (1, ".well-known/core", None, 0x83),
+        (1, ".well-known/core", "admin", 0x45),
+        (1, "unknown", "sensor", 0x84),
+        (1, "crash", "admin", 0xA0),
+        (1, "none", "admin", 0x83),
+    ],
+)
+def test_authorize_runs_before_each_handler(method, path, identity, code):
+    a, calls = _app_with_rules()
+    data = encode(0, method, 1, b"", [(11, s.encode()) for s in path.split("/")], b"")
+    reply = asyncio.run(a.handle(data, identity=identity))
+    assert decode(reply)[1] == code
+    assert len(calls) == (path == "lock" and code < 0x80)
+
+
+def test_discovery_can_be_off():
+    a = App(discovery=False)
+    a.get("/secret")(lambda r: "x")
+    data = encode(0, 1, 1, b"", [(11, b".well-known"), (11, b"core")], b"")
+    assert decode(asyncio.run(a.handle(data)))[1] == 0x84
+
+
+@pytest.mark.parametrize("host", ["0.0.0.0", "::", "192.0.2.1", "example.com"])
+def test_a_plain_server_on_the_network_needs_a_clear_choice(host):
+    with pytest.raises(ValueError, match="insecure"):
+        asyncio.run(app.serve_udp(host, 0))
+
+
+def test_udp_does_not_amplify():
+    """A request with a false sender address gets a small answer, and a real client the full one."""
+    a = App()
+    a.get("/large")(lambda r: b"x" * 1000)
+
+    async def run():
+        server = await a.serve_udp(port=0)
+        loop = asyncio.get_running_loop()
+        got = asyncio.Queue()
+
+        class Client(asyncio.DatagramProtocol):
+            def datagram_received(self, data, addr):
+                got.put_nowait(data)
+
+        t, _ = await loop.create_datagram_endpoint(Client, remote_addr=("127.0.0.1", server.port))
+        t.sendto(encode(0, 1, 1, b"t", [(11, b"large")], b""))
+        first = await asyncio.wait_for(got.get(), 5)
+        echo = dict(decode(first)[4])[252]
+        t.sendto(encode(0, 1, 2, b"t", [(11, b"large"), (252, echo)], b""))
+        second = await asyncio.wait_for(got.get(), 5)
+        t.close()
+        server.close()
+        return first, second
+
+    first, second = asyncio.run(run())
+    assert decode(first)[5] == b"x" * 64 and len(first) <= 136
+    assert decode(second)[5] == b"x" * 1000

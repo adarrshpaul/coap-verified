@@ -33,16 +33,21 @@ def check(name, ok, detail=""):
 
 
 def tool(name):
-    path = shutil.which(name) or f"/opt/homebrew/opt/libcoap/bin/{name}"
-    if not pathlib.Path(path).exists():
-        raise SystemExit(f"{name} is missing")
-    return path
+    """Debian and Ubuntu add the name of the TLS library to the program name."""
+    for full in (f"{name}-openssl", f"{name}-gnutls", name):
+        path = shutil.which(full) or shutil.which(full, path="/opt/homebrew/opt/libcoap/bin")
+        if path:
+            return path
+    raise SystemExit(f"{name} is missing")
 
 
 def free_port():
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+    # aiocoap opens other ports above this one, so stay away from 65535.
+    while True:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.bind(("127.0.0.1", 0))
+            if s.getsockname()[1] < 60000:
+                return s.getsockname()[1]
 
 
 @contextlib.contextmanager
@@ -118,7 +123,7 @@ def main():
     client, server = tool("coap-client"), tool("coap-server")
 
     port = free_port()
-    with running(BIN / "secure_server", f"127.0.0.1:{port}"):
+    with running(BIN / "secure_server", f"127.0.0.1:{port}", NO_ADDRESS_CHECK="1"):
         asyncio.run(with_aiocoap(f"coap://127.0.0.1:{port}", tmp))
         out, err = run(client, "-m", "get", "-s", "3", f"coap://127.0.0.1:{port}/clock")
         check("libcoap, Observe without encryption", len(out.split()) >= 1 and len(out) >= 3, (out, err))
@@ -132,11 +137,11 @@ def main():
         check("libcoap, OSCORE POST", b"hello" in out, (out, err))
 
     port = free_port()
-    with running(BIN / "secure_server", f"127.0.0.1:{port}", REQUIRE_ECHO="1"):
+    with running(BIN / "secure_server", f"127.0.0.1:{port}"):
         out, err = run(client, "-m", "get", f"coap://127.0.0.1:{port}/clock")
-        check("libcoap, answers our Echo challenge", out.strip().isdigit(), (out, err))
+        check("libcoap, server that checks addresses", out.strip().isdigit(), (out, err))
         out, err = run(BIN / "client", f"127.0.0.1:{port}", "get", "clock")
-        check("our client answers our Echo challenge", out.isdigit(), (out, err))
+        check("our client, server that checks addresses", out.isdigit(), (out, err))
 
     port = free_port()
     with running(server, "-A", "127.0.0.1", "-p", port, "-d", "10"):

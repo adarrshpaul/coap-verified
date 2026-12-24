@@ -19,6 +19,7 @@ pub struct Metrics {
     pub ready: AtomicBool,
     pub datagrams: AtomicU64,
     pub rate_limited: AtomicU64,
+    pub moved: AtomicU64,
     pub overloaded: AtomicU64,
     pub handshake_failures: AtomicU64,
     pub in_flight: AtomicU64,
@@ -39,6 +40,7 @@ impl Metrics {
             ready: AtomicBool::new(false),
             datagrams: AtomicU64::new(0),
             rate_limited: AtomicU64::new(0),
+            moved: AtomicU64::new(0),
             overloaded: AtomicU64::new(0),
             handshake_failures: AtomicU64::new(0),
             in_flight: AtomicU64::new(0),
@@ -107,6 +109,12 @@ impl Metrics {
             "handshake_failures_total",
             "Failed DTLS handshakes.",
             &self.handshake_failures,
+        );
+        metric(
+            "counter",
+            "address_changes_total",
+            "DTLS sessions that continued from a new address.",
+            &self.moved,
         );
         metric(
             "gauge",

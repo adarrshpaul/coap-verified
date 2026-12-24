@@ -45,10 +45,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let salt = 0x9e7c_a922_2378_6340_u64.to_be_bytes();
         let mut context = coap_verified::oscore::Context::new(&secret, &salt, &[], &[1], None)?;
         // This example saves no counter. The clock gives a number that was not used before.
-        context.restore(coap_verified::oscore::State {
+        let state = coap_verified::oscore::State {
             sender_sequence: std::time::UNIX_EPOCH.elapsed()?.as_millis() as u64 % (1 << 40),
             ..Default::default()
-        });
+        };
+        context.restore(state, [0; 8]);
+        context.reserve(16);
         let (protected, binding) = context.protect_request(&request)?;
         request = protected;
         Some((context, binding))
@@ -71,8 +73,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             socket.send(&bytes)?;
         }
         while let Some(event) = client.event() {
-            let ClientEvent::Response(_, response) = event else {
-                return Err(format!("{event:?}").into());
+            let response = match event {
+                ClientEvent::Response(_, response) => response,
+                ClientEvent::Stale(_) => {
+                    eprintln!("no news in time: the last value can be wrong");
+                    continue;
+                }
+                _ => return Err(format!("{event:?}").into()),
             };
             #[cfg(feature = "oscore")]
             let response = match &mut secure {

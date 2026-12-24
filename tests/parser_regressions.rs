@@ -145,8 +145,8 @@ fn encoder_refuses_what_it_cannot_represent() {
         Err(CoapError::EmptyMessageWithContent)
     );
     assert_eq!(
-        run(Code::GET, &[0; 9]),
-        Err(CoapError::InvalidTokenLength(9))
+        run(Code::GET, &[0; 65_805]),
+        Err(CoapError::InvalidTokenLength(65_805))
     );
 }
 
@@ -181,4 +181,41 @@ fn every_truncation_of_a_valid_message_is_safe() {
             assert!(p.payload.len() < 7);
         }
     }
+}
+
+#[test]
+fn a_packet_gives_its_number_options() {
+    let m = Message::new(Type::Confirmable, Code::GET, 1)
+        .option(OptionNumber::MAX_AGE, &[1, 44])
+        .option(OptionNumber::BLOCK2, &[0; 5]);
+    let bytes = m.to_vec().unwrap();
+    let p = CoapPacket::parse(&bytes).unwrap();
+    assert_eq!(p.option_uint(OptionNumber::MAX_AGE), Some(300));
+    assert_eq!(p.option_uint(OptionNumber::ACCEPT), None);
+    // More than 4 bytes is not a number.
+    assert_eq!(p.option_uint(OptionNumber::BLOCK2), None);
+}
+
+/// Coverage showed that no test had these two faults alone.
+#[test]
+fn an_empty_message_cannot_be_written_with_content() {
+    let build = |option: bool, payload: &[u8]| {
+        let mut m = Message::new(Type::Confirmable, Code::EMPTY, 1).payload(payload);
+        if option {
+            m = m.option(OptionNumber::URI_PATH, b"a");
+        }
+        m.to_vec()
+    };
+    assert_eq!(build(false, b"").unwrap(), [0x40, 0, 0, 1]);
+    for (option, payload) in [(true, &b""[..]), (false, b"x")] {
+        let e = build(option, payload).unwrap_err();
+        assert_eq!(e, CoapError::EmptyMessageWithContent);
+    }
+}
+
+#[test]
+fn codes_out_of_range_do_not_exist() {
+    assert!(Code::new(7, 31).is_some());
+    assert!(Code::new(8, 0).is_none());
+    assert!(Code::new(2, 32).is_none());
 }

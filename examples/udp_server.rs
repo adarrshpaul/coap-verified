@@ -34,8 +34,9 @@ fn main() -> std::io::Result<()> {
 
     let start = Instant::now();
     let now = || start.elapsed().as_millis() as u64;
-    let seed = RandomState::new().build_hasher().finish();
-    let mut endpoint = Endpoint::new(Config::default(), seed);
+    let random = || u128::from(RandomState::new().build_hasher().finish());
+    let secret = random() << 64 | random();
+    let mut endpoint = Endpoint::new(Config::default(), secret);
     let mut buf = [0; 2048];
     loop {
         for (peer, bytes) in endpoint.poll(now()) {

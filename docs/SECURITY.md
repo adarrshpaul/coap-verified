@@ -1,0 +1,134 @@
+# Security: ten areas, with the evidence for each
+
+We attacked our own code in ten areas. Each row says what an attacker tries, what happens, and which test shows
+it. "Fixed" means that the attack worked before 2026-12-24. The list of areas follows
+[draft-ietf-core-attacks-on-coap-07](https://datatracker.ietf.org/doc/draft-ietf-core-attacks-on-coap/) ("IETF"
+below), RFC 9175 and published faults of other CoAP libraries.
+
+This page is not a certificate. **No independent expert has reviewed this library.**
+
+| | Meaning |
+|---|---|
+| Holds | A test, a fuzzer or a proof tries the attack and it fails. |
+| Fixed | The attack worked. Now it fails, and a test keeps it so. |
+| Open | We do not protect you. Read what to do. |
+
+## 1. Messages that break the parser
+
+| Attack | Result | Evidence |
+|---|---|---|
+| Option numbers or lengths that overflow (as in CVE-2024-31031) | Holds | Kani proof `option_numbers_do_not_wrap`; fuzzing with libcoap as the reference |
+| Reads past the end (as in CVE-2026-18416, CVE-2026-29013) | Holds | `forbid(unsafe_code)`, so Rust checks each access, also in release builds. Kani proof `datagram_parser`. `scripts/fuzz.sh` runs a second time without debug assertions |
+
+## 2. One bad datagram that hurts others
+
+| Attack | Result | Evidence |
+|---|---|---|
+| Damaged or empty datagrams end the requests of other peers (as in CVE-2026-107924) | Holds | `bad_datagrams_do_not_touch_other_exchanges`; the `endpoint` fuzzer keeps the request of a quiet peer open during each attack |
+| One peer starts so many slow requests that others get no service | **Fixed** | `one_peer_cannot_take_all_places_for_slow_requests` |
+
+## 3. Uploads in blocks
+
+| Attack | Result | Evidence |
+|---|---|---|
+| Blocks of two uploads are mixed into a body that the client never sent, also with DTLS (IETF 2.5) | **Fixed** for our client: it sends a Request-Tag. Other clients must send one too | `blocks_of_two_uploads_never_mix` |
+| Parts of two responses are mixed (IETF 2.6) | Holds: the ETag must match | `blocks_of_two_responses_never_mix` |
+| One peer uses all upload space | **Fixed** | `one_peer_cannot_block_the_uploads_of_others` |
+| False addresses use all upload space | **Fixed**: they get half at most | `false_addresses_cannot_take_all_upload_space` |
+| Block size 7, wrong lengths, missing blocks | Holds | `bad_uploads`, `a_skipped_block_does_not_damage_the_body` |
+
+## 4. False sender addresses (amplification)
+
+| Attack | Result | Evidence |
+|---|---|---|
+| A request of 12 bytes sends 1,047 bytes to a victim | **Fixed**: 136 bytes at most, the number from RFC 9175 section 2.4 | `no_answer_to_an_unverified_address_is_above_the_limit`; the `endpoint` fuzzer checks each message |
+| An observation sends data to a victim | **Fixed**: it needs a proof of the address | `a_false_address_cannot_observe` |
+
+Limits: a token or options from your handler that are long come on top of the 136 bytes. A slow handler answers with a
+message that is repeated up to 4 times if nobody confirms it. The stateless functions (`server::accept`, Lambda, Workers) have no UDP address, so this does not apply.
+
+## 5. An old answer for a new question
+
+| Attack | Result | Evidence |
+|---|---|---|
+| A late response is accepted for a different message (IETF 2.4) | **Fixed**: each message has a new 64-bit token | `each_message_has_a_fresh_token` |
+
+The tokens count up from a random start. Give `Client::new` a random number from the operating system.
+
+## 6. Encryption
+
+| Attack | Result | Evidence |
+|---|---|---|
+| Replay a recorded message | Holds, for any number of messages | Kani proof `replay_window` |
+| Replay it after the server lost power | **Fixed**: the first client must send a fresh value (RFC 8613 Appendix B.1.2) | `a_recorded_message_is_refused_after_a_crash` |
+| A sequence number is used two times after power loss | **Fixed**: `Context::reserve` (Appendix B.1.1). After `restore`, sending fails until you reserve | `power_loss_never_repeats_a_nonce`, 200 crashes |
+| A proxy adds a path or query outside the encryption | Holds: they are ignored | `a_proxy_cannot_add_options_to_an_encrypted_request` |
+| Change one bit | Holds, for each bit | `each_changed_bit_is_refused` |
+| A member of a group speaks for a different member | Holds in both modes | `a_member_cannot_speak_for_a_different_member` |
+| An attacker sends damaged EDHOC messages | Holds | `one_changed_bit_ends_the_exchange`; the `edhoc` fuzzer |
+| An attacker moves a DTLS session to a different address | Holds: only a new and correct record moves it, and large answers wait for a proof of the address | [`cid.py`](../tests/interop/cid.py) |
+| One device ends the DTLS sessions of others, or takes the address of a different device | **Fixed** | `one_device_cannot_end_the_sessions_of_others`, `a_device_cannot_take_the_address_of_another_device` |
+| A device that you removed finishes a handshake that it started before | **Fixed** | `a_removed_device_cannot_finish_its_handshake` |
+| DTLS: wrong keys, false certificates, replay, floods | Holds | [`secure.py`](../tests/interop/secure.py), [`dtls.rs`](../gateway/src/dtls.rs) |
+
+Fixed keys stay in use until you change them. EDHOC (`edhoc`) makes new keys for each session. Open: no DTLS 1.3. Your
+program must really save what `reserve` returns before it sends.
+
+## 7. Full memory
+
+| Attack | Result | Evidence |
+|---|---|---|
+| Eight floods, up to 40,000 peers | Holds: the heap stays under 25 MiB and does not grow | `memory_limits.rs` |
+| False addresses fill the table, so that a repeated command of a real client runs again | **Fixed**: they get half at most and are forgotten first | `a_flood_from_false_addresses_cannot_cause_a_second_run` |
+| One busy client does the same | **Fixed**: above a quarter of the table, it loses its own oldest requests | `a_busy_client_cannot_cause_a_second_run_for_others` |
+| Many registrations at the same time pass the limit for observers | **Fixed** | `registrations_at_the_same_time_cannot_pass_the_limit` |
+| Many open EDHOC exchanges lock out all others | **Fixed**: a new exchange ends the oldest one | `waiting_exchanges_are_limited_and_nobody_can_block_them` |
+| A server asks our client for a proof without end | **Fixed**: 4 times at most | `endless_challenges_end` |
+| Our client floods a server | **Fixed**: one request without an answer at a time (NSTART, RFC 7252 section 4.7) | `the_client_does_not_flood_the_server` |
+
+Open: with a full table, the server forgets the oldest finished requests. Many proven clients together can fill it in
+247 seconds. Then a repeated POST can run again. Use DTLS and a rate limit. The rate limit of the gateway counts each
+IPv6 address, not each network.
+There is no PROBING_RATE limit. An observer that is gone is removed when the next notification fails.
+
+## 8. Blocked messages and false certainty
+
+| Attack | Result | Evidence |
+|---|---|---|
+| The attacker lets the acknowledgement through and blocks the command | Holds: an acknowledgement is not a result, you get `TimedOut` | `an_acknowledgement_is_not_success` |
+| The attacker blocks the notifications of an alarm (IETF 2.3) | **Fixed**: `ClientEvent::Stale` when the value is older than its Max-Age | `blocked_notifications_become_a_stale_event` |
+
+Open: `TimedOut` means **unknown**, not "did not happen". Read the state again. An attacker can delay a command
+(IETF 2.2): use an Echo value or a time in the command if a late "unlock" is dangerous. The size of messages can show
+which command it is; there is no padding.
+
+## 9. Proxies
+
+| Attack | Result | Evidence |
+|---|---|---|
+| Use the server to reach internal hosts (SSRF) | Holds: there is no proxy. `Proxy-Uri` and `Proxy-Scheme` get 5.05. The gateway calls only the URLs in its settings | `a_server_is_never_a_proxy` |
+| A response has a critical option that our client does not know | **Fixed**: the client refuses it | `the_client_refuses_a_response_with_an_unknown_critical_option` |
+| A path with `..` reaches files outside a folder | **Fixed**: 4.00 | `dot_segments_are_refused` |
+| A proxy adds or removes the Observe option of an encrypted request | Holds: it must be inside and outside | `an_observation_needs_the_option_inside_and_outside` |
+| Two copies of an option that a proxy and a server read differently | Holds: 4.02 for critical options | `repeated_options_cannot_be_used_for_smuggling` |
+
+A path segment can contain `/` or a zero byte. If your handler uses a segment as a file name, check it first.
+
+## 10. Who may do what
+
+| Attack | Result | Evidence |
+|---|---|---|
+| A known device uses a resource that is not for it | **Fixed**: the `authorize` hook in TypeScript and Python runs before each handler. Without a clear yes the answer is 4.03 | `test_app.py`, `security.test.mjs` |
+| Read the list of all resources | **Fixed**: `authorize` applies to `/.well-known/core` too, or use `discovery: false` | same tests |
+| A server without encryption is open to the network by accident | **Fixed**: `serveUdp` and `serve_udp` need `insecure` for an address that is not loopback. The gateway needs `COAP_LISTEN` | same tests |
+
+Open: without `authorize`, everybody who can reach the app can use all routes, and the list of resources is public.
+Rust has no hook: check in your handler. No ACE (RFC 9200).
+
+## Run the attacks
+
+```bash
+cargo test --features oscore --test attacks
+```
+
+Found a hole? Open an issue that says only that you found one, without the details, and we will agree on a private way.
