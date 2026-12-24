@@ -446,7 +446,11 @@ impl<P: Ord + Clone + Hash> QServer<P> {
     }
 
     /// Adds one Q-Block1 block. `Ok` has the complete body.
-    #[expect(clippy::result_large_err, reason = "it is the result of `receive`")]
+    // On a 32-bit processor it is small enough.
+    #[cfg_attr(
+        target_pointer_width = "64",
+        expect(clippy::result_large_err, reason = "it is the result of `receive`")
+    )]
     fn block(
         &mut self,
         peer: &P,
