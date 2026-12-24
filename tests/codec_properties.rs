@@ -105,7 +105,8 @@ proptest! {
         if let Ok(m) = Message::parse(&bytes) {
             // Accepted input must survive a second trip.
             prop_assert_eq!(&Message::parse(&m.to_vec().unwrap()).unwrap(), &m);
-            if common_code(m.code) {
+            // coap-lite does not know the extended tokens of RFC 8974. `registry.rs` tests them.
+            if common_code(m.code) && m.token.len() <= 8 {
                 same_as_coap_lite(&bytes, &m)?;
             }
         }

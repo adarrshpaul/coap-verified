@@ -33,10 +33,12 @@ def check(name, ok, detail=""):
 
 
 def tool(name):
-    path = shutil.which(name) or f"/opt/homebrew/opt/libcoap/bin/{name}"
-    if not pathlib.Path(path).exists():
-        raise SystemExit(f"{name} is missing")
-    return path
+    """Debian and Ubuntu add the name of the TLS library to the program name."""
+    for full in (f"{name}-openssl", f"{name}-gnutls", name):
+        path = shutil.which(full) or shutil.which(full, path="/opt/homebrew/opt/libcoap/bin")
+        if path:
+            return path
+    raise SystemExit(f"{name} is missing")
 
 
 def free_port():
