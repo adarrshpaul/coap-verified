@@ -1,0 +1,403 @@
+from __future__ import annotations
+
+import asyncio
+import base64
+import hmac
+import inspect
+import json
+import logging
+import re
+import secrets
+import time
+from dataclasses import dataclass, field
+from enum import IntEnum
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence, Tuple, Union
+
+from . import _core
+
+log = logging.getLogger("coap_verified")
+
+Option = Tuple[int, bytes]
+METHODS = {1: "GET", 2: "POST", 3: "PUT", 4: "DELETE", 5: "FETCH", 6: "PATCH", 7: "IPATCH"}
+CONTENT_FORMAT = 12
+MAX_HTTP_BODY = 2 * 1024 * 1024
+
+
+class ContentFormat(IntEnum):
+    """Common numbers from the IANA CoAP Content-Formats registry."""
+
+    TEXT = 0
+    LINK_FORMAT = 40
+    XML = 41
+    OCTET_STREAM = 42
+    JSON = 50
+    CBOR = 60
+    SENML_JSON = 110
+    SENML_CBOR = 112
+
+
+def _uint(value: int) -> bytes:
+    return value.to_bytes((value.bit_length() + 7) // 8, "big")
+
+
+def _code(text: str) -> int:
+    match = re.fullmatch(r"([245])\.([0-2]\d|3[01])", text)
+    if not match:
+        raise ValueError(f"not a CoAP response code: {text!r}")
+    return int(match[1]) << 5 | int(match[2])
+
+
+@dataclass(frozen=True)
+class Request:
+    method: str
+    segments: Tuple[str, ...]
+    query: Dict[str, str]
+    options: Tuple[Option, ...]
+    payload: bytes
+    params: Dict[str, str] = field(default_factory=dict)
+
+    @property
+    def path(self) -> str:
+        return "/" + "/".join(self.segments)
+
+    @property
+    def content_format(self) -> Optional[int]:
+        value = self.option(CONTENT_FORMAT)
+        return None if value is None else int.from_bytes(value, "big")
+
+    def option(self, number: int) -> Optional[bytes]:
+        return next((v for n, v in self.options if n == number), None)
+
+    def text(self) -> str:
+        return self.payload.decode()
+
+    def json(self) -> Any:
+        return json.loads(self.payload)
+
+
+@dataclass(frozen=True)
+class Response:
+    payload: bytes = b""
+    code: str = "2.05"
+    content_format: Optional[int] = None
+    options: Sequence[Option] = ()
+
+    def _raw(self) -> Tuple[int, List[Option], bytes]:
+        options = [(int(n), bytes(v)) for n, v in self.options]
+        if self.content_format is not None:
+            options.append((CONTENT_FORMAT, _uint(self.content_format)))
+        return _code(self.code), options, bytes(self.payload)
+
+
+Result = Union[Response, str, bytes, dict, list, None]
+Handler = Callable[[Request], Union[Result, Awaitable[Result]]]
+
+
+@dataclass(frozen=True)
+class _Route:
+    method: str
+    pattern: Tuple[str, ...]
+    handler: Handler
+    attributes: Dict[str, str]
+
+    def match(self, segments: Tuple[str, ...]) -> Optional[Dict[str, str]]:
+        if len(segments) != len(self.pattern):
+            return None
+        params = {}
+        for want, got in zip(self.pattern, segments):
+            if want.startswith("{") and want.endswith("}"):
+                params[want[1:-1]] = got
+            elif want != got:
+                return None
+        return params
+
+
+def _to_response(result: Result, method: str) -> Response:
+    if isinstance(result, Response):
+        return result
+    code = {"GET": "2.05", "FETCH": "2.05", "DELETE": "2.02"}.get(method, "2.04")
+    if result is None:
+        return Response(code=code)
+    if isinstance(result, str):
+        return Response(result.encode(), code, ContentFormat.TEXT)
+    if isinstance(result, (bytes, bytearray, memoryview)):
+        return Response(bytes(result), code, ContentFormat.OCTET_STREAM)
+    if isinstance(result, (dict, list)):
+        body = json.dumps(result, separators=(",", ":")).encode()
+        return Response(body, code, ContentFormat.JSON)
+    raise TypeError(f"a handler returned {type(result).__name__}")
+
+
+class App:
+    """Routes CoAP requests to functions.
+
+    token: if set, HTTP callers must send ``Authorization: Bearer <token>``. An empty token is
+        an error, so that a missing secret cannot open the function to everyone.
+    recognize: extra critical option numbers that your handlers process, for example 1
+        (If-Match) and 5 (If-None-Match). Requests with other critical options get 4.02.
+    """
+
+    def __init__(self, *, token: Optional[str] = None, recognize: Sequence[int] = ()) -> None:
+        if token is not None and not token:
+            raise ValueError("token is empty")
+        self._token = token
+        self._recognize = list(recognize)
+        self._routes: List[_Route] = []
+
+    # Routes
+
+    def route(self, method: str, path: str, **attributes: str) -> Callable[[Handler], Handler]:
+        """Adds a handler. ``attributes`` such as ``rt="temperature"`` go to /.well-known/core."""
+        if method not in METHODS.values():
+            raise ValueError(f"unknown method {method!r}")
+        pattern = tuple(path.strip("/").split("/")) if path.strip("/") else ()
+
+        def add(handler: Handler) -> Handler:
+            self._routes.append(_Route(method, pattern, handler, attributes))
+            return handler
+
+        return add
+
+    def get(self, path: str, **attributes: str) -> Callable[[Handler], Handler]:
+        return self.route("GET", path, **attributes)
+
+    def post(self, path: str, **attributes: str) -> Callable[[Handler], Handler]:
+        return self.route("POST", path, **attributes)
+
+    def put(self, path: str, **attributes: str) -> Callable[[Handler], Handler]:
+        return self.route("PUT", path, **attributes)
+
+    def delete(self, path: str, **attributes: str) -> Callable[[Handler], Handler]:
+        return self.route("DELETE", path, **attributes)
+
+    def _links(self) -> Response:
+        links: Dict[str, str] = {}
+        for r in self._routes:
+            if any(s.startswith("{") for s in r.pattern):
+                continue
+            path = "/" + "/".join(r.pattern)
+            text = "".join(
+                f';{k}="{v}"' for k, v in r.attributes.items() if '"' not in v and "\\" not in v
+            )
+            links[path] = links.get(path, "") + text
+        body = ",".join(f"<{path}>{text}" for path, text in links.items())
+        return Response(body.encode(), content_format=ContentFormat.LINK_FORMAT)
+
+    async def _dispatch(self, raw: _core.RawRequest) -> Tuple[int, List[Option], bytes]:
+        detail, path, query, options, payload = raw
+        method = METHODS[detail]
+        segments = tuple(path)
+        pairs = (q.partition("=") for q in query)
+        fields = {key: value for key, _, value in pairs}
+        found = False
+        for route in self._routes:
+            params = route.match(segments)
+            if params is None:
+                continue
+            found = True
+            if route.method != method:
+                continue
+            request = Request(method, segments, fields, tuple(options), payload, params)
+            try:
+                if inspect.iscoroutinefunction(route.handler):
+                    result = await route.handler(request)
+                else:
+                    # A slow normal function must not stop the event loop.
+                    result = await asyncio.to_thread(route.handler, request)
+                    if inspect.isawaitable(result):
+                        result = await result
+                return _to_response(result, method)._raw()
+            except Exception:
+                log.exception("handler for %s %s failed", method, request.path)
+                return Response(code="5.00")._raw()
+        if segments == (".well-known", "core") and not found:
+            return (self._links() if method == "GET" else Response(code="4.05"))._raw()
+        return Response(code="4.05" if found else "4.04")._raw()
+
+    # Transports
+
+    async def handle(self, message: bytes, *, http: bool = False) -> Optional[bytes]:
+        """Answers one CoAP message. Returns None if CoAP requires silence.
+
+        This keeps no state: use ``serve_udp`` or coap-gateway for real UDP clients.
+        """
+        kind, reply, raw = _core.accept(message, http, self._recognize)
+        if raw is None:
+            return reply if kind == "reply" else None
+        code, options, payload = await self._dispatch(raw)
+        mid = secrets.randbelow(65536)
+        return _core.respond(
+            message, http, self._recognize, code, options, payload, mid
+        )
+
+    async def handle_http(
+        self, method: str, authorization: Optional[str], body: bytes
+    ) -> Tuple[int, bytes]:
+        """Answers an HTTP request that carries one CoAP message. Returns (status, body)."""
+        if self._token is not None:
+            expected = f"Bearer {self._token}".encode()
+            if not hmac.compare_digest((authorization or "").encode(), expected):
+                return 401, b""
+        if method != "POST":
+            return 405, b""
+        reply = await self.handle(body, http=True)
+        return (204, b"") if reply is None else (200, reply)
+
+    def lambda_handler(self, event: Dict[str, Any], context: Any = None) -> Dict[str, Any]:
+        """AWS Lambda, for function URLs and API Gateway (payload formats 1.0 and 2.0)."""
+        headers = {k.lower(): v for k, v in (event.get("headers") or {}).items()}
+        http = event.get("requestContext", {}).get("http", {})
+        method = http.get("method") or event.get("httpMethod", "")
+        body = event.get("body") or ""
+        raw = base64.b64decode(body) if event.get("isBase64Encoded") else body.encode()
+        status, reply = asyncio.run(self.handle_http(method, headers.get("authorization"), raw))
+        return {
+            "statusCode": status,
+            "headers": {"content-type": "application/octet-stream"},
+            "body": base64.b64encode(reply).decode(),
+            "isBase64Encoded": True,
+        }
+
+    def cloud_function(self, request: Any) -> Tuple[bytes, int, Dict[str, str]]:
+        """Google Cloud Run functions (functions-framework gives a Flask request)."""
+        status, reply = asyncio.run(
+            self.handle_http(
+                request.method, request.headers.get("Authorization"), request.get_data()
+            )
+        )
+        return reply, status, {"content-type": "application/octet-stream"}
+
+    async def azure_function(self, request: Any) -> Any:
+        """Azure Functions, Python v2 model."""
+        import azure.functions as func
+
+        status, reply = await self.handle_http(
+            request.method, request.headers.get("Authorization"), request.get_body()
+        )
+        return func.HttpResponse(reply, status_code=status, mimetype="application/octet-stream")
+
+    async def __call__(self, scope: Dict[str, Any], receive: Any, send: Any) -> None:
+        """The app is an ASGI app: ``uvicorn main:app`` on Cloud Run or Container Apps."""
+        if scope["type"] == "lifespan":
+            while True:
+                kind = (await receive())["type"]
+                await send({"type": f"{kind}.complete"})
+                if kind == "lifespan.shutdown":
+                    return
+        if scope["type"] != "http":
+            raise RuntimeError(f"unsupported ASGI scope {scope['type']!r}")
+        body, more = b"", True
+        while more:
+            event = await receive()
+            if event["type"] == "http.disconnect":
+                return
+            body += event.get("body", b"")
+            more = event.get("more_body", False)
+            if len(body) > MAX_HTTP_BODY:
+                await self._asgi_reply(send, 413, b"")
+                return
+        headers = dict(scope["headers"])
+        authorization = headers.get(b"authorization", b"").decode("latin-1")
+        status, reply = await self.handle_http(scope["method"], authorization, body)
+        await self._asgi_reply(send, status, reply)
+
+    @staticmethod
+    async def _asgi_reply(send: Any, status: int, body: bytes) -> None:
+        headers = [(b"content-type", b"application/octet-stream")]
+        await send({"type": "http.response.start", "status": status, "headers": headers})
+        await send({"type": "http.response.body", "body": body})
+
+    async def serve_udp(
+        self, host: str = "127.0.0.1", port: int = 5683, *, max_body: int = 1024 * 1024
+    ) -> "UdpServer":
+        """Starts a UDP server on the running event loop. Call ``close()`` to stop it."""
+        loop = asyncio.get_running_loop()
+        _, server = await loop.create_datagram_endpoint(
+            lambda: UdpServer(self, max_body), local_addr=(host, port)
+        )
+        return server
+
+    def run_udp(self, host: str = "127.0.0.1", port: int = 5683) -> None:
+        """Runs a UDP server until the process stops."""
+
+        async def run() -> None:
+            await self.serve_udp(host, port)
+            await asyncio.Event().wait()
+
+        asyncio.run(run())
+
+
+class UdpServer(asyncio.DatagramProtocol):
+    """Made by :meth:`App.serve_udp`."""
+
+    def __init__(self, app: App, max_body: int) -> None:
+        self._app = app
+        self._endpoint = _core.UdpEndpoint(secrets.randbits(64), app._recognize, max_body)
+        self._timer: Optional[asyncio.TimerHandle] = None
+        self._tasks: set = set()
+        self._transport: Any = None
+
+    @property
+    def port(self) -> int:
+        return self._transport.get_extra_info("sockname")[1]
+
+    def close(self) -> None:
+        if self._timer:
+            self._timer.cancel()
+        for task in self._tasks:
+            task.cancel()
+        self._transport.close()
+
+    def connection_made(self, transport: Any) -> None:
+        self._transport = transport
+
+    def datagram_received(self, data: bytes, addr: Any) -> None:
+        peer = _peer(addr)
+        kind, reply, raw, id = self._endpoint.receive(peer, data, _now())
+        if raw is not None:
+            task = asyncio.get_running_loop().create_task(self._run(id, raw))
+            self._tasks.add(task)
+            task.add_done_callback(self._tasks.discard)
+        elif reply is not None:
+            self._transport.sendto(reply, addr)
+        self._schedule()
+
+    async def _run(self, id: int, raw: _core.RawRequest) -> None:
+        code, options, payload = await self._app._dispatch(raw)
+        sent = self._endpoint.complete(id, code, options, payload, _now())
+        if sent:
+            self._send(*sent)
+        self._schedule()
+
+    def _send(self, peer: Tuple[str, int], data: bytes) -> None:
+        self._transport.sendto(data, _address(peer))
+
+    def _schedule(self) -> None:
+        if self._timer:
+            self._timer.cancel()
+        at = self._endpoint.next_deadline()
+        if at is not None and not self._transport.is_closing():
+            delay = max(at - _now(), 1) / 1000
+            self._timer = asyncio.get_running_loop().call_later(delay, self._poll)
+
+    def _poll(self) -> None:
+        for peer, data in self._endpoint.poll(_now()):
+            self._send(peer, data)
+        self._schedule()
+
+
+def _now() -> int:
+    return time.monotonic_ns() // 1_000_000
+
+
+def _peer(addr: Any) -> Tuple[str, int]:
+    """Keeps the IPv6 scope in the host, so that the peer is (host, port)."""
+    host, port, *rest = addr
+    scope = rest[1] if rest else 0
+    return (f"{host}%{scope}" if scope and "%" not in host else host), port
+
+
+def _address(peer: Tuple[str, int]) -> Any:
+    host, port = peer
+    name, _, scope = host.partition("%")
+    return (name, port, 0, int(scope)) if scope.isdigit() else (host, port)

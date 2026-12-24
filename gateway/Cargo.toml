@@ -1,0 +1,12 @@
+[package]
+name = "coap-gateway"
+version = "0.2.0"
+edition = "2021"
+description = "Forwards CoAP over UDP to an HTTPS function (Lambda, Cloud Run, Azure Functions, Workers)"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/adarrshpaul/coap-verified"
+
+[dependencies]
+coap-verified = { path = "..", version = "0.2.0" }
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls"] }
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal"] }

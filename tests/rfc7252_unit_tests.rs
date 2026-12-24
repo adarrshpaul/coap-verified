@@ -1,5 +1,7 @@
+use coap_verified::{
+    CoapEncoder, CoapError, CoapOption, CoapPacket, Code, MessageId, OptionNumber, Type,
+};
 use hex_literal::hex;
-use coap_verified::{CoapPacket, CoapEncoder, Type, Code, MessageId, CoapOption, OptionNumber, CoapError};
 
 #[test]
 fn test_rfc7252_sec8_example1_simple_get() {
@@ -17,7 +19,10 @@ fn test_rfc7252_sec8_example1_simple_get() {
     assert_eq!(packet.payload.len(), 0);
 
     let mut opts = packet.options();
-    let opt1 = opts.next().expect("Expected 1 option").expect("Valid option");
+    let opt1 = opts
+        .next()
+        .expect("Expected 1 option")
+        .expect("Valid option");
     assert_eq!(opt1.number, OptionNumber::URI_PATH);
     assert_eq!(opt1.value, b"temperature");
     assert!(opts.next().is_none());
@@ -32,7 +37,8 @@ fn test_rfc7252_sec8_example1_simple_get() {
         &[opt1],
         packet.payload,
         &mut out,
-    ).expect("Encode must succeed");
+    )
+    .expect("Encode must succeed");
 
     assert_eq!(&out[..len], &raw);
 }
@@ -61,7 +67,8 @@ fn test_rfc7252_sec8_example2_piggybacked_response() {
         &[],
         packet.payload,
         &mut out,
-    ).expect("Encode must succeed");
+    )
+    .expect("Encode must succeed");
 
     assert_eq!(&out[..len], &raw);
 }
@@ -109,8 +116,14 @@ fn test_rfc7252_edge_length_15_reserved_must_fail() {
 fn test_rfc7252_edge_options_out_of_order_must_fail() {
     // RFC 7252 Section 3.1: Options must be sorted by option number.
     // Let's create an option 11 (Uri-Path), followed by an attempt to decrement (delta cannot be negative, but let's test invalid ordering)
-    let opt1 = CoapOption { number: 11, value: b"a" };
-    let opt2 = CoapOption { number: 3, value: b"b" }; // Decreasing option number!
+    let opt1 = CoapOption {
+        number: 11,
+        value: b"a",
+    };
+    let opt2 = CoapOption {
+        number: 3,
+        value: b"b",
+    }; // Decreasing option number!
 
     let mut out = [0u8; 64];
     let res = CoapEncoder::encode(

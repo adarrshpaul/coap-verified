@@ -1,0 +1,86 @@
+import { createSocket, type Socket } from 'node:dgram';
+import { isIPv6 } from 'node:net';
+import * as core from '#wasm';
+import type { CoapApp, RawRequest } from './app.js';
+import { parseCode } from './message.js';
+
+export interface UdpOptions {
+  port?: number;
+  host?: string;
+  /** Largest joined upload in bytes. Default 1 MiB. */
+  maxBody?: number;
+}
+
+export interface UdpServer {
+  readonly port: number;
+  close(): void;
+}
+
+interface Datagram {
+  peer: string;
+  bytes: Uint8Array;
+}
+
+/** Starts a CoAP server on UDP, with deduplication, retransmission and block-wise transfer. */
+export async function serveUdp(app: CoapApp, options: UdpOptions = {}): Promise<UdpServer> {
+  const { port = 5683, host = '127.0.0.1', maxBody = 1024 * 1024 } = options;
+  const seed = crypto.getRandomValues(new Uint32Array(1))[0]!;
+  const endpoint = new core.UdpEndpoint(seed, app.recognize, maxBody);
+  const socket: Socket = createSocket(isIPv6(host) ? 'udp6' : 'udp4');
+  let timer: NodeJS.Timeout | undefined;
+  let closed = false;
+  const now = () => Math.floor(performance.now());
+
+  const send = ({ peer, bytes }: Datagram) => {
+    const at = peer.indexOf(' ');
+    // A send error concerns one peer. The protocol repeats lost messages.
+    socket.send(bytes, Number(peer.slice(0, at)), peer.slice(at + 1), () => {});
+  };
+  const schedule = () => {
+    clearTimeout(timer);
+    const at = endpoint.next_deadline();
+    if (at === undefined) return;
+    timer = setTimeout(() => {
+      for (const datagram of endpoint.poll(now()) as Datagram[]) send(datagram);
+      schedule();
+    }, Math.max(at - now(), 1));
+  };
+  const run = async (raw: RawRequest & { id: number }) => {
+    const r = await app.dispatch(raw);
+    if (closed) return;
+    const code = parseCode(r.code);
+    const sent = endpoint.complete(raw.id, code, r.options, r.payload, now()) as Datagram | undefined;
+    if (sent) send(sent);
+    schedule();
+  };
+
+  socket.on('message', (bytes, from) => {
+    const peer = `${from.port} ${from.address}`;
+    const event = endpoint.receive(peer, bytes, now()) as
+      | (RawRequest & { id: number })
+      | { kind: 'reply'; bytes: Uint8Array }
+      | { kind: 'ignore' };
+    if (event.kind === 'reply') send({ peer, bytes: event.bytes });
+    if (event.kind === 'request') {
+      run(event).catch((error) => console.error('CoAP reply failed', error));
+    }
+    schedule();
+  });
+  await new Promise<void>((resolve, reject) => {
+    socket.once('error', reject);
+    socket.bind(port, host, () => {
+      socket.off('error', reject);
+      socket.on('error', (error) => console.error('UDP socket error', error));
+      resolve();
+    });
+  });
+  return {
+    port: socket.address().port,
+    close() {
+      closed = true;
+      clearTimeout(timer);
+      socket.close();
+      endpoint.free();
+    },
+  };
+}

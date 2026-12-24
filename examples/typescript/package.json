@@ -1,0 +1,6 @@
+{
+  "name": "coap-verified-examples",
+  "private": true,
+  "type": "module",
+  "dependencies": { "coap-verified": "file:../../bindings/typescript" }
+}

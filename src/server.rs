@@ -1,0 +1,544 @@
+//! Stateless server rules: bytes in, one request or one reply out.
+//!
+//! This is the layer for serverless functions. It keeps nothing between calls. The rules of
+//! RFC 7252 that need no memory are applied here, so a handler sees only valid requests:
+//!
+//! - malformed Confirmable messages and CoAP pings get a Reset;
+//! - unknown, repeated or badly sized critical options get 4.02 (Bad Option);
+//! - unknown methods get 4.05 and proxy requests get 5.05;
+//! - `Accept` is compared with the Content-Format of the response;
+//! - large responses are cut into Block2 blocks.
+//!
+//! Deduplication, retransmission and Block1 uploads need memory: see [`crate::endpoint`].
+
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+
+use crate::block::BlockValue;
+use crate::codec::CoapPacket;
+use crate::error::{CoapError, ParseResult};
+use crate::message::{Code, MessageId, Type};
+use crate::option::{decode_uint, encode_uint, OptionNumber as N};
+use crate::owned::{collect, sorted, Message, OwnedOption};
+use crate::stream::{encode_ws, max_encoded_len, StreamPacket};
+
+/// Server settings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Policy {
+    /// Extra critical options that your handler processes, for example
+    /// `If-Match` (1) or `If-None-Match` (5). Others get 4.02 (Bad Option).
+    pub recognize: Vec<u16>,
+    /// Block size exponent for responses that do not fit in one block (0 to 6).
+    /// `None` cuts a response only if the client asks for blocks. Use `None` when the
+    /// message travels in an HTTP body.
+    pub block_szx: Option<u8>,
+}
+
+impl Default for Policy {
+    /// 1024-byte blocks and no extra options.
+    fn default() -> Self {
+        Self {
+            recognize: Vec::new(),
+            block_szx: Some(6),
+        }
+    }
+}
+
+/// What to do with received bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Incoming {
+    /// Call the handler, then send [`ReplyContext::reply`].
+    Request(Request),
+    /// Send these bytes. The handler is not necessary.
+    Reply(Vec<u8>),
+    /// Send nothing.
+    Ignore,
+    /// Close the connection (WebSocket only).
+    Close,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Transport {
+    Datagram { msg_type: Type, mid: u16 },
+    WebSocket,
+}
+
+/// The parts of a request that are necessary to write its response.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplyContext {
+    transport: Transport,
+    token: Vec<u8>,
+    accept: Option<u32>,
+    pub(crate) block1: Option<BlockValue>,
+    pub(crate) block2: Option<BlockValue>,
+}
+
+/// A valid request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Request {
+    pub method: Code,
+    /// All options except elective options that must be ignored.
+    pub options: Vec<OwnedOption>,
+    pub payload: Vec<u8>,
+    pub context: ReplyContext,
+}
+
+/// A response from your handler.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Response {
+    pub code: Code,
+    pub options: Vec<OwnedOption>,
+    pub payload: Vec<u8>,
+}
+
+impl Response {
+    pub fn new(code: Code) -> Self {
+        Self {
+            code,
+            options: Vec::new(),
+            payload: Vec::new(),
+        }
+    }
+
+    /// 2.05 (Content) with a Content-Format.
+    pub fn content(format: u16, payload: &[u8]) -> Self {
+        Self::new(Code::CONTENT)
+            .option_uint(N::CONTENT_FORMAT, u32::from(format))
+            .payload(payload)
+    }
+
+    /// An error with a diagnostic message (RFC 7252 section 5.5.2).
+    pub fn error(code: Code, diagnostic: &str) -> Self {
+        Self::new(code).payload(diagnostic.as_bytes())
+    }
+
+    pub fn option(mut self, number: u16, value: &[u8]) -> Self {
+        self.options.push((number, value.to_vec()));
+        self
+    }
+
+    pub fn option_uint(self, number: u16, value: u32) -> Self {
+        self.option(number, encode_uint(value, &mut [0; 4]))
+    }
+
+    pub fn payload(mut self, payload: &[u8]) -> Self {
+        self.payload = payload.to_vec();
+        self
+    }
+
+    pub(crate) fn uint(&self, number: u16) -> Option<u32> {
+        first(&self.options, number).and_then(decode_uint)
+    }
+}
+
+impl From<Message> for Response {
+    fn from(m: Message) -> Self {
+        Self {
+            code: m.code,
+            options: m.options,
+            payload: m.payload,
+        }
+    }
+}
+
+fn first(options: &[OwnedOption], number: u16) -> Option<&[u8]> {
+    options
+        .iter()
+        .find(|(n, _)| *n == number)
+        .map(|(_, v)| v.as_slice())
+}
+
+impl Request {
+    pub fn option(&self, number: u16) -> Option<&[u8]> {
+        first(&self.options, number)
+    }
+
+    pub fn option_uint(&self, number: u16) -> Option<u32> {
+        self.option(number).and_then(decode_uint)
+    }
+
+    fn strings(&self, number: u16) -> Vec<String> {
+        // `accept` has checked that these options are UTF-8.
+        self.options
+            .iter()
+            .filter(|(n, _)| *n == number)
+            .map(|(_, v)| String::from_utf8_lossy(v).into_owned())
+            .collect()
+    }
+
+    /// Decoded Uri-Path segments. A segment can contain `/`.
+    pub fn path(&self) -> Vec<String> {
+        self.strings(N::URI_PATH)
+    }
+
+    /// Decoded Uri-Query arguments, for example `unit=c`.
+    pub fn query(&self) -> Vec<String> {
+        self.strings(N::URI_QUERY)
+    }
+
+    /// The request as one datagram-format message, with no Block options.
+    /// The gateway uses this form for HTTP bodies.
+    pub fn to_message(&self) -> Message {
+        let (msg_type, mid) = match self.context.transport {
+            Transport::Datagram { msg_type, mid } => (msg_type, mid),
+            Transport::WebSocket => (Type::Confirmable, 0),
+        };
+        Message {
+            msg_type,
+            code: self.method,
+            message_id: MessageId(mid),
+            token: self.context.token.clone(),
+            options: self
+                .options
+                .iter()
+                .filter(|(n, _)| !matches!(*n, N::BLOCK1 | N::BLOCK2 | N::SIZE1))
+                .cloned()
+                .collect(),
+            payload: self.payload.clone(),
+        }
+    }
+}
+
+impl ReplyContext {
+    pub fn is_confirmable(&self) -> bool {
+        matches!(
+            self.transport,
+            Transport::Datagram {
+                msg_type: Type::Confirmable,
+                ..
+            }
+        )
+    }
+
+    pub fn token(&self) -> &[u8] {
+        &self.token
+    }
+
+    /// Writes the response.
+    ///
+    /// `message_id` is used only for a response to a Non-confirmable request. A Confirmable
+    /// request gets a piggybacked acknowledgement with its own message ID.
+    pub fn reply(&self, response: &Response, policy: &Policy, message_id: u16) -> Vec<u8> {
+        let (msg_type, mid) = match self.transport {
+            Transport::Datagram {
+                msg_type: Type::Confirmable,
+                mid,
+            } => (Type::Acknowledgement, mid),
+            _ => (Type::NonConfirmable, message_id),
+        };
+        self.reply_as(response, policy, msg_type, mid)
+    }
+
+    pub(crate) fn reply_as(
+        &self,
+        response: &Response,
+        policy: &Policy,
+        msg_type: Type,
+        mid: u16,
+    ) -> Vec<u8> {
+        let shaped = self.shape(response, policy);
+        self.write(&shaped, msg_type, mid).unwrap_or_else(|_| {
+            // The handler gave an option that cannot be encoded.
+            let error = Response::new(Code::INTERNAL_SERVER_ERROR);
+            self.write(&error, msg_type, mid).unwrap_or_default()
+        })
+    }
+
+    fn write(&self, r: &Response, msg_type: Type, mid: u16) -> ParseResult<Vec<u8>> {
+        if self.transport == Transport::WebSocket {
+            return ws_message(r.code, &self.token, &r.options, &r.payload);
+        }
+        let mut m = Message::new(msg_type, r.code, mid).token(&self.token);
+        m.options.clone_from(&r.options);
+        m.payload.clone_from(&r.payload);
+        m.to_vec()
+    }
+
+    /// Applies the Accept, Block1 and Block2 rules.
+    fn shape(&self, response: &Response, policy: &Policy) -> Response {
+        let mut r = response.clone();
+        // Block options describe this hop. A handler cannot set them.
+        r.options
+            .retain(|(n, _)| !matches!(*n, N::BLOCK1 | N::BLOCK2));
+        if !r.code.is_response() || Code::new(r.code.class, r.code.detail).is_none() {
+            r = Response::new(Code::INTERNAL_SERVER_ERROR);
+        }
+        if let (Some(accept), Code::CONTENT, Some(format)) =
+            (self.accept, r.code, r.uint(N::CONTENT_FORMAT))
+        {
+            if accept != format {
+                r = Response::new(Code::NOT_ACCEPTABLE);
+            }
+        }
+        r = self.cut(r, policy);
+        if let Some(block1) = self.block1 {
+            r = r.option(N::BLOCK1, block1.encode(&mut [0; 4]));
+        }
+        r
+    }
+
+    /// True if the first block does not hold the full response.
+    pub(crate) fn is_cut(&self, response: &Response, policy: &Policy) -> bool {
+        let limit = policy.block_szx.map(|s| s.min(6));
+        let wanted = self.block2.map(BlockValue::szx);
+        let szx = wanted.into_iter().chain(limit).min();
+        response.code.class == 2 && szx.is_some_and(|s| response.payload.len() > 16 << s)
+    }
+
+    fn cut(&self, r: Response, policy: &Policy) -> Response {
+        let limit = policy.block_szx.map(|s| s.min(6));
+        let wanted = self.block2;
+        let szx = match (wanted.map(BlockValue::szx), limit) {
+            (Some(w), Some(l)) => w.min(l),
+            (Some(s), None) | (None, Some(s)) => s,
+            (None, None) => return r,
+        };
+        // Offsets use the client's block size, also if the server answers with a smaller one.
+        let offset = wanted.map_or(0, BlockValue::offset);
+        let size = 16usize << szx;
+        if offset == 0 && r.payload.len() <= size {
+            // It fits. Say so only if the client asked for blocks.
+            return match (wanted, BlockValue::new(0, false, szx)) {
+                (Some(_), Ok(block)) if r.code.class == 2 => {
+                    r.option(N::BLOCK2, block.encode(&mut [0; 4]))
+                }
+                _ => r,
+            };
+        }
+        if r.code.class != 2 && offset > 0 {
+            return r;
+        }
+        if offset >= r.payload.len() {
+            return Response::error(Code::BAD_REQUEST, "block out of range");
+        }
+        let end = r.payload.len().min(offset + size);
+        let more = end < r.payload.len();
+        let Ok(block) = BlockValue::new((offset / size) as u32, more, szx) else {
+            return Response::error(Code::INTERNAL_SERVER_ERROR, "response too large");
+        };
+        let mut out = Response::new(r.code).payload(&r.payload[offset..end]);
+        out.options = r.options;
+        if first(&out.options, N::ETAG).is_none() {
+            // Lets the client see that the body changed between two blocks.
+            out = out.option(N::ETAG, &fnv1a(&r.payload).to_be_bytes());
+        }
+        if offset == 0 {
+            out = out.option_uint(N::SIZE2, r.payload.len() as u32);
+        }
+        out.option(N::BLOCK2, block.encode(&mut [0; 4]))
+    }
+}
+
+/// 64-bit FNV-1a. A change detector, not a security function.
+fn fnv1a(data: &[u8]) -> u64 {
+    data.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+fn ws_message(
+    code: Code,
+    token: &[u8],
+    options: &[OwnedOption],
+    payload: &[u8],
+) -> ParseResult<Vec<u8>> {
+    let options = sorted(options);
+    let mut out = vec![0; max_encoded_len(token, &options, payload)];
+    let len = encode_ws(code, token, &options, payload, &mut out)?;
+    out.truncate(len);
+    Ok(out)
+}
+
+pub(crate) fn empty(msg_type: Type, mid: u16) -> Vec<u8> {
+    let [hi, lo] = mid.to_be_bytes();
+    vec![1 << 6 | (msg_type as u8) << 4, 0, hi, lo]
+}
+
+/// The settings message that each side sends first on a WebSocket (RFC 8323 section 5.3).
+pub fn ws_hello() -> Vec<u8> {
+    vec![0, Code::CSM.to_u8()]
+}
+
+/// Applies the stateless rules to one datagram.
+pub fn accept(bytes: &[u8], policy: &Policy) -> Incoming {
+    match classify(bytes, policy) {
+        Incoming::Request(request) => without_state(request, policy),
+        other => other,
+    }
+}
+
+/// Applies the stateless rules to one binary WebSocket message.
+///
+/// Send [`ws_hello`] first. An invalid message closes the connection (RFC 8323 section 5.6).
+pub fn accept_ws(frame: &[u8], policy: &Policy) -> Incoming {
+    let Ok(p) = StreamPacket::parse_ws(frame) else {
+        let abort = ws_message(Code::ABORT, &[], &[], b"invalid message");
+        return abort.map_or(Incoming::Close, Incoming::Reply);
+    };
+    match p.code {
+        Code::PING => {
+            return ws_message(Code::PONG, p.token, &[], &[])
+                .map_or(Incoming::Close, Incoming::Reply)
+        }
+        Code::RELEASE | Code::ABORT => return Incoming::Close,
+        Code::CSM => {
+            // Signaling options have their own numbers. No critical one is known here.
+            let unknown = p.options().flatten().any(|o| N::is_critical(o.number));
+            return if unknown {
+                ws_message(Code::ABORT, &[], &[], b"unknown CSM option")
+                    .map_or(Incoming::Close, Incoming::Reply)
+            } else {
+                Incoming::Ignore
+            };
+        }
+        c if !c.is_request() => return Incoming::Ignore,
+        _ => {}
+    }
+    let request = check_request(
+        p.code,
+        p.token,
+        collect(p.options()),
+        p.payload,
+        Transport::WebSocket,
+        policy,
+    );
+    match request {
+        Incoming::Request(request) => without_state(request, policy),
+        other => other,
+    }
+}
+
+/// Refuses block-wise requests that need memory of an earlier block.
+fn without_state(request: Request, policy: &Policy) -> Incoming {
+    let context = &request.context;
+    let upload = context.block1.is_some_and(|b| b.more() || b.num() > 0);
+    // A repeated POST could change state again, so only safe methods can continue.
+    let resume = context.block2.is_some_and(|b| b.num() > 0)
+        && !matches!(request.method, Code::GET | Code::FETCH);
+    if !upload && !resume {
+        return Incoming::Request(request);
+    }
+    let mut context = request.context;
+    context.block1 = None;
+    context.block2 = None;
+    let r = Response::error(Code::BAD_OPTION, "block-wise needs a stateful endpoint");
+    refuse(&context, &r, policy)
+}
+
+/// An error reply. A Non-confirmable request gets none, because the message ID of the
+/// reply is the caller's to choose and RFC 7252 lets the server stay silent.
+fn refuse(context: &ReplyContext, response: &Response, policy: &Policy) -> Incoming {
+    match context.transport {
+        Transport::Datagram {
+            msg_type: Type::NonConfirmable,
+            ..
+        } => Incoming::Ignore,
+        _ => Incoming::Reply(context.reply(response, policy, 0)),
+    }
+}
+
+/// All stateless checks except those for block-wise state.
+pub(crate) fn classify(bytes: &[u8], policy: &Policy) -> Incoming {
+    let p = match CoapPacket::parse(bytes) {
+        Ok(p) => p,
+        // Unknown versions are ignored silently (section 3). Other bad CONs get a Reset.
+        Err(CoapError::InvalidVersion(_)) => return Incoming::Ignore,
+        Err(_) => {
+            return match bytes {
+                [first, _, hi, lo, ..] if first >> 4 & 3 == Type::Confirmable as u8 => {
+                    Incoming::Reply(empty(Type::Reset, u16::from_be_bytes([*hi, *lo])))
+                }
+                _ => Incoming::Ignore,
+            }
+        }
+    };
+    let mid = p.message_id.0;
+    match (p.msg_type, p.code.is_request()) {
+        (Type::Confirmable | Type::NonConfirmable, true) => check_request(
+            p.code,
+            p.token,
+            collect(p.options()),
+            p.payload,
+            Transport::Datagram {
+                msg_type: p.msg_type,
+                mid,
+            },
+            policy,
+        ),
+        // A ping, a reserved code, or a response that nobody waits for.
+        (Type::Confirmable, false) => Incoming::Reply(empty(Type::Reset, mid)),
+        _ => Incoming::Ignore,
+    }
+}
+
+fn is_known_critical(number: u16, policy: &Policy) -> bool {
+    matches!(
+        number,
+        N::URI_HOST | N::URI_PORT | N::URI_PATH | N::URI_QUERY | N::ACCEPT | N::BLOCK1 | N::BLOCK2
+    ) || policy.recognize.contains(&number)
+}
+
+fn check_request(
+    method: Code,
+    token: &[u8],
+    options: Vec<OwnedOption>,
+    payload: &[u8],
+    transport: Transport,
+    policy: &Policy,
+) -> Incoming {
+    let mut context = ReplyContext {
+        transport,
+        token: token.to_vec(),
+        accept: None,
+        block1: None,
+        block2: None,
+    };
+    let fail = |code, text: &str| refuse(&context.clone(), &Response::error(code, text), policy);
+
+    if options
+        .iter()
+        .any(|(n, _)| matches!(*n, N::PROXY_URI | N::PROXY_SCHEME))
+    {
+        return fail(Code::PROXYING_NOT_SUPPORTED, "no proxy here");
+    }
+    let mut kept: Vec<OwnedOption> = Vec::with_capacity(options.len());
+    for (number, value) in options {
+        // Sections 5.4.3 and 5.4.5: a bad length or an extra occurrence makes an
+        // option the same as an unknown option.
+        let size_ok =
+            N::length_range(number).is_none_or(|(min, max)| (min..=max).contains(&value.len()));
+        let extra = !N::is_repeatable(number)
+            && N::length_range(number).is_some()
+            && kept.last().is_some_and(|(n, _)| *n == number);
+        let known = !N::is_critical(number) || is_known_critical(number, policy);
+        if known && size_ok && !extra {
+            kept.push((number, value));
+        } else if N::is_critical(number) {
+            return fail(Code::BAD_OPTION, "critical option not accepted");
+        }
+    }
+    let text_ok = kept
+        .iter()
+        .filter(|(n, _)| matches!(*n, N::URI_HOST | N::URI_PATH | N::URI_QUERY))
+        .all(|(_, v)| core::str::from_utf8(v).is_ok());
+    if !text_ok {
+        return fail(Code::BAD_REQUEST, "URI option is not UTF-8");
+    }
+    if method.detail > Code::IPATCH.detail {
+        return fail(Code::METHOD_NOT_ALLOWED, "unknown method");
+    }
+    let block = |number| first(&kept, number).map(BlockValue::decode).transpose();
+    let (Ok(block1), Ok(block2)) = (block(N::BLOCK1), block(N::BLOCK2)) else {
+        return fail(Code::BAD_REQUEST, "invalid block option");
+    };
+    context.accept = first(&kept, N::ACCEPT).and_then(decode_uint);
+    context.block1 = block1;
+    context.block2 = block2;
+    Incoming::Request(Request {
+        method,
+        options: kept,
+        payload: payload.to_vec(),
+        context,
+    })
+}

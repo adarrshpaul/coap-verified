@@ -1,59 +1,74 @@
-name: CI & Attestation
+name: CI
 
 on:
   push:
-    branches: [ main ]
+    branches: [main]
   pull_request:
-    branches: [ main ]
+
+permissions:
+  contents: read
 
 jobs:
-  verify:
-    name: 5-Gate CoAP Verification
+  core:
     runs-on: ubuntu-latest
-    permissions:
-      id-token: write
-      attestations: write
-      contents: read
-
     steps:
       - uses: actions/checkout@v4
-
-      - name: Install Rust Toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
+      - uses: dtolnay/rust-toolchain@stable
         with:
-          python-version: "3.11"
-
-      - name: Install aiocoap
-        run: pip install aiocoap
-
-      - name: Gate 1 - RFC 7252 Golden Unit Tests
-        run: cargo test --test rfc7252_unit_tests
-
-      - name: Gate 2 - Property Fuzzing & Invariant Suite
-        run: cargo test --test property_fuzz_tests
-
-      - name: Gate 3 - Wireshark Dissector & PCAP Generation
-        run: cargo test --test wireshark_dissector_tests
-
-      - name: Gate 4 - ETSI Plugtest Conformance Suite
-        run: cargo test --test plugtest_etsi_suite
-
-      - name: Gate 5 - Live aiocoap Interoperability
+          components: clippy, rustfmt
+          targets: thumbv6m-none-eabi, wasm32-unknown-unknown
+      - run: cargo fmt --all --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test
+      - name: More property test cases
+        run: cargo test --release --test codec_properties
+        env:
+          PROPTEST_CASES: 200000
+      - name: Bare metal, no allocator
+        run: cargo build --no-default-features --target thumbv6m-none-eabi
+      - name: Bare metal, with allocator
+        run: cargo build --no-default-features --features alloc --target thumbv6m-none-eabi
+      - name: Wireshark dissector
         run: |
-          cargo build --bin interop_server --features tokio
-          ./target/debug/interop_server &
-          SERVER_PID=$!
-          sleep 1
-          python3 tests/run_aiocoap_interop.py
-          kill -9 $SERVER_PID
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y tshark
+          scripts/check_tshark.sh
 
-      - name: Build Library Artifact
-        run: cargo build --release --lib
+  minimum-rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.82
+      - run: cargo check --lib
 
-      - name: Attest Build Provenance
-        uses: actions/attest-build-provenance@v1
+  packages:
+    name: gateway, TypeScript, Python, interop
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
         with:
-          subject-path: 'target/release/libcoap_verified.*'
+          components: clippy
+          targets: wasm32-unknown-unknown
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: cargo clippy -p coap-gateway -p coap-verified-python -- -D warnings
+      - run: cargo clippy -p coap-verified-wasm --target wasm32-unknown-unknown -- -D warnings
+      - run: cargo install wasm-pack --version 0.13.1 --locked
+      - name: TypeScript
+        working-directory: bindings/typescript
+        run: npm ci && npm run build && npm test
+      - name: Python
+        run: |
+          pip install pytest uvicorn "aiocoap[ws]" ./bindings/python
+          pytest bindings/python/tests
+      - name: aiocoap against every server
+        run: |
+          cargo build -p coap-gateway
+          cargo build --example udp_server
+          npm install --prefix examples/typescript
+          python tests/interop/run.py
