@@ -95,6 +95,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # the website names the commit of each test
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
@@ -188,15 +190,25 @@ jobs:
         run: |
           python tests/interop/chaos.py
           scripts/netem.sh python
-      - name: Demo page
+      - name: Website, with its card for link previews
         if: ${{ !cancelled() }}
+        env:
+          SITE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          SITE_BRANCH: ${{ github.head_ref || github.ref_name }}
         run: |
           cargo clippy -p coap-demo --all-targets -- -D warnings
           cargo test -p coap-demo
+          node demo/data/check.mjs --network
+          git diff --exit-code demo/data
           node demo/build.mjs
           pip install playwright==1.60.0
-          mkdir /tmp/page
-          python demo/tests/page.py /tmp/page
+          python demo/tests/page.py
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: website
+          path: demo/dist
+          retention-days: 5
       - uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4 # v2.0.2
         if: ${{ !cancelled() }}
       - name: Cloud deployments, with mock cloud APIs

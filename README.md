@@ -7,10 +7,14 @@ CoAP is the small UDP cousin of HTTP that sensors, locks and meters speak. This 
 for TypeScript and Python. A TypeScript handler runs unchanged on a server, AWS Lambda, Google Cloud Run, Azure Functions
 and Cloudflare Workers. For microcontrollers, there is a Rust server that needs no heap.
 
-[![The demo: the same attack on two simulated doors. The one without encryption is open](docs/images/demo.png)](https://coap-verified.pages.dev)
+[![The website: the bytes of a recorded message on the left, and what the checker says about it on the right](docs/images/demo.png)](https://coap-verified.pages.dev)
 
-The [**live demo**](https://coap-verified.pages.dev) ([source](demo)) puts you between two phones and two door locks. You attack both at the same moment, and only one of them
-uses encryption.
+The [website](https://coap-verified.pages.dev) ([source](demo)) replays one attack step by step, decodes any packet that you
+paste, and links each claim to its test, proof or commit. The same attack in your terminal:
+
+```bash
+cargo run -p coap-demo --example replay -- 7
+```
 
 ## Try it
 

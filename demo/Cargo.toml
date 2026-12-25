@@ -10,5 +10,4 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 coap-verified = { path = "..", features = ["oscore"] }
-js-sys = "0.3"
 wasm-bindgen = "0.2"

@@ -374,7 +374,6 @@ name = "coap-demo"
 version = "0.0.0"
 dependencies = [
  "coap-verified",
- "js-sys",
  "wasm-bindgen",
 ]
 

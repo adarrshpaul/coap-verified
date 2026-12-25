@@ -140,7 +140,10 @@ def other_protocol():
         p = subprocess.Popen([OURS, TMP / "ca.pem", f"localhost:{listener.getsockname()[1]}", "get", "x"],
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         with context.wrap_socket(listener.accept()[0], server_side=True) as s:
-            sent = s.recv(100)
+            try:
+                sent = s.recv(100)
+            except OSError:  # Our client was faster and is gone.
+                sent = b""
         _, err = p.communicate(timeout=20)
     check("our client leaves a server that does not select `coap`", sent == b"" and b"does not select" in err, (sent, err))
 

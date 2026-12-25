@@ -14,7 +14,7 @@ import time
 from programs import ours
 
 KEY = b"public test key!".hex()
-SUITES = "TLS-PSK-WITH-AES-128-CCM-8", "TLS-PSK-WITH-AES-128-GCM-SHA256"
+SUITES = "TLS-PSK-WITH-AES-128-CCM-8", "TLS-ECDHE-PSK-WITH-CHACHA20-POLY1305-SHA256"
 with contextlib.closing(socket.socket(type=socket.SOCK_DGRAM)) as s:
     s.bind(("127.0.0.1", 0))
     port = str(s.getsockname()[1])

@@ -212,8 +212,14 @@ async def test_a_new_session_after_the_server_closed_the_old_one(use, pki):
     client = use(await connect(f"coaps://127.0.0.1:{port}", dtls=SharedKey("lamp-7", KEY)))
     assert await who(client) == "lamp-7"
     first.close()
-    await asyncio.sleep(0.1)
-    use(await Lamp().app.serve_dtls(port=port, devices={"lamp-7": KEY}))
+    for wait in [0.1] * 50 + [None]:  # Windows frees the port a little later.
+        try:
+            use(await Lamp().app.serve_dtls(port=port, devices={"lamp-7": KEY}))
+            break
+        except OSError:
+            if wait is None:
+                raise
+            await asyncio.sleep(wait)
     assert await who(client) == "lamp-7"
 
 
