@@ -215,7 +215,7 @@ jobs:
           cd deploy/function && timeout 120 node test-stores.mjs ${{ matrix.cloud }}
       - run: |
           python3 -m venv /tmp/v
-          /tmp/v/bin/pip install -q ./bindings/python ${{ matrix.python }}
+          /tmp/v/bin/pip install -q pytest ./bindings/python ${{ matrix.python }}
           cd bindings/python/tests && timeout 120 /tmp/v/bin/python stores_emulator.py ${{ matrix.cloud }}
 
   etsi:

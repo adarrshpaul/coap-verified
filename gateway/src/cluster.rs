@@ -250,8 +250,8 @@ impl Cluster {
             }
             5 => return Some(Frame::Taken(rest.try_into().ok()?)),
             6 => {
-                let mut ids = rest.chunks_exact(ID_LEN).filter_map(|c| c.try_into().ok());
-                return Some(Frame::Adopted(ids.next()?, ids.collect()));
+                let (first, others) = rest.as_chunks::<ID_LEN>().0.split_first()?;
+                return Some(Frame::Adopted(*first, others.to_vec()));
             }
             _ => {}
         }
