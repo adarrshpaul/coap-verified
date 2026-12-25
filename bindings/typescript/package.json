@@ -58,6 +58,50 @@
     "./telemetry": {
       "types": "./dist/telemetry.d.ts",
       "default": "./dist/telemetry.js"
+    },
+    "./ace": {
+      "types": "./dist/ace.d.ts",
+      "default": "./dist/ace.js"
+    },
+    "./cbor": {
+      "types": "./dist/cbor.d.ts",
+      "default": "./dist/cbor.js"
+    },
+    "./client": {
+      "types": "./dist/client.d.ts",
+      "default": "./dist/client.js"
+    },
+    "./directory": {
+      "types": "./dist/directory.d.ts",
+      "default": "./dist/directory.js"
+    },
+    "./dns": {
+      "types": "./dist/dns.d.ts",
+      "default": "./dist/dns.js"
+    },
+    "./multipart": {
+      "types": "./dist/multipart.d.ts",
+      "default": "./dist/multipart.js"
+    },
+    "./problem": {
+      "types": "./dist/problem.d.ts",
+      "default": "./dist/problem.js"
+    },
+    "./proxy": {
+      "types": "./dist/proxy.d.ts",
+      "default": "./dist/proxy.js"
+    },
+    "./renew": {
+      "types": "./dist/renew.d.ts",
+      "default": "./dist/renew.js"
+    },
+    "./senml": {
+      "types": "./dist/senml.d.ts",
+      "default": "./dist/senml.js"
+    },
+    "./stateless": {
+      "types": "./dist/stateless.d.ts",
+      "default": "./dist/stateless.js"
     }
   },
   "scripts": {

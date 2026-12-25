@@ -60,7 +60,8 @@ For our own column, **Yes** also needs a test. We did not test the features of t
 - **Your handler runs in a cloud function, or devices without storage need encryption in Rust:** ours is made for that.
 - **You need DTLS 1.3:** go-coap, or libcoap with wolfSSL.
 
-The Rust column for new parts does not mean that TypeScript and Python have them: see [RFC coverage](RFC-COVERAGE.md).
+TypeScript and Python do not have all parts of the Rust library. TCP, Q-Block, EDHOC and groups are only in Rust: see
+[RFC coverage](RFC-COVERAGE.md).
 [The same packets, read by five libraries](LIBRARIES.md) compares the parsers with a program instead of by reading.
 
 ## Sources

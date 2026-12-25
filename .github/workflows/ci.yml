@@ -151,6 +151,17 @@ jobs:
           PATH=/tmp/libcoap/build:$PATH python tests/interop/tcp.py
           PATH=/tmp/libcoap/build:$PATH python tests/interop/proxy.py
           PATH=/tmp/libcoap/build:$PATH python tests/interop/rd.py
+      - name: The TypeScript and Python packages with aiocoap and libcoap
+        if: ${{ !cancelled() }}
+        run: |
+          for language in typescript python; do
+            export OURS=$language
+            python tests/interop/renew.py
+            python tests/interop/ace.py
+            python tests/interop/dns.py
+            PATH=/tmp/libcoap/build:$PATH python tests/interop/proxy.py
+            PATH=/tmp/libcoap/build:$PATH python tests/interop/rd.py
+          done
       - name: DTLS connection IDs with Mbed TLS
         if: ${{ !cancelled() }}
         run: |

@@ -1,5 +1,7 @@
 //! Small native interface. The Python package gives it a friendly shape.
 
+mod values;
+
 use coap_verified::endpoint::{Config, Endpoint, Event, ExchangeId, ObserverId};
 use coap_verified::oscore::{self, Context, State};
 use coap_verified::route::{routing_key, RouteKey};
@@ -18,6 +20,14 @@ type PyRequest<'py> = (
     Vec<String>,
     PyOptions<'py>,
     Bound<'py, PyBytes>,
+);
+/// (kind, bytes, request, id, token)
+type Received<'py> = (
+    &'static str,
+    Option<Bound<'py, PyBytes>>,
+    Option<PyRequest<'py>>,
+    u64,
+    Option<Bound<'py, PyBytes>>,
 );
 type Decision<'py> = (
     &'static str,
@@ -155,23 +165,22 @@ impl UdpEndpoint {
         Self(Endpoint::new(config, secret))
     }
 
-    /// Returns (kind, bytes, request, id).
+    /// Returns (kind, bytes, request, id, token).
     fn receive<'py>(
         &mut self,
         py: Python<'py>,
         peer: Peer,
         data: &[u8],
         now: u64,
-    ) -> (
-        &'static str,
-        Option<Bound<'py, PyBytes>>,
-        Option<PyRequest<'py>>,
-        u64,
-    ) {
+    ) -> Received<'py> {
         match self.0.receive(peer, data, now) {
-            Event::None => ("ignore", None, None, 0),
-            Event::Send(b) => ("reply", Some(PyBytes::new(py, &b)), None, 0),
-            Event::Request(id, r) => ("request", None, Some(request_to_py(py, &r)), id.0),
+            Event::None => ("ignore", None, None, 0, None),
+            Event::Send(b) => ("reply", Some(PyBytes::new(py, &b)), None, 0, None),
+            Event::Request(id, r) => {
+                let token = PyBytes::new(py, r.context.token());
+                let request = request_to_py(py, &r);
+                ("request", None, Some(request), id.0, Some(token))
+            }
         }
     }
 
@@ -194,11 +203,17 @@ impl UdpEndpoint {
         Some((peer, PyBytes::new(py, &b)))
     }
 
-    /// Returns the (id, request) of each open observation.
-    fn observers<'py>(&self, py: Python<'py>) -> Vec<(u64, PyRequest<'py>)> {
+    /// Returns the (id, request, peer, token) of each open observation.
+    fn observers<'py>(
+        &self,
+        py: Python<'py>,
+    ) -> Vec<(u64, PyRequest<'py>, Peer, Bound<'py, PyBytes>)> {
         let open = self.0.observers();
-        open.map(|(id, _, r)| (id.0, request_to_py(py, r)))
-            .collect()
+        open.map(|(id, peer, r)| {
+            let token = PyBytes::new(py, r.context.token());
+            (id.0, request_to_py(py, r), peer.clone(), token)
+        })
+        .collect()
     }
 
     /// Returns (peer, bytes), or None if there is nothing to send now.
@@ -470,6 +485,9 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(encode, m)?)?;
     m.add_function(wrap_pyfunction!(decode, m)?)?;
     m.add_function(wrap_pyfunction!(sender_of, m)?)?;
+    m.add_function(wrap_pyfunction!(values::call, m)?)?;
+    m.add_class::<values::Handle>()?;
+    m.add_class::<values::Tag>()?;
     m.add_class::<OscoreKeys>()?;
     m.add_class::<OscoreBinding>()?;
     m.add_class::<StoreCipher>()?;

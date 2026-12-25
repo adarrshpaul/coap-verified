@@ -54,6 +54,8 @@
 | New keys after a restart, in random histories of loss, repetition and restarts, and with libcoap | [`renew`](../tests/renew.rs), [`renew.py`](../tests/interop/renew.py) |
 | DNS over CoAP, also with false and damaged DNS answers | [`dns`](../tests/dns.rs), [`dns.py`](../tests/interop/dns.py) |
 | CBOR, SenML, multipart and problem details | [`data_formats`](../tests/data_formats.rs) |
+| The client, directory, proxy, tokens and key renewal in TypeScript and Python, over real sockets | [`network.test.mjs`](../bindings/typescript/test/network.test.mjs), [`test_network.py`](../bindings/python/tests/test_network.py) |
+| The same in both packages with aiocoap and libcoap: 57 checks for each language | [`programs.py`](../tests/interop/programs.py) |
 | Link lists and the translation to HTTP | [`links_and_http`](../tests/links_and_http.rs) |
 | EDHOC with lakers and aiocoap, Q-Block with libcoap, groups with aiocoap | [`edhoc.py`](../tests/interop/edhoc.py), [`qblock.py`](../tests/interop/qblock.py), [`group.py`](../tests/interop/group.py) |
 | DTLS Connection IDs with Mbed TLS | [`cid.py`](../tests/interop/cid.py) |

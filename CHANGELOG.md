@@ -16,6 +16,8 @@ No version is on crates.io, npm or PyPI yet.
 - `renew`: new OSCORE keys after each restart, for devices that cannot save a counter (RFC 8613 Appendix B.2).
 - `dns`: DNS over CoAP (RFC 9953). `stateless`: requests that need no memory (RFC 8974).
 - `cbor`, `senml`, `multipart`, `problem` and `uri`. The client obeys 4.29 (RFC 8516).
+- In TypeScript and Python: a client, `RenewApp`, `TokenApp`, `ResourceDirectory`, a proxy, DNS over CoAP, SenML,
+  multipart, problem details, CBOR and stateless tokens.
 - Fuzzing against libcoap, Kani proofs, ETSI tests, simulations and weekly mutation testing.
 - Test packets for other CoAP libraries in `vectors`.
 

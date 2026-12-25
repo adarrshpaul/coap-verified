@@ -1,0 +1,346 @@
+// Real UDP sockets on this computer.
+import assert from 'node:assert/strict';
+import { createSocket } from 'node:dgram';
+import { test } from 'node:test';
+import { setTimeout as sleep } from 'node:timers/promises';
+import * as ace from '../dist/ace.js';
+import { connect } from '../dist/client.js';
+import { Registration, ResourceDirectory } from '../dist/directory.js';
+import * as dns from '../dist/dns.js';
+import { CoapApp, CoapResponse, SecureApp, memoryStore } from '../dist/index.js';
+import { serveProxy } from '../dist/proxy.js';
+import { RenewApp } from '../dist/renew.js';
+import { serveUdp } from '../dist/udp.js';
+
+const LARGE = Uint8Array.from({ length: 20_000 }, (_, i) => (i * 7) % 251);
+const secret = (n = 1) => new Uint8Array(16).fill(n);
+const bytes = (s) => Uint8Array.from(Buffer.from(s));
+
+/** Closes everything at the end of the test, also if it fails. */
+function closer(t) {
+  const all = [];
+  t.after(() => all.reverse().forEach((c) => c.close()));
+  return (c) => (all.push(c), c);
+}
+
+function lamp() {
+  const app = new CoapApp();
+  const state = { value: 'off', calls: 0, body: new Uint8Array() };
+  app.get('/lamp', () => (state.calls++, state.value), { obs: true, rt: 'light' });
+  app.put('/lamp', (r) => void (state.value = r.text()));
+  app.get('/who', (r) => r.identity ?? 'nobody');
+  app.get('/large', () => LARGE);
+  app.put('/large', (r) => void (state.body = r.payload));
+  app.get('/args', (r) => ({ ...r.query }));
+  return { app, state };
+}
+
+async function next(values, want, ms = 5000) {
+  const end = AbortSignal.timeout(ms);
+  for (;;) {
+    const r = await Promise.race([values.next(), new Promise((_, no) => end.addEventListener('abort', () => no(new Error(`no ${want}`))))]);
+    if (r.done || r.value.response.text?.() === want || Buffer.from(r.value.response.payload).toString() === want) return r;
+  }
+}
+
+test('the client: requests, large bodies, errors and observation', async (t) => {
+  const use = closer(t);
+  const { app, state } = lamp();
+  const server = use(await serveUdp(app, { port: 0 }));
+  const client = use(await connect(`coap://127.0.0.1:${server.port}`));
+  assert.equal(Buffer.from((await client.get('/lamp')).payload).toString(), 'off');
+  assert.equal((await client.get('/none')).code, '4.04');
+  assert.deepEqual((await client.get('/large')).payload, LARGE);
+  assert.equal((await client.put('/large', LARGE)).code, '2.04');
+  assert.deepEqual(state.body, LARGE);
+  assert.equal(Buffer.from((await client.get('/args?a=%C3%A4&b')).payload).toString(), '{"a":"ä","b":""}');
+  const many = await Promise.all(Array.from({ length: 50 }, () => client.get('/lamp')));
+  assert.ok(many.every((r) => r.code === '2.05'));
+
+  const values = client.observe('/lamp');
+  await next(values, 'off');
+  state.value = 'on';
+  await server.notify('/lamp');
+  await next(values, 'on');
+  await values.return();
+  await assert.rejects(client.get('no-slash'), TypeError);
+  await assert.rejects(connect('coaps://127.0.0.1'), TypeError);
+  await assert.rejects(client.get('/lamp', { signal: AbortSignal.abort() }), { name: 'AbortError' });
+  const open = client.get('/lamp');
+  client.close();
+  await assert.rejects(open, { reason: 'closed' });
+});
+
+test('a datagram from another address is not an answer', async (t) => {
+  const use = closer(t);
+  const quiet = use(createSocket('udp4'));
+  await new Promise((done) => quiet.bind(0, '127.0.0.1', done));
+  const other = use(createSocket('udp4'));
+  const client = use(await connect(`coap://127.0.0.1:${quiet.address().port}`));
+  const answered = client.get('/x', { signal: AbortSignal.timeout(400) });
+  const [request, from] = await new Promise((done) => quiet.once('message', (b, f) => done([b, f])));
+  const reply = Buffer.concat([Buffer.from([0x60 | (request[0] & 15), 0x45]), request.subarray(2, 4 + (request[0] & 15))]);
+  other.send(reply, from.port, from.address);
+  await assert.rejects(answered, { name: 'TimeoutError' });
+});
+
+test('SecureApp and a client that keeps its numbers', async (t) => {
+  const use = closer(t);
+  const { app } = lamp();
+  const keys = (kid) => (Buffer.from(kid).toString() === 'c1' ? { name: 'client-1', masterSecret: secret() } : undefined);
+  const server = use(await serveUdp(new SecureApp(app, { keys, store: memoryStore() }), { port: 0 }));
+  const uri = `coap://127.0.0.1:${server.port}`;
+  let kept = 0;
+  const saves = [];
+  const numbers = { load: () => kept, save: (n) => void saves.push((kept = n)) };
+  const mine = { masterSecret: secret(), clientId: bytes('c1'), numbers };
+  const first = use(await connect(uri, { keys: mine }));
+  assert.equal(Buffer.from((await first.get('/who')).payload).toString(), 'client-1');
+  await Promise.all(Array.from({ length: 5 }, () => first.get('/lamp')));
+  assert.deepEqual(saves, [100]);
+  // The program starts again: it must not use a number two times.
+  const second = use(await connect(uri, { keys: mine }));
+  assert.equal((await second.get('/who')).code, '2.05');
+  assert.deepEqual(saves, [100, 200]);
+
+  const wrong = use(await connect(uri, { keys: { ...mine, masterSecret: secret(2), numbers: { load: () => 500, save() {} } } }));
+  await assert.rejects(wrong.get('/who'), { reason: 'unprotected' });
+  const plain = use(await connect(uri));
+  assert.equal((await plain.get('/who')).code, '4.01');
+});
+
+test('RenewApp: both sides can start again, and a device can lose its keys', async (t) => {
+  const use = closer(t);
+  const { app, state } = lamp();
+  let device = { name: 'client-1', masterSecret: secret() };
+  const make = () => new RenewApp(app, { keys: (kid) => (kid[0] === 1 ? device : undefined) });
+  let renew = make();
+  let server = await serveUdp(renew, { port: 0 });
+  const { port } = server;
+  const keys = { masterSecret: secret(), clientId: Uint8Array.of(1), numbers: 'renew' };
+  const client = use(await connect(`coap://127.0.0.1:${port}`, { keys }));
+  assert.equal(Buffer.from((await client.get('/who')).payload).toString(), 'client-1');
+  const again = use(await connect(`coap://127.0.0.1:${port}`, { keys }));
+  assert.equal((await again.get('/who')).code, '2.05');
+  server.close();
+  renew = make();
+  server = await serveUdp(renew, { port });
+  t.after(() => server.close());
+  assert.equal((await client.get('/who')).code, '2.05', 'the server started again');
+  assert.equal((await client.put('/large', LARGE)).code, '2.04');
+  assert.deepEqual(state.body, LARGE);
+  assert.deepEqual((await client.get('/large')).payload, LARGE);
+
+  const values = client.observe('/lamp');
+  await next(values, 'off');
+  state.value = 'on';
+  await server.notify('/lamp');
+  await next(values, 'on');
+  device = undefined;
+  await renew.forget(Uint8Array.of(1));
+  await assert.rejects(next(values, 'x'), { reason: 'unprotected' });
+  await assert.rejects(client.get('/who'), { reason: 'unprotected' });
+});
+
+test('access tokens: login, rights, new rights, end of a token', async (t) => {
+  const use = closer(t);
+  const { app, state } = lamp();
+  const deviceKey = secret(9);
+  const tokens = new ace.TokenApp(app, { key: deviceKey, audience: 'lamp-7', public: { '/who': ['GET'] }, tokenAddress: 'coaps://as.example/token' });
+  const server = use(await serveUdp(tokens, { port: 0 }));
+  const uri = `coap://127.0.0.1:${server.port}`;
+  const now = Math.floor(Date.now() / 1000);
+  const claims = (more) => ({ audience: 'lamp-7', expires: now + 60, rights: { '/lamp': ['GET'] }, ...more });
+  const key = { id: bytes('k1'), secret: secret(3) };
+  const token = ace.issueToken(deviceKey, claims({ key }));
+  assert.deepEqual(ace.readToken(deviceKey, token), claims({ key }));
+  assert.throws(() => ace.readToken(secret(8), token), /not a valid token/);
+
+  const client = use(await connect(uri));
+  assert.equal((await client.get('/lamp')).code, '4.01');
+  await client.login(ace.grantToken({ token, seconds: 60, key }).payload);
+  assert.equal(Buffer.from((await client.get('/lamp')).payload).toString(), 'off');
+  assert.match(Buffer.from((await client.get('/who')).payload).toString(), /^login-\d+$/);
+  assert.equal((await client.put('/lamp', 'on')).code, '4.05');
+  assert.equal((await client.get('/large')).code, '4.03');
+  await client.update(ace.issueToken(deviceKey, claims({ known: key.id, rights: { '/lamp': ['GET', 'PUT'] } })));
+  assert.equal((await client.put('/lamp', 'on')).code, '2.04');
+
+  const values = client.observe('/lamp');
+  await next(values, 'on');
+  state.value = 'dim';
+  await server.notify('/lamp');
+  await next(values, 'dim');
+
+  const other = use(await connect(uri));
+  const short = { id: bytes('k2'), secret: secret(4) };
+  const last = ace.issueToken(deviceKey, claims({ key: short, expires: now + 2 }));
+  await other.login(ace.grantToken({ token: last, key: short }).payload);
+  const ends = other.observe('/lamp');
+  await next(ends, 'dim');
+  await assert.rejects(next(ends, 'x'), { reason: 'unprotected' }, 'the end of the token ends the observation');
+  // The first login goes on.
+  assert.equal((await client.get('/lamp')).code, '2.05');
+
+  const revoked = ace.readRevoked(ace.writeRevoked([ace.tokenHash(token)]));
+  await tokens.revoke(revoked);
+  assert.equal((await client.get('/lamp').catch((e) => e.response)).code, '2.05', 'the login has a newer token');
+  for (const bad of [claims({ key, audience: 'door' }), claims({ key, expires: now - 1 })]) {
+    const c = use(await connect(uri));
+    const grant = ace.grantToken({ token: ace.issueToken(deviceKey, bad), key }).payload;
+    await assert.rejects(c.login(grant), { reason: 'rejected' });
+  }
+});
+
+test('messages between a client and its authorization server', () => {
+  const request = { audience: 'lamp-7', rights: { '/lamp': ['GET', 'PUT'], '/door': ['GET'] } };
+  const read = ace.readTokenRequest(ace.writeTokenRequest(request));
+  assert.equal(read.audience, 'lamp-7');
+  assert.deepEqual(ace.commonRights(read.rights, { '/lamp': ['GET'], '/x': ['GET'] }), { '/lamp': ['GET'] });
+  assert.equal(ace.refuseToken('invalid_scope').code, '4.00');
+  assert.throws(() => ace.readTokenRequest(bytes('x')), { code: '4.00' });
+});
+
+test('the directory: registration, observed lookup, end, and two owners', async (t) => {
+  const use = closer(t);
+  const directory = new ResourceDirectory({ fresh: false });
+  const server = use(await serveUdp(directory, { port: 0 }));
+  const uri = `coap://127.0.0.1:${server.port}`;
+  const [device, viewer] = [use(await connect(uri)), use(await connect(uri))];
+  const links = viewer.observe('/rd-lookup/res?rt=light');
+  assert.equal((await links.next()).value.response.payload.length, 0);
+  const entry = use(new Registration(device, 'lamp1', '</light>;rt="light"', { lifetime: 60, parameters: ['base=coap://192.0.2.1'] }));
+  await entry.ready();
+  assert.equal(directory.size, 1);
+  const seen = await links.next();
+  assert.match(Buffer.from(seen.value.response.payload).toString(), /<coap:\/\/192\.0\.2\.1\/light>;rt="?light/);
+  entry.setLinks('</light>;rt="heat"');
+  for (let r = seen; Buffer.from(r.value.response.payload).length; r = await links.next());
+  const core = await viewer.get('/.well-known/core');
+  assert.match(Buffer.from(core.payload).toString(), /core\.rd/);
+  assert.equal((await viewer.post('/.well-known/rd?ep=x')).code, '4.04', 'closed by default');
+  // Two seconds without a renewal.
+  assert.equal((await device.post('/rd?ep=short&lt=1&base=coap://192.0.2.2', '</s>;rt="light"', { contentFormat: 40 })).code, '2.01');
+  assert.ok((await links.next()).value.response.payload.length > 0);
+  assert.equal((await links.next()).value.response.payload.length, 0, 'the end of a registration reaches the observer');
+});
+
+test('the directory behind keys: another device cannot take a name', async (t) => {
+  const use = closer(t);
+  const directory = new ResourceDirectory();
+  const keys = (kid) => ({ name: `device-${kid[0]}`, masterSecret: secret(kid[0]) });
+  const server = use(await serveUdp(new RenewApp(directory, { keys }), { port: 0 }));
+  const make = async (n) =>
+    use(await connect(`coap://127.0.0.1:${server.port}`, { keys: { masterSecret: secret(n), clientId: Uint8Array.of(n), numbers: 'renew' } }));
+  const [one, two] = [await make(1), await make(2)];
+  const lookup = two.observe('/rd-lookup/ep');
+  await lookup.next();
+  await use(new Registration(one, 'lamp1', '</a>', { parameters: ['base=coap://192.0.2.1'] })).ready();
+  assert.match(Buffer.from((await lookup.next()).value.response.payload).toString(), /lamp1/, 'an encrypted notification');
+  const taken = await two.post('/rd?ep=lamp1&base=coap://192.0.2.9', '</b>', { contentFormat: 40 });
+  assert.match(taken.code, /^4\./);
+});
+
+test('the simple registration', async (t) => {
+  const use = closer(t);
+  const directory = new ResourceDirectory({ fresh: false, simple: true });
+  const server = use(await serveUdp(directory, { port: 0 }));
+  const { app } = lamp();
+  // A device has one socket for both roles, so here the request goes out by hand.
+  const socket = use(createSocket('udp4'));
+  await new Promise((done) => socket.bind(0, '127.0.0.1', done));
+  const { encode, decode } = await import('../dist/index.js');
+  const done = new Promise((resolve) => {
+    socket.on('message', async (b, from) => {
+      const m = decode(b);
+      if (m.code.startsWith('0.') && m.code !== '0.00') socket.send(await app.handle(b), from.port, from.address);
+      else if (m.code !== '0.00') resolve(m);
+    });
+  });
+  const options = [[11, bytes('.well-known')], [11, bytes('rd')], [15, bytes('ep=simple')]];
+  socket.send(encode({ code: '0.02', messageId: 1, token: bytes('t'), options }), server.port, '127.0.0.1');
+  assert.equal((await done).code, '2.04');
+  const viewer = use(await connect(`coap://127.0.0.1:${server.port}`));
+  const found = Buffer.from((await viewer.get('/rd-lookup/res?ep=simple&rt=light')).payload).toString();
+  assert.match(found, new RegExp(`coap://127.0.0.1:${socket.address().port}/lamp`));
+});
+
+test('the proxy: cache, large bodies, shared observation, closed networks', async (t) => {
+  const use = closer(t);
+  const { app, state } = lamp();
+  const server = use(await serveUdp(app, { port: 0 }));
+  const origin = `coap://127.0.0.1:${server.port}`;
+  const open = use(await serveProxy({ port: 0, allowInternal: true, permit: (_, address, port) => address === '127.0.0.1' && port === server.port }));
+  const strict = use(await serveProxy({ port: 0 }));
+  const [a, b, c] = await Promise.all([open, open, strict].map((p) => connect(`coap://127.0.0.1:${p.port}`, { proxy: true })));
+  [a, b, c].forEach(use);
+  assert.equal((await a.get(`${origin}/lamp`)).code, '2.05');
+  assert.equal((await b.get(`${origin}/lamp`)).code, '2.05');
+  assert.equal(state.calls, 1, 'the second answer is from the cache');
+  assert.deepEqual((await a.get(`${origin}/large`)).payload, LARGE);
+  assert.equal((await a.put(`${origin}/large`, LARGE)).code, '2.04');
+  assert.deepEqual(state.body, LARGE);
+  assert.equal((await a.put(`${origin}/lamp`, 'on')).code, '2.04');
+  const values = [a.observe(`${origin}/lamp`), b.observe(`${origin}/lamp`)];
+  await Promise.all(values.map((v) => next(v, 'on')));
+  state.value = 'dim';
+  await server.notify('/lamp');
+  await Promise.all(values.map((v) => next(v, 'dim')));
+  assert.equal((await c.get(`${origin}/lamp`)).code, '4.03');
+  assert.equal((await c.get('coap://localhost/x')).code, '4.03', 'also by name');
+  assert.equal((await a.get('coap://127.0.0.1:9/x')).code, '4.03', 'permit says no');
+  assert.equal((await a.get('/x')).code, '4.04');
+  assert.equal((await a.get('http://127.0.0.1/x')).code, '5.05');
+  await assert.rejects(serveProxy({ host: '0.0.0.0', port: 0 }), /insecure/);
+});
+
+test('a reverse proxy', async (t) => {
+  const use = closer(t);
+  const { app } = lamp();
+  const server = use(await serveUdp(app, { port: 0 }));
+  const reverse = (r) => (r.segments[0] === 'lamp' ? `coap://127.0.0.1:${server.port}` : undefined);
+  const proxy = use(await serveProxy({ port: 0, reverse }));
+  const client = use(await connect(`coap://127.0.0.1:${proxy.port}`));
+  assert.equal(Buffer.from((await client.get('/lamp')).payload).toString(), 'off');
+  assert.equal((await client.get('/who')).code, '4.04');
+});
+
+test('DNS over CoAP to a DNS server over UDP that also gets false answers', async (t) => {
+  const use = closer(t);
+  const upstream = use(createSocket('udp4'));
+  const ids = new Set();
+  await new Promise((done) => upstream.bind(0, '127.0.0.1', done));
+  upstream.on('message', (q, from) => {
+    ids.add(q.readUInt16BE(0));
+    const answer = Buffer.concat([q, Buffer.from('c00c001c00010000012c0010000102030405060708090a0b0c0d0e0f', 'hex')]);
+    answer.set([0x81, 0x80], 2);
+    answer[7] = 1;
+    const wrong = Buffer.from(answer);
+    wrong[0] ^= 1;
+    wrong[wrong.length - 1] = 0xff;
+    upstream.send(wrong, from.port, from.address);
+    upstream.send(answer, from.port, from.address);
+  });
+  const app = new CoapApp();
+  app.route('FETCH', '/', dns.handler(dns.udpResolver('127.0.0.1', upstream.address().port, 1000)));
+  const server = use(await serveUdp(app, { port: 0 }));
+  const client = use(await connect(`coap://127.0.0.1:${server.port}`));
+  const [one, two] = [await dns.ask(client, dns.query('example.org')), await dns.ask(client, dns.query('example.net'))];
+  assert.equal(one.at(-1), 15);
+  assert.equal(two.at(-1), 15);
+  assert.equal(ids.size, 2, 'a new random ID each time');
+});
+
+test('an error of the network does not stop the client', async (t) => {
+  const use = closer(t);
+  const socket = createSocket('udp4');
+  await new Promise((done) => socket.bind(0, '127.0.0.1', done));
+  const { port } = socket.address();
+  socket.close();
+  await sleep(20);
+  const client = use(await connect(`coap://127.0.0.1:${port}`));
+  const answer = client.get('/lamp');
+  await sleep(300);
+  use(await serveUdp(lamp().app, { port }));
+  assert.equal((await answer).code, '2.05', 'the repetition arrives');
+});

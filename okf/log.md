@@ -15,3 +15,4 @@
 - 2026-12-25T14:52+0530 (claude-code) Branch `claude/coap-tcp` (from PR 23): CoAP over TCP (RFC 8323) for clients and servers, tested with aiocoap and libcoap. PRs 21 and 22 are merged. See `facts/fact-coap-over-tcp-20261225.md`.
 - 2026-12-25T16:10+0530 (claude-code) Branch `claude/rfc-coverage`: proxy with cache, directory, access tokens, DNS over CoAP, new OSCORE keys after a restart, data formats. See `facts/fact-rfc-modules-20261225.md`. Its pull request is open.
 - 2026-12-25T16:55+0530 (claude-code) Demo live on Cloudflare Pages. First real cloud run of the Worker. New comparison page. See `facts/fact-first-cloud-run-20261225.md`.
+- 2026-12-25T18:00+0530 (claude-code) Branch `claude/modules-ts-python`: client and new modules in TypeScript and Python, tested with aiocoap and libcoap. Its pull request is open. See `facts/fact-language-modules-20261225.md`.

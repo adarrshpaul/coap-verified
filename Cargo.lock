@@ -290,7 +290,15 @@ name = "coap-verified-python"
 version = "0.2.0"
 dependencies = [
  "coap-verified",
+ "coap-verified-shared",
  "pyo3",
+]
+
+[[package]]
+name = "coap-verified-shared"
+version = "0.2.0"
+dependencies = [
+ "coap-verified",
 ]
 
 [[package]]
@@ -298,6 +306,7 @@ name = "coap-verified-wasm"
 version = "0.2.0"
 dependencies = [
  "coap-verified",
+ "coap-verified-shared",
  "js-sys",
  "wasm-bindgen",
 ]

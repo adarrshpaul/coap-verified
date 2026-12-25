@@ -4,7 +4,6 @@ Needs aiocoap and `cargo build --example dns`.
 """
 
 import asyncio
-import pathlib
 import socket
 import struct
 import subprocess
@@ -12,7 +11,9 @@ import subprocess
 import aiocoap
 from aiocoap import Code
 
-OURS = pathlib.Path(__file__).resolve().parents[2] / "target/debug/examples/dns"
+from programs import ours
+
+OURS = ours("dns")
 QUERY = bytes.fromhex("0000010000010000000000000765 78616d706c65036f7267 00001c0001")
 checks = 0
 
@@ -52,8 +53,8 @@ async def main():
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
-    ours = subprocess.Popen([OURS, f"127.0.0.1:{port}", upstream], stdout=subprocess.PIPE)
-    ours.stdout.readline()
+    mine = subprocess.Popen([*OURS, f"127.0.0.1:{port}", upstream], stdout=subprocess.PIPE)
+    mine.stdout.readline()
     ctx = await aiocoap.Context.create_client_context()
 
     async def ask(payload, code=Code.FETCH, **options):
@@ -78,8 +79,8 @@ async def main():
         r = await ask(QUERY[:9])
         check("half a question is refused", r.code == Code.BAD_REQUEST, r)
     finally:
-        ours.terminate()
-        ours.wait()
+        mine.terminate()
+        mine.wait()
         await ctx.shutdown()
         transport.close()
     print(f"{checks} checks passed")

@@ -1,12 +1,15 @@
 import * as core from '#wasm';
-import type { CoapApp, RawRequest } from './app.js';
+import type { CoapApp, CoapResponse, Observed, RawRequest, Sender } from './app.js';
 import { parseCode } from './message.js';
 
 interface Datagram {
   peer: string;
   bytes: Uint8Array;
 }
-type Numbered = RawRequest & { id: number };
+type Numbered = RawRequest & { id: number; peer: string };
+
+/** The sender of a datagram, from the text that the server uses for it. */
+export type ToSender = (peer: string) => Sender;
 
 /** The rules of a CoAP server, without a socket. */
 export class Engine {
@@ -14,6 +17,8 @@ export class Engine {
   readonly #send: (peer: string, bytes: Uint8Array) => void;
   readonly #endpoint: core.UdpEndpoint;
   #timer: ReturnType<typeof setTimeout> | undefined;
+  readonly #from: ToSender | undefined;
+  readonly #leave: () => void;
   #closed = false;
   readonly #running = new Set<Promise<void>>();
   /** Requests so far, without repetitions. */
@@ -23,12 +28,33 @@ export class Engine {
     app: CoapApp,
     send: (peer: string, bytes: Uint8Array) => void,
     options: { maxBody?: number | undefined; verifyAddresses?: boolean | undefined },
+    /** Without it, the app cannot send notifications by itself. */
+    from?: ToSender,
   ) {
     const { maxBody = 1024 * 1024, verifyAddresses = true } = options;
     const secret = crypto.getRandomValues(new Uint8Array(16));
     this.#app = app;
     this.#send = send;
     this.#endpoint = new core.UdpEndpoint(secret, app.recognize, maxBody, verifyAddresses);
+    this.#from = from;
+    this.#leave = app.attach({
+      observers: () => this.#observers(),
+      send: (to, r) => {
+        if (this.#closed) return;
+        this.#notify((to.raw as Numbered).id, r);
+        this.#schedule();
+      },
+    });
+  }
+
+  #observers(): Observed[] {
+    const from = this.#from;
+    if (this.#closed || !from) return [];
+    return (this.#endpoint.observers() as Numbered[]).map((raw) => ({ raw, from: from(raw.peer) }));
+  }
+
+  #notify(id: number, r: CoapResponse): void {
+    this.#sendOne(this.#endpoint.notify(id, parseCode(r.code), r.options, r.payload, now()));
   }
 
   /** One datagram. An empty one is legal in UDP, and has no meaning in CoAP. */
@@ -41,7 +67,7 @@ export class Engine {
     if (event.kind === 'reply') this.#send(peer, event.bytes);
     if (event.kind === 'request') {
       this.requests++;
-      const work = this.#run(event).catch((error) => console.error('CoAP reply failed', error));
+      const work = this.#run(event, this.#from?.(peer)).catch((error) => console.error('CoAP reply failed', error));
       this.#running.add(work);
       work.finally(() => this.#running.delete(work));
     }
@@ -50,14 +76,11 @@ export class Engine {
 
   async notify(path: string): Promise<void> {
     if (this.#closed) return;
-    const wanted = JSON.stringify(path.split('/').filter(Boolean));
-    const open = this.#endpoint.observers() as Numbered[];
-    const changed = open.filter((raw) => JSON.stringify(raw.path) === wanted);
+    const wanted = path.split('/').filter(Boolean);
     await Promise.all(
-      changed.map(async (raw) => {
-        const r = await this.#app.dispatch(raw, undefined, true);
-        if (this.#closed) return;
-        this.#sendOne(this.#endpoint.notify(raw.id, parseCode(r.code), r.options, r.payload, now()));
+      this.#observers().map(async (to) => {
+        const r = await this.#app.changed(to, wanted);
+        if (r && !this.#closed) this.#notify((to.raw as Numbered).id, r);
       }),
     );
     this.#schedule();
@@ -71,13 +94,14 @@ export class Engine {
   close(): boolean {
     if (this.#closed) return false;
     this.#closed = true;
+    this.#leave();
     clearTimeout(this.#timer);
     this.#endpoint.free();
     return true;
   }
 
-  async #run(raw: Numbered): Promise<void> {
-    const r = await this.#app.dispatch(raw, undefined, true);
+  async #run(raw: Numbered, from?: Sender): Promise<void> {
+    const r = await this.#app.dispatch(raw, undefined, true, undefined, from);
     if (this.#closed) return;
     this.#sendOne(this.#endpoint.complete(raw.id, parseCode(r.code), r.options, r.payload, now()));
     this.#schedule();
@@ -100,4 +124,5 @@ export class Engine {
   }
 }
 
-const now = () => Math.floor(performance.now());
+/** Milliseconds of a clock that never goes back. */
+export const now = () => Math.floor(performance.now());

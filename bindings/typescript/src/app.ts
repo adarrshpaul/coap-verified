@@ -1,4 +1,5 @@
 import * as core from '#wasm';
+import { ContentError } from './values.js';
 import { ContentFormat, parseCode, uint, type Method, type Option } from './message.js';
 
 const METHODS = ['', 'GET', 'POST', 'PUT', 'DELETE', 'FETCH', 'PATCH', 'IPATCH'] as const;
@@ -17,6 +18,26 @@ export interface RawRequest {
   options: Option[];
   payload: Uint8Array;
   token?: Uint8Array;
+}
+
+/** The address that a datagram came from. */
+export interface Sender {
+  /** With the zone, if it is link-local: `fe80::1%en0`. */
+  address: string;
+  port: number;
+}
+
+/** An open observation. */
+export interface Observed {
+  raw: RawRequest;
+  from: Sender;
+  identity?: string;
+}
+
+/** What a server can do for an app that sends notifications by itself. */
+export interface Host {
+  observers(): Observed[];
+  send(to: Observed, response: CoapResponse): void;
 }
 
 type Decision =
@@ -98,6 +119,14 @@ export class CoapResponse {
     if (init.contentFormat !== undefined) {
       this.options.push([CONTENT_FORMAT, uint(init.contentFormat)]);
     }
+  }
+
+  text(): string {
+    return new TextDecoder().decode(this.payload);
+  }
+
+  json(): unknown {
+    return JSON.parse(this.text());
   }
 }
 
@@ -214,6 +243,8 @@ export class CoapApp {
   readonly #authorize: CoapAppOptions['authorize'];
   readonly #discovery: boolean;
   readonly #routes: Route[] = [];
+  /** The servers that this app has now. */
+  protected readonly hosts = new Set<Host>();
 
   constructor(options: CoapAppOptions = {}) {
     if (options.token === '') throw new TypeError('token is empty');
@@ -266,7 +297,13 @@ export class CoapApp {
   }
 
   /** Runs the handler for a request that the Rust core accepted. */
-  async dispatch(raw: RawRequest, identity?: string, canObserve = false, id?: string): Promise<CoapResponse> {
+  async dispatch(
+    raw: RawRequest,
+    identity?: string,
+    canObserve = false,
+    id?: string,
+    _from?: Sender,
+  ): Promise<CoapResponse> {
     const method = METHODS[raw.method] as Method;
     if (this.#authorize) {
       try {
@@ -289,6 +326,7 @@ export class CoapApp {
         const observe = canObserve && route.attributes.obs === true && r.code.startsWith('2');
         return observe ? new CoapResponse(r.payload, { code: r.code, options: [...r.options, [OBSERVE, uint(0)]] }) : r;
       } catch (error) {
+        if (error instanceof ContentError) return new CoapResponse(error.message, { code: error.code });
         console.error(`handler for ${method} /${raw.path.join('/')} failed`, error);
         return new CoapResponse(null, { code: '5.00' });
       }
@@ -297,6 +335,18 @@ export class CoapApp {
       return method === 'GET' ? this.#links() : new CoapResponse(null, { code: '4.05' });
     }
     return new CoapResponse(null, { code: found ? '4.05' : '4.04' });
+  }
+
+  /** A server starts to use this app. Returns the function that ends it. */
+  attach(host: Host): () => void {
+    this.hosts.add(host);
+    return () => void this.hosts.delete(host);
+  }
+
+  /** The new state for an observer, if it observes `path`. */
+  async changed({ raw, identity, from }: Observed, path: string[]): Promise<CoapResponse | undefined> {
+    const same = raw.path.length === path.length && raw.path.every((s, i) => s === path[i]);
+    return same ? this.dispatch(raw, identity, true, undefined, from) : undefined;
   }
 
   async #answer(message: Uint8Array, mode: number, identity?: string): Promise<Uint8Array | 'close' | undefined> {
