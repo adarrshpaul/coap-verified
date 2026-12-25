@@ -60,9 +60,9 @@ pub enum Incoming {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Transport {
+pub(crate) enum Transport {
     Datagram { msg_type: Type, mid: u16 },
-    WebSocket,
+    Stream,
 }
 
 /// The parts of a request that are necessary to write its response.
@@ -194,7 +194,7 @@ impl Request {
     pub fn to_message(&self) -> Message {
         let (msg_type, mid) = match self.context.transport {
             Transport::Datagram { msg_type, mid } => (msg_type, mid),
-            Transport::WebSocket => (Type::Confirmable, 0),
+            Transport::Stream => (Type::Confirmable, 0),
         };
         Message {
             msg_type,
@@ -216,7 +216,7 @@ impl Request {
 }
 
 impl ReplyContext {
-    fn new(transport: Transport, token: &[u8]) -> Self {
+    pub(crate) fn new(transport: Transport, token: &[u8]) -> Self {
         Self {
             transport,
             token: token.to_vec(),
@@ -305,7 +305,7 @@ impl ReplyContext {
     }
 
     fn write(&self, r: &Response, msg_type: Type, mid: u16) -> ParseResult<Vec<u8>> {
-        if self.transport == Transport::WebSocket {
+        if self.transport == Transport::Stream {
             return ws_message(r.code, &self.token, &r.options, &r.payload);
         }
         let mut m = Message::new(msg_type, r.code, mid).token(&self.token);
@@ -316,7 +316,7 @@ impl ReplyContext {
 
     /// The code after the checks of the handler's answer. No-Response applies to this one: a
     /// client that wants only errors must see a 4.06.
-    fn final_code(&self, r: &Response) -> Code {
+    pub(crate) fn final_code(&self, r: &Response) -> Code {
         if !r.code.is_response() || Code::new(r.code.class, r.code.detail).is_none() {
             return Code::INTERNAL_SERVER_ERROR;
         }
@@ -471,7 +471,7 @@ pub fn accept_ws(frame: &[u8], policy: &Policy) -> Incoming {
         c if !c.is_request() => return Incoming::Ignore,
         _ => {}
     }
-    let context = ReplyContext::new(Transport::WebSocket, p.token);
+    let context = ReplyContext::new(Transport::Stream, p.token);
     let options = collect(p.options());
     match check_request(p.code, options, p.payload, context, policy).and_then(without_state) {
         Ok(request) => Incoming::Request(request),

@@ -12,6 +12,7 @@
 //! | [`Message`], [`server`] | `alloc` | stateless handlers (HTTP functions, WebSockets) |
 //! | [`endpoint`] | `alloc` | UDP servers: deduplication, retransmission, block-wise bodies, Observe |
 //! | [`client`] | `alloc` | clients: retransmission, block-wise bodies, Observe |
+//! | [`connection`] | `alloc` | CoAP over TCP and TLS, client and server (RFC 8323) |
 //! | [`qblock`] | `alloc` | fast block-wise transfers for networks that lose packets (RFC 9177) |
 //! | [`proxy`] | `alloc` | loop protection for proxies (RFC 8768) |
 //! | `oscore` | feature `oscore` | end-to-end encryption (RFC 8613) |
@@ -56,6 +57,8 @@ pub mod stream;
 
 #[cfg(feature = "alloc")]
 pub mod client;
+#[cfg(feature = "alloc")]
+pub mod connection;
 #[cfg(feature = "edhoc")]
 pub mod edhoc;
 #[cfg(feature = "alloc")]
