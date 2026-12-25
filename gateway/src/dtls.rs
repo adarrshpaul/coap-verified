@@ -22,6 +22,7 @@ use openssl::ssl::{
 
 use crate::cid::{self, Cid, Link};
 use crate::config::{is_identity, Certificates, Devices};
+use crate::handover::{Moving, Records, ALERT, DATA};
 use crate::net::Route;
 
 /// Safe for IPv6 paths, which have at least 1280 bytes.
@@ -66,6 +67,7 @@ impl Write for Pipe {
 
 struct Handshake {
     tls: SslStream<Pipe>,
+    written: Option<(u64, u64)>,
     started: Instant,
 }
 
@@ -91,6 +93,7 @@ impl Handshake {
         if datagrams.is_empty() {
             return datagrams;
         }
+        self.written = cid::last_written(&datagrams).or(self.written);
         let link = self.link(info);
         change(link.as_ref(), datagrams)
     }
@@ -103,8 +106,18 @@ fn change(link: Option<&Link>, datagrams: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
     }
 }
 
+enum Layer {
+    OpenSsl(SslStream<Pipe>),
+    /// The session came from a different gateway, see `handover.rs`.
+    Moved(Records),
+}
+
 struct Session {
-    tls: SslStream<Pipe>,
+    layer: Layer,
+    /// Number and nonce of the last record from OpenSSL.
+    written: Option<(u64, u64)>,
+    /// The highest number of a correct record, also if it had no message.
+    seen: u64,
     address: Route,
     /// The device has received something at `address`.
     proven: bool,
@@ -120,8 +133,64 @@ struct Session {
 
 impl Session {
     fn output(&mut self) -> Vec<Vec<u8>> {
-        let datagrams = std::mem::take(&mut self.tls.get_mut().output);
+        let Layer::OpenSsl(tls) = &mut self.layer else {
+            return Vec::new();
+        };
+        let datagrams = std::mem::take(&mut tls.get_mut().output);
+        self.written = cid::last_written(&datagrams).or(self.written);
         change(self.link.as_ref().map(|l| &l.1), datagrams)
+    }
+
+    /// `None`: the session ended.
+    fn write(&mut self, message: &[u8]) -> Option<Vec<Vec<u8>>> {
+        match (&mut self.layer, &self.link) {
+            (Layer::OpenSsl(tls), _) => {
+                tls.ssl_write(message).ok()?;
+                Some(self.output())
+            }
+            (Layer::Moved(r), Some((_, link))) => Some(vec![r.write(link, DATA, message)?]),
+            (Layer::Moved(_), None) => None,
+        }
+    }
+
+    /// Tells the device that the session ends.
+    fn shutdown(&mut self) -> Vec<Vec<u8>> {
+        match (&mut self.layer, &self.link) {
+            (Layer::OpenSsl(tls), _) => {
+                let _ = tls.shutdown();
+                self.output()
+            }
+            (Layer::Moved(r), Some((_, link))) => {
+                r.write(link, ALERT, &[1, 0]).into_iter().collect()
+            }
+            (Layer::Moved(_), None) => Vec::new(),
+        }
+    }
+
+    /// Everything that a different gateway needs. This session must not write after this.
+    fn into_moving(self) -> Option<Moving> {
+        // Before the first message, the device can still ask for the end of the handshake.
+        if self.newest == 0 {
+            return None;
+        }
+        let (next, seen) = match &self.layer {
+            Layer::OpenSsl(_) => {
+                let (number, nonce) = self.written?;
+                ((number + 1, nonce.wrapping_add(1)), self.seen)
+            }
+            Layer::Moved(r) => r.counters(),
+        };
+        let (cid, link) = self.link?;
+        Some(Moving {
+            cid,
+            link,
+            next,
+            seen,
+            address: self.address,
+            proven: self.proven,
+            identity: self.identity,
+            key: self.key.map(|k| openssl::sha::sha256(&k)),
+        })
     }
 }
 
@@ -408,8 +477,14 @@ impl Dtls {
             }
             match self.connection(peer) {
                 Ok(tls) => {
-                    self.handshakes
-                        .insert(peer, Handshake { tls, started: now });
+                    self.handshakes.insert(
+                        peer,
+                        Handshake {
+                            tls,
+                            written: None,
+                            started: now,
+                        },
+                    );
                 }
                 Err(_) => {
                     out.handshake_failed = true;
@@ -495,7 +570,9 @@ impl Dtls {
             self.by_cid.insert(*cid, id);
         }
         let session = Session {
-            tls: h.tls,
+            layer: Layer::OpenSsl(h.tls),
+            written: h.written,
+            seen: 0,
             address: peer,
             proven: true,
             link,
@@ -538,33 +615,55 @@ impl Dtls {
             return out;
         };
         let mut newest = 0;
-        match &s.link {
-            Some((_, link)) => {
+        let mut open = true;
+        match (&mut s.layer, &s.link) {
+            (Layer::OpenSsl(tls), link) => {
+                match link {
+                    Some((_, link)) => {
+                        for r in cid::records(datagram, cid::LEN) {
+                            if let Some(changed) = link.incoming(r) {
+                                newest = newest.max(cid::number(r));
+                                tls.get_mut().input.push_back(changed);
+                            }
+                        }
+                    }
+                    None if datagram.is_empty() => {}
+                    None => tls.get_mut().input.push_back(datagram.to_vec()),
+                }
+                let mut buf = [0; 16 * 1024];
+                open = loop {
+                    match tls.ssl_read(&mut buf) {
+                        Ok(len) => out.messages.push((id, buf[..len].to_vec())),
+                        Err(e) => break e.code() == ErrorCode::WANT_READ,
+                    }
+                };
+            }
+            (Layer::Moved(records), Some((_, link))) => {
                 for r in cid::records(datagram, cid::LEN) {
-                    if let Some(changed) = link.incoming(r) {
-                        newest = newest.max(cid::number(r));
-                        s.tls.get_mut().input.push_back(changed);
+                    let number = cid::number(r);
+                    match link.read(r) {
+                        Some(_) if !records.is_new(number) => {}
+                        Some((DATA, _, text)) => {
+                            newest = newest.max(number);
+                            out.messages.push((id, text));
+                        }
+                        // A warning other than "close" means nothing here.
+                        Some((ALERT, _, text)) if matches!(text[..], [2, _] | [_, 0]) => {
+                            open = false;
+                            break;
+                        }
+                        _ => {}
                     }
                 }
             }
-            None if datagram.is_empty() => {}
-            None => s.tls.get_mut().input.push_back(datagram.to_vec()),
+            (Layer::Moved(_), None) => {}
         }
-        let mut buf = [0; 16 * 1024];
-        let open = loop {
-            match s.tls.ssl_read(&mut buf) {
-                Ok(len) => {
-                    // Only data that passed the integrity check keeps a session alive.
-                    s.last_used = now;
-                    out.messages.push((id, buf[..len].to_vec()));
-                }
-                Err(e) => break e.code() == ErrorCode::WANT_READ,
-            }
-        };
-        if !open {
-            let _ = s.tls.shutdown();
+        s.seen = s.seen.max(newest);
+        if !out.messages.is_empty() {
+            // Only data that passed the integrity check keeps a session alive.
+            s.last_used = now;
         }
-        out.datagrams = s.output();
+        out.datagrams = if open { s.output() } else { s.shutdown() };
         // RFC 9146 section 6: only a record that is new and correct can change the address.
         if newest > s.newest && !out.messages.is_empty() {
             s.newest = newest;
@@ -608,12 +707,12 @@ impl Dtls {
         let Some(s) = self.sessions.get_mut(&id) else {
             return Vec::new();
         };
-        if s.tls.ssl_write(message).is_err() {
+        let to = s.address;
+        let Some(records) = s.write(message) else {
             self.remove(id);
             return Vec::new();
-        }
-        let to = s.address;
-        s.output().into_iter().map(|d| (to, d)).collect()
+        };
+        records.into_iter().map(|d| (to, d)).collect()
     }
 
     /// Ends old sessions and repeats lost handshake messages. Call it each second.
@@ -631,13 +730,85 @@ impl Dtls {
         out
     }
 
+    pub fn all_movable(&self) -> bool {
+        let mut all = self.sessions.values();
+        all.all(|s| s.link.is_some() && s.newest > 0)
+    }
+
+    /// Removes all sessions that can move to a different gateway. This server cannot use them again.
+    pub fn take_movable(&mut self) -> Vec<(SessionId, Moving)> {
+        let movable = self
+            .sessions
+            .iter()
+            .filter(|(_, s)| s.link.is_some() && s.newest > 0);
+        let ids: Vec<_> = movable.map(|(id, _)| *id).collect();
+        let mut out = Vec::new();
+        for id in ids {
+            let Some(s) = self.sessions.remove(&id) else {
+                continue;
+            };
+            if self.by_address.get(&s.address) == Some(&id) {
+                self.by_address.remove(&s.address);
+            }
+            if let Some((cid, _)) = &s.link {
+                self.by_cid.remove(cid);
+            }
+            out.extend(s.into_moving().map(|m| (id, m)));
+        }
+        out
+    }
+
+    /// Continues a session of a different gateway. The caller makes sure that this happens one time
+    /// for each session. `None`: the device is not permitted here, or there is no space.
+    pub fn adopt(&mut self, m: Moving, now: Instant) -> Option<SessionId> {
+        let full = self.sessions.len() >= self.max_sessions;
+        if full || self.by_cid.contains_key(&m.cid) || self.revoked.contains(&m.identity) {
+            return None;
+        }
+        let key = match m.key {
+            Some(hash) => {
+                let devices = self.devices.read().ok()?;
+                let key = devices.get(&m.identity)?;
+                if !memcmp::eq(&openssl::sha::sha256(key), &hash) {
+                    return None;
+                }
+                Some(key.clone())
+            }
+            None => None,
+        };
+        let id = SessionId(self.next_id);
+        self.next_id += 1;
+        self.by_cid.insert(m.cid, id);
+        self.by_address.entry(m.address).or_insert(id);
+        let session = Session {
+            layer: Layer::Moved(Records::new(m.next, m.seen)),
+            written: None,
+            seen: m.seen,
+            address: m.address,
+            proven: m.proven,
+            link: Some((m.cid, m.link)),
+            newest: m.seen,
+            identity: m.identity,
+            key,
+            last_used: now,
+        };
+        self.sessions.insert(id, session);
+        Some(id)
+    }
+
+    /// The first bytes of the connection IDs that came from other gateways.
+    pub fn adopted(&self) -> HashSet<[u8; 3]> {
+        let own = |p: &[u8; 3]| p[..] == self.cid_prefix[..];
+        let all = self.by_cid.keys().map(|c| [c[0], c[1], c[2]]);
+        all.filter(|p| !own(p)).collect()
+    }
+
     /// Tells every device that the server stops.
     pub fn close(&mut self) -> Vec<(Route, Vec<u8>)> {
         let mut out = Vec::new();
         for (_, mut s) in self.sessions.drain() {
-            let _ = s.tls.shutdown();
             let to = s.address;
-            out.extend(s.output().into_iter().map(|d| (to, d)));
+            out.extend(s.shutdown().into_iter().map(|d| (to, d)));
         }
         self.by_address.clear();
         self.by_cid.clear();

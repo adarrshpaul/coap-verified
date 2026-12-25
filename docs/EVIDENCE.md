@@ -15,14 +15,16 @@ still open.
 | Eclipse Californium, the Java reference | Does our server pass the ETSI plugtests? | 46 of 46 | `python tests/interop/etsi.py` |
 | lakers, Mbed TLS, aiocoap and libcoap | Do other implementations work with ours? | 12 server setups; DTLS 23 checks, Connection IDs 18, OSCORE and client 15, EDHOC 13, Q-Block 12, groups 11 | [`tests/interop`](../tests/interop) |
 | The heap itself | Can an attacker fill the memory? | At most 25 MiB in 8 attacks, each in 2 modes | `cargo test --release --test memory_limits -- --nocapture` |
-| Mutation testing | If someone breaks the code, do the tests see it? | First run on the server, client and parser: 999 of 1,401 changes caught, 92 missed, 13 did not end, 297 did not compile. We then added tests. Run on all modules, commit `12258ae`, 11 of 12 parts (one stopped): 1,407 changes that compile, 1,192 noticed (85%, with 20 tests that did not end), 215 missed, most in Q-Block, the server limits, EDHOC and groups. The programs in `tests/interop` do not count in this run. For example, only the test with aiocoap protects the signature of a group message. We added tests for Q-Block, EDHOC and groups after it | [`mutation.yml`](../.github/workflows/mutation.yml) |
+| Mutation testing | If someone breaks the code, do the tests see it? | First run on the server, client and parser: 999 of 1,401 changes caught, 92 missed, 13 did not end, 297 did not compile. We then added tests. Run on all modules, commit `12258ae`, 11 of 12 parts (one stopped): 1,407 changes that compile, 1,192 noticed (85%, with 20 tests that did not end), 215 missed, most in Q-Block, the server limits, EDHOC and groups. The programs in `tests/interop` do not count in this run. For example, only the test with aiocoap protects the signature of a group message. Then we added tests and tried the missed changes again. Our script cannot repeat 29 of them. Of the other 186, the tests noticed 156 and missed 30. We read those 30: about half cannot change what the code does | [`mutation.yml`](../.github/workflows/mutation.yml) |
 | A second, simple server | Does our server do the same as a slow server of about 200 lines that only follows the rules? | 100,000 random conversations with 4.4 million requests: no difference. A run of 400,000 before the last repairs: no difference | `MODEL_RUNS=100000 cargo test --release --test model` |
 | Our own server without a heap | Do both servers send the same bytes? | 6,000 conversations: no difference, except four that the RFCs permit | `cargo test --test fixed` |
 | Simulated time | What happens in months, with crashes and damaged memory? | 120 days, 20,494 crashes, 94,309 replays: no number used two times, no replay accepted | `cargo test --release --features oscore --test simulation` |
 | Small limits, loss, restarts, new addresses | Does a client ever get a wrong body? | 300,000 random networks: no | `SCENARIO_RUNS=300000 cargo test --release --test scenarios` |
 | Simulated cluster | Does a command run two times if servers pause, crash and wake up again? | 400 clusters of 4 servers, 360,825 commands: no command ran two times and no number was used two times. 80,157 times the device got no clear answer. A store without compare-and-swap fails this test | `CLUSTER_RUNS=400 cargo test --release --features oscore --test cluster` |
-| Three real gateways behind a load balancer that ignores affinity | Do sessions, uploads and Observe continue? | All checks pass | `python tests/interop/cluster.py PATH_OF_CID_CLIENT` |
-| Emulators of DynamoDB, Azure Tables and Firestore | Do the stores really compare before they write? | All three pass with the client library of the cloud. An emulator is not the cloud | `node deploy/function/test-stores.mjs aws azure gcp` |
+| Three real gateways behind a load balancer that ignores affinity | Do sessions, uploads and Observe continue? | All checks pass | `python tests/interop/cluster.py PATH_OF_CID_CLIENT balance` |
+| Mbed TLS clients while each gateway is replaced | Do the sessions move, and is an encryption number ever used two times? | 12 sessions with 3 cipher suites, 3 updates: no new handshake and no number two times. Each device asked 40 questions without repeating any, and got no answer to 0 to 2 of them. A real device asks again. With a planted fault, the check fails | `python tests/interop/cluster.py PATH_OF_CID_CLIENT update` |
+| The heap again | Does freed memory hold keys? | No key found. Without the erasing, the test finds six kinds | `cargo test --features group --test key_wipe` |
+| Emulators of DynamoDB, Azure Tables and Firestore | Do the stores really compare before they write? | All three pass with the client library of the cloud. An emulator is not the cloud | `node deploy/function/test-stores.mjs aws azure gcp`, `stores_emulator.py` for Python |
 | Miri, an interpreter for Rust | Is the code right on other processors? | The main tests pass on emulated big-endian (s390x) and 32-bit (i686) processors | the `processors` job in [`ci.yml`](../.github/workflows/ci.yml) |
 | Wireshark | Does its dissector accept our messages? | 68 messages of two full sessions, in CI | `scripts/check_tshark.sh` |
 | RFC 8613 and IANA | Do we give the published bytes and numbers? | Test vectors 4 to 8, and each registry entry | `cargo test --features oscore` |
@@ -86,6 +88,13 @@ except where the table says something else. The faults in the cluster and the st
 | `{:?}` of an EDHOC session showed the secrets from which the OSCORE keys come. | reading |
 | A renamed deployment got an empty table with the old keys, so old commands were valid again. | reading |
 | More than 8 gateways on AWS would not find each other, because Cloud Map shows only 8 addresses. The module now permits 4. | reading, then the AWS documentation |
+
+## Fourth round: the missing parts
+
+| Fault | Found by |
+|---|---|
+| **A block of an old upload could enter the next upload** of the same device, in the new code for uploads across functions. An attacker had to hold the block back. Never released. | reading |
+| With Firestore, a command could get an error instead of its answer if several functions wrote at the same moment: the database says "aborted", and our stores did not try again. The command did not run two times. Never released. | the Firestore emulator in CI |
 
 The big-endian test also found a difference in `coap-lite` 0.13.3, which we use only for comparison: it reads large
 option numbers in the wrong byte order there. We skip that comparison on such processors.

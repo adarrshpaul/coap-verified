@@ -15,23 +15,27 @@ default = ["std"]
 std = ["alloc"]
 alloc = []
 # Object security (RFC 8613). Uses the RustCrypto crates.
-oscore = ["alloc", "dep:aes", "dep:ccm", "dep:hkdf", "dep:sha2"]
+oscore = ["alloc", "dep:aes", "dep:ccm", "dep:hkdf", "dep:sha2", "dep:zeroize"]
 # Key exchange for OSCORE (RFC 9528 and RFC 9668).
 edhoc = ["oscore", "dep:p256"]
 # Encryption for groups (RFC 10021).
 group = ["edhoc", "p256/ecdsa"]
 
 [dependencies]
-aes = { version = "0.8", default-features = false, features = ["zeroize"], optional = true }
-ccm = { version = "0.5", default-features = false, features = ["alloc"], optional = true }
-hkdf = { version = "0.12", default-features = false, optional = true }
+aes = { version = "0.9.1", default-features = false, features = ["zeroize"], optional = true }
+ccm = { version = "0.6", default-features = false, features = ["alloc"], optional = true }
+hkdf = { version = "0.13", default-features = false, optional = true }
 p256 = { version = "0.14", default-features = false, features = ["ecdh"], optional = true }
-sha2 = { version = "0.10", default-features = false, optional = true }
+sha2 = { version = "0.11", default-features = false, optional = true }
+zeroize = { version = "1.8", default-features = false, features = ["alloc"], optional = true }
 
 [dev-dependencies]
 proptest = "1.4"
 hex-literal = "1.1"
 coap-lite = "0.13"
+hkdf = "0.13"
+p256 = { version = "0.14", default-features = false, features = ["ecdh"] }
+sha2 = "0.11"
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
@@ -54,5 +58,10 @@ name = "group"
 required-features = ["group"]
 
 # Full debug data for each test program took several GB. Line numbers are enough.
+# macOS does not load the Python library after Rust 1.97 strips it: "mis-aligned LINKEDIT".
+[profile.python]
+inherits = "release"
+strip = "none"
+
 [profile.dev]
 debug = "line-tables-only"

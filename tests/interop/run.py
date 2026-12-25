@@ -21,10 +21,10 @@ def free_port(kind):
 
 
 UDP = {n: free_port(socket.SOCK_DGRAM) for n in ("rust", "fixed", "python", "node", "gw_py", "gw_node", "gw_cf", "gw_dev", "cf_udp", "cf_tight", "cf_dev")}
-TCP = {n: free_port(socket.SOCK_STREAM) for n in ("python", "node", "cf", "ws", "cf_udp", "cf_tight", "cf_dev")}
+TCP = {n: free_port(socket.SOCK_STREAM) for n in ("python", "node", "cf", "ws", "cf_udp", "cf_tight", "cf_dev", "queue")}
 IDLE = 2
 # New keys for each run: the local Durable Objects keep their data on the disk.
-DEVICES = json.dumps({name: secrets.token_hex(16) for name in ("door1", "lamp1", "door2", "lamp2")})
+DEVICES = json.dumps({name: secrets.token_hex(16) for name in ("door1", "lamp1", "door2", "lamp2", "push")})
 
 
 def gateway(udp, tcp):
@@ -66,6 +66,7 @@ SERVERS = [
     udp_worker("cf_udp"),
     udp_worker("cf_tight", f"idle_timeout_ms = {IDLE * 1000}\nmax_pending_bytes = 8192\n"),
     udp_worker("cf_dev", f"idle_timeout_ms = {IDLE * 1000}\n", "devices", "--var", f"DEVICES:{DEVICES}", "--var", "COAP_TOKEN:interop"),
+    wrangler("queue", "-c", "../../tests/interop/wrangler.queue.toml"),
     gateway("gw_py", "python"),
     gateway("gw_node", "node"),
     gateway("gw_cf", "cf"),
@@ -109,6 +110,9 @@ def main():
         for name, port, n in (("Workers runtime", "cf_dev", "1"), ("gateway to Workers runtime", "gw_dev", "2")):
             keys = json.dumps({k: v for k, v in json.loads(DEVICES).items() if k.endswith(n)})
             commands[f"{name}, one object for each device"] = ["node", folder / "worker_devices.mjs", str(UDP[port]), keys]
+        push = [str(TCP["cf_dev"]), "push", json.loads(DEVICES)["push"], "interop"]
+        commands["Workers runtime, push over a WebSocket"] = ["node", folder / "worker_sockets.mjs", *push]
+        commands["Workers runtime, a queue joins measurements"] = ["node", folder / "queue.mjs", str(TCP["queue"])]
         checks = {
             name: subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
             for name, command in commands.items()

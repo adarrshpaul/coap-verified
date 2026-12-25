@@ -417,3 +417,151 @@ fn forwarded_requests_keep_their_options() {
     let numbers: Vec<u16> = r.to_message().options.iter().map(|(n, _)| *n).collect();
     assert_eq!(numbers, [N::URI_PATH, N::URI_PATH, N::URI_QUERY, N::ACCEPT]);
 }
+
+fn sent(c: &mut Client) -> Message {
+    Message::parse(&c.transmit().expect("a message")).unwrap()
+}
+
+fn reply(to: &Message, code: Code) -> Message {
+    let mut m = Message::new(Type::Acknowledgement, code, to.message_id.0);
+    m.token.clone_from(&to.token);
+    m
+}
+
+fn give(c: &mut Client, m: &Message, now: u64) {
+    c.receive(&m.to_vec().unwrap(), now);
+}
+
+/// A server that always asks for a proof must not keep the client busy for ever.
+#[test]
+fn a_client_proves_its_address_a_limited_number_of_times() {
+    for code in [Code::UNAUTHORIZED, Code::CONTENT] {
+        let mut c = Client::new(5, 1000);
+        c.send(con(Code::GET, 0, "x"), 0);
+        let mut messages = 0;
+        while let Some(b) = c.transmit() {
+            messages += 1;
+            assert!(messages < 20, "endless");
+            let m = reply(&Message::parse(&b).unwrap(), code);
+            // Block 0 of more blocks: the client asks again from the start with its proof.
+            let m = m.option(N::ECHO, &[messages]).option(N::BLOCK2, &[8]);
+            give(&mut c, &m.payload(&[1; 16]), 0);
+        }
+        assert!((2..10).contains(&messages), "{code:?}: {messages}");
+    }
+}
+
+#[test]
+fn a_client_asks_for_a_block_size_only_if_it_needs_one() {
+    for (size, option) in [(1024, None), (512, Some(5)), (16, Some(0))] {
+        let mut c = Client::new(5, 5000).block_size(size);
+        c.send(con(Code::GET, 0, "x"), 0);
+        let expected: Vec<Vec<u8>> = option
+            .into_iter()
+            .map(|n: u8| if n == 0 { vec![] } else { vec![n] })
+            .collect();
+        assert_eq!(find(&sent(&mut c), N::BLOCK2), expected, "{size}");
+    }
+    // In an upload of three blocks, only the last one asks.
+    let mut c = Client::new(5, 5000).block_size(16);
+    c.send(con(Code::PUT, 0, "x").payload(&[1; 40]), 0);
+    for num in 0..3 {
+        let m = sent(&mut c);
+        assert_eq!(find(&m, N::BLOCK2).len(), usize::from(num == 2), "{num}");
+        let block = find(&m, N::BLOCK1)[0].to_vec();
+        give(
+            &mut c,
+            &reply(&m, Code::CONTINUE).option(N::BLOCK1, &block),
+            0,
+        );
+    }
+}
+
+#[test]
+fn a_client_accepts_oscore_only_in_an_answer_to_oscore() {
+    for (asked, option, good) in [
+        (true, N::OSCORE, true),
+        (false, N::OSCORE, false),
+        (true, 65001, false),
+        (false, 65001, false),
+    ] {
+        let mut c = Client::new(5, 1000);
+        let m = con(Code::POST, 0, "x");
+        c.send(if asked { m.option(N::OSCORE, &[9]) } else { m }, 0);
+        let m = reply(&sent(&mut c), Code::CHANGED).option(option, &[]);
+        give(&mut c, &m, 0);
+        let event = c.event().unwrap();
+        assert_eq!(
+            matches!(event, ClientEvent::Response(..)),
+            good,
+            "{asked} {option}"
+        );
+    }
+}
+
+/// An Observe option in an answer means something only if the client asked for it.
+#[test]
+fn an_answer_cannot_start_an_observation() {
+    for option in [None, Some(&[][..]), Some(&[1][..])] {
+        let mut c = Client::new(5, 1000);
+        let m = con(Code::GET, 0, "x").option(N::URI_PORT, &[]);
+        c.send(option.map_or(m.clone(), |v| m.option(N::OBSERVE, v)), 0);
+        let m = reply(&sent(&mut c), Code::CONTENT).option(N::OBSERVE, &[4]);
+        give(&mut c, &m, 0);
+        let Some(ClientEvent::Response(_, r)) = c.event() else {
+            panic!()
+        };
+        let observing = option == Some(&[]);
+        assert_eq!(r.options.iter().any(|(n, _)| *n == N::OBSERVE), observing);
+        assert_eq!(c.next_deadline().is_some(), observing, "{option:?}");
+    }
+}
+
+/// Notifications come with the first token, also after the client got a body in blocks.
+#[test]
+fn a_late_token_of_a_block_does_not_end_an_observation() {
+    let mut c = Client::new(5, 1000);
+    c.send(con(Code::GET, 0, "x").option(N::OBSERVE, &[]), 0);
+    let first = sent(&mut c);
+    let m = reply(&first, Code::CONTENT)
+        .option(N::OBSERVE, &[1])
+        .option(N::BLOCK2, &[8]);
+    give(&mut c, &m.payload(&[1; 16]), 0);
+    let second = sent(&mut c);
+    assert_ne!(first.token, second.token);
+    give(
+        &mut c,
+        &reply(&second, Code::CONTENT)
+            .option(N::BLOCK2, &[0x10])
+            .payload(&[2]),
+        0,
+    );
+    assert!(matches!(c.event(), Some(ClientEvent::Response(..))));
+    let mut m = Message::new(Type::Confirmable, Code::CONTENT, 77).token(&first.token);
+    m = m.option(N::OBSERVE, &[2]).payload(b"new");
+    give(&mut c, &m, 1);
+    assert_eq!(sent(&mut c).msg_type, Type::Acknowledgement);
+    assert!(matches!(c.event(), Some(ClientEvent::Response(_, r)) if r.payload == b"new"));
+}
+
+#[test]
+fn a_client_refuses_a_second_block_option_but_not_a_second_path() {
+    for (option, value, good) in [(N::BLOCK2, &[][..], false), (N::LOCATION_PATH, b"a", true)] {
+        let mut c = Client::new(5, 1000).recognize(&[N::LOCATION_PATH]);
+        c.send(con(Code::GET, 0, "x"), 0);
+        let m = reply(&sent(&mut c), Code::CONTENT)
+            .option(option, value)
+            .option(option, value);
+        give(&mut c, &m, 0);
+        let event = c.event().unwrap();
+        assert_eq!(matches!(event, ClientEvent::Response(..)), good, "{option}");
+    }
+    // An option that can come many times and that is critical: If-Match.
+    let mut c = Client::new(5, 1000).recognize(&[N::IF_MATCH]);
+    c.send(con(Code::GET, 0, "x"), 0);
+    let m = reply(&sent(&mut c), Code::CONTENT)
+        .option(N::IF_MATCH, &[1])
+        .option(N::IF_MATCH, &[2]);
+    give(&mut c, &m, 0);
+    assert!(matches!(c.event(), Some(ClientEvent::Response(..))));
+}

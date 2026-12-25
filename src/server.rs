@@ -174,6 +174,11 @@ impl Request {
             .collect()
     }
 
+    /// The Block1 option: this request is one block of an upload.
+    pub fn block1(&self) -> Option<BlockValue> {
+        self.context.block1
+    }
+
     /// Decoded Uri-Path segments. A segment can contain `/`.
     pub fn path(&self) -> Vec<String> {
         self.strings(N::URI_PATH)
@@ -397,6 +402,12 @@ impl ReplyContext {
         }
         out.option(N::BLOCK2, block.encode(&mut [0; 4]))
     }
+}
+
+/// Writes a response as a WebSocket message (RFC 8323) without its request, for a notification
+/// that a different server sends later.
+pub fn ws_response(token: &[u8], response: &Response) -> ParseResult<Vec<u8>> {
+    ws_message(response.code, token, &response.options, &response.payload)
 }
 
 fn ws_message(

@@ -393,3 +393,131 @@ fn a_reservation_never_goes_back() {
         assert_eq!(sent, expected, "{start}");
     }
 }
+
+fn sent(m: &Message) -> Request {
+    outer(&m.to_vec().unwrap())
+}
+
+fn received(r: &Response) -> Message {
+    let mut m = Message::new(Type::Acknowledgement, r.code, 1);
+    m.options.clone_from(&r.options);
+    m.payload.clone_from(&r.payload);
+    m
+}
+
+/// Each block of an upload can arrive at a different server.
+#[test]
+fn servers_share_the_blocks_of_an_upload() {
+    let mut device = client();
+    let block = |num: u8, more: u8| {
+        Message::new(Type::Confirmable, Code::PUT, num.into())
+            .option(N::URI_PATH, b"firmware")
+            .option(N::BLOCK1, &[num << 4 | more << 3])
+            .payload(&[num; 16])
+    };
+    // Without `accept_blocks`, a block never reaches the handler as if it were the full body.
+    let (m, _) = device.protect_request(&block(0, 1)).unwrap();
+    let claim = server().open_shared(State::default(), &sent(&m), &Policy::default(), 1);
+    assert!(claim.result.is_err());
+
+    let mut stored = claim.save.unwrap();
+    for (num, more) in [(0, 1), (1, 1), (2, 0)] {
+        let mut any = server();
+        any.accept_blocks();
+        let (m, mut mine) = device.protect_request(&block(num, more)).unwrap();
+        let claim = any.open_shared(stored, &sent(&m), &Policy::default(), 1);
+        stored = claim.save.unwrap();
+        let (r, mut binding) = claim.result.unwrap();
+        let b = r.block1().unwrap();
+        assert_eq!((b.num(), b.more()), (num.into(), more == 1));
+        assert_eq!(r.payload, [num; 16]);
+        let code = if more == 1 {
+            Code::CONTINUE
+        } else {
+            Code::CHANGED
+        };
+        let reply = any.seal(&mut binding, &Response::new(code));
+        let m = device
+            .unprotect_response(&mut mine, &received(&reply))
+            .unwrap();
+        assert_eq!(m.code, code);
+        let echoed = m.options.iter().find(|(n, _)| *n == N::BLOCK1).unwrap();
+        assert_eq!(echoed.1, [num << 4 | more << 3]);
+    }
+}
+
+/// Any server can send the next notification, and no number is used two times.
+#[test]
+fn servers_share_an_observation() {
+    let mut device = client();
+    let get = Message::new(Type::Confirmable, Code::GET, 1)
+        .option(N::OBSERVE, &[])
+        .option(N::URI_PATH, b"door");
+    let (m, mut mine) = device.protect_request(&get).unwrap();
+    let mut first = server();
+    let claim = first.open_shared(State::default(), &sent(&m), &Policy::default(), 1);
+    let mut stored = claim.save.unwrap();
+    let (inner, mut binding) = claim.result.unwrap();
+    let piv = binding.piv().to_vec();
+    let state = |text: &[u8]| {
+        Response::new(Code::CONTENT)
+            .option(N::OBSERVE, &[])
+            .payload(text)
+    };
+    let mut replies = vec![first.seal(&mut binding, &state(b"0"))];
+    for text in [b"1", b"2", b"3"] {
+        let mut any = server();
+        let (next, mut binding) = any.claim_notification(stored, &piv, &inner).unwrap();
+        assert_ne!(next, stored);
+        stored = next;
+        replies.push(any.seal(&mut binding, &state(text)));
+        // One claim is one number.
+        let extra = any.seal(&mut binding, &state(b"x"));
+        assert_eq!(extra.code, Code::INTERNAL_SERVER_ERROR);
+    }
+    let numbers: std::collections::BTreeSet<_> = replies
+        .iter()
+        .map(|r| {
+            r.options
+                .iter()
+                .find(|(n, _)| *n == N::OSCORE)
+                .unwrap()
+                .1
+                .clone()
+        })
+        .collect();
+    assert_eq!(numbers.len(), 4);
+    for (n, r) in replies.iter().enumerate() {
+        let m = device.unprotect_response(&mut mine, &received(r)).unwrap();
+        assert_eq!(m.payload, n.to_string().as_bytes());
+    }
+    // An old notification does not count again.
+    let old = device.unprotect_response(&mut mine, &received(&replies[1]));
+    assert_eq!(old, Err(OscoreError::Replay));
+    // The numbers end, they never start again.
+    let used_up = State {
+        sender_sequence: 1 << 40,
+        ..stored
+    };
+    assert!(server().claim_notification(used_up, &piv, &inner).is_none());
+    assert!(server().claim_notification(stored, &[], &inner).is_none());
+}
+
+/// What waits in the store of a cloud is not readable there, and does not move.
+#[test]
+fn stored_data_is_encrypted_and_bound_to_its_place() {
+    use coap_verified::oscore::StoreCipher;
+    let c = StoreCipher::new(&SECRET, &SALT, b"door");
+    let sealed = c.seal(&[9; 13], b"slot 1", b"firmware").unwrap();
+    assert!(!sealed.windows(8).any(|w| w == b"firmware"));
+    assert_eq!(c.open(b"slot 1", &sealed).unwrap(), b"firmware");
+    assert_eq!(c.open(b"slot 2", &sealed), None);
+    let other = StoreCipher::new(&SECRET, &SALT, b"gate");
+    assert_eq!(other.open(b"slot 1", &sealed), None);
+    for i in 0..sealed.len() {
+        let mut bad = sealed.clone();
+        bad[i] ^= 1;
+        assert_eq!(c.open(b"slot 1", &bad), None);
+        assert_eq!(c.open(b"slot 1", &sealed[..i]), None);
+    }
+}

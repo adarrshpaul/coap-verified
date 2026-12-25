@@ -34,11 +34,12 @@ This page is not a certificate. **No independent expert has reviewed this librar
 
 | Attack | Result | Evidence |
 |---|---|---|
-| Blocks of two uploads are mixed into a body that the client never sent, also with DTLS (IETF 2.5) | **Fixed** for our client: it sends a Request-Tag. Other clients must send one too | `blocks_of_two_uploads_never_mix` |
+| Blocks of two uploads are mixed into a body that the client never sent, also with DTLS (IETF 2.5) | **Fixed** for our client: it sends a Request-Tag. Other clients must send one too: a server cannot see that a block was held back | `blocks_of_two_uploads_never_mix` |
 | Parts of two responses are mixed (IETF 2.6) | Holds: the ETag must match | `blocks_of_two_responses_never_mix` |
 | One peer uses all upload space | **Fixed** | `one_peer_cannot_block_the_uploads_of_others` |
 | False addresses use all upload space | **Fixed**: they get half at most | `false_addresses_cannot_take_all_upload_space` |
 | Block size 7, wrong lengths, missing blocks | Holds | `bad_uploads`, `a_skipped_block_does_not_damage_the_body` |
+| An attacker holds back a block and delivers it into the next upload, with `SecureApp` | **Fixed**, also for clients without a Request-Tag: a block with a lower OSCORE number than the start of the upload is refused | `secure-state.test.mjs`, `test_secure.py` |
 
 ## 4. False sender addresses (amplification)
 
@@ -144,7 +145,8 @@ This area is newer than the ten above.
 |---|---|---|
 | A false or old message on the port between gateways | Holds: each has an HMAC and a time, and is refused after 30 seconds. Within that time, a copy only repeats a DTLS record, which DTLS refuses | `gateway/src/cluster.rs`, `cluster.py` |
 | A copied "hello" from another machine, to get the traffic of a gateway | Repaired: it worked for up to 30 seconds. Now only addresses from `COAP_CLUSTER_PEERS` count, and a live gateway cannot change its address. **Open**: a machine in the same network that can send with the address of a listed gateway. Let only the gateways reach this port, as our modules do | `gateway/src/cluster.rs` |
-| Somebody inside the network reads that port | **Open**: the frames are signed, not encrypted. They hold DTLS records, so only addresses and Connection IDs are visible | |
+| Somebody inside the network reads that port | **Open**: the frames are signed, not encrypted. They hold DTLS records, so only addresses and Connection IDs are visible. Sessions that move are encrypted | |
+| A copy of a moved session, to use its encryption numbers two times | Holds: a session is for one gateway, that gateway takes it one time, and the old one stops using it. Whoever has `COAP_CLUSTER_KEY` can read a session, so treat it like the device keys | `gateway/src/handover.rs`, `gateway/src/cluster.rs`, `cluster.py update` watches all numbers |
 | A false key ID or Connection ID, to reach another server or to make many objects | Holds: it is only a hint, the server checks the encryption, and the Worker asks for the device first | `src/route.rs`, `workers-udp.test.mjs` |
 | Two functions get the same command, or use the same encryption number | Holds with a store that compares before it writes | `tests/cluster.rs` |
 | Somebody deletes or restores the records of the OSCORE store | **Open**: old commands become valid again. Give only the function access to the table, make no backups. A renamed deployment gets new keys | [`module.tftest.hcl`](../deploy/aws/tests/module.tftest.hcl), the run "a new table has new keys" |
@@ -154,7 +156,8 @@ This area is newer than the ten above.
 `cargo deny` compares all dependencies with the RustSec list in CI. The first run found
 [RUSTSEC-2026-0387](https://rustsec.org/advisories/RUSTSEC-2026-0387) in the arithmetic below `p256`: its time could depend
 on secret values. EDHOC and Group OSCORE used it. We changed to `p256` 0.14 and did not try to measure an attack.
-**Open:** not all keys are erased from memory after use. The AES and P-256 crates do it, our copies of derived keys do not.
+Our copies of derived keys are erased from the heap after use: `freed_memory_has_no_keys` looks for them in each block of memory
+that the program gives back. **Open:** copies on the stack, and the inner state of the `hkdf` crate, are not erased.
 
 ## Report a fault
 

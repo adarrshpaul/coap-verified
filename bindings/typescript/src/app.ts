@@ -16,6 +16,7 @@ export interface RawRequest {
   query: string[];
   options: Option[];
   payload: Uint8Array;
+  token?: Uint8Array;
 }
 
 type Decision =
@@ -344,15 +345,16 @@ export class CoapApp {
   readonly fetch = async (request: Request, env?: unknown): Promise<Response> => {
     const authorization = request.headers.get('authorization');
     if (request.headers.get('upgrade')?.toLowerCase() === 'websocket') {
-      if (!this.#allowed(authorization, env)) return new Response(null, { status: 401 });
-      return this.#upgrade(request);
+      return this.upgrade(request, this.#allowed(authorization, env));
     }
     const read = async () => new Uint8Array(await request.arrayBuffer());
     const { status, body } = await this.#http(request.method, (name) => request.headers.get(name), read, env);
     return new Response(status === 200 ? (body as BodyInit) : null, { status, headers: BINARY });
   };
 
-  #upgrade(request: Request): Response {
+  /** `allowed`: the caller has the token, or the app needs none. */
+  protected async upgrade(request: Request, allowed: boolean): Promise<Response> {
+    if (!allowed) return new Response(null, { status: 401 });
     const Pair = (globalThis as any).WebSocketPair;
     const protocols = request.headers.get('sec-websocket-protocol')?.split(',') ?? [];
     if (!Pair) return new Response('WebSockets need Cloudflare Workers', { status: 501 });

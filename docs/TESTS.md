@@ -11,8 +11,6 @@
 
 `scripts/check.sh clean` deletes the build output.
 
-`scripts/check.sh clean` deletes the build output.
-
 - **Fuzzing:** libcoap and our parser read the same random bytes. Nine targets, each with and without debug checks. One of
   them gets behind the encryption, where random bytes never come.
 - **Proofs:** Kani checks 7 properties for all inputs of a limited size.
@@ -50,7 +48,10 @@
 | DTLS Connection IDs with Mbed TLS | [`cid.py`](../tests/interop/cid.py) |
 | The 46 ETSI tests of the Eclipse Californium checker | [`etsi.py`](../tests/interop/etsi.py) |
 | Wireshark's dissector reads our messages (CI) | [`check_tshark.sh`](../scripts/check_tshark.sh) |
-
+| Keys in freed memory | [`key_wipe`](../tests/key_wipe.rs) |
+| Gateways that are replaced while devices talk to them | [`cluster.py`](../tests/interop/cluster.py) |
+| Push over a WebSocket, and a queue that joins measurements, in the Workers runtime | [`worker_sockets.mjs`](../tests/interop/worker_sockets.mjs), [`queue.mjs`](../tests/interop/queue.mjs) |
+| TypeScript and Python serve one device from one store | [`test_secure.py`](../bindings/python/tests/test_secure.py) |
 | Packets that other libraries can use too | [`vectors`](../vectors) |
 
 ## Run them

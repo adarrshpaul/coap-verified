@@ -130,6 +130,8 @@ export function firestoreStore(collection: FirestoreCollection): SharedStore {
   const NOT_FOUND = 5;
   const ALREADY_EXISTS = 6;
   const FAILED_PRECONDITION = 9;
+  // Several clients wrote this document at the same time, and this write is not in it.
+  const ABORTED = 10;
   return {
     async load(key) {
       const doc = await collection.doc(key).get();
@@ -143,7 +145,7 @@ export function firestoreStore(collection: FirestoreCollection): SharedStore {
         return true;
       } catch (error) {
         const code = (error as { code?: number }).code;
-        if ([NOT_FOUND, ALREADY_EXISTS, FAILED_PRECONDITION].includes(code ?? 0)) return false;
+        if ([NOT_FOUND, ALREADY_EXISTS, FAILED_PRECONDITION, ABORTED].includes(code ?? 0)) return false;
         throw error;
       }
     },

@@ -22,6 +22,7 @@ mod cid;
 mod cluster;
 mod config;
 mod dtls;
+mod handover;
 mod metrics;
 mod net;
 mod target;
@@ -42,6 +43,7 @@ use tokio::sync::mpsc;
 use cluster::{Addresses, Cluster, Frame};
 use config::{fail, parse_devices, parse_revoked, DeviceSource, Devices, Settings};
 use dtls::{Dtls, SessionId};
+use handover::Moving;
 use metrics::Metrics;
 use net::{Route, UdpSocket};
 use target::Targets;
@@ -84,6 +86,9 @@ impl RateLimit {
 /// Time to repeat the last response one time if it was lost (RFC 7252 ACK_TIMEOUT * 1.5).
 const LINGER: Duration = Duration::from_secs(3);
 
+/// How long a gateway that stops sends the datagrams of its devices to the next one.
+const HAND_OVER: Duration = Duration::from_secs(3);
+
 /// The other gateways behind the same load balancer.
 struct Neighbours {
     socket: UdpSocket,
@@ -92,6 +97,13 @@ struct Neighbours {
 }
 
 impl Neighbours {
+    /// While this gateway stops, it only needs to know that a frame is real.
+    fn accept<'a>(&self, from: SocketAddr, bytes: &'a [u8]) -> Option<Frame<'a>> {
+        let list = self.addresses.lock().ok()?;
+        let known = list.contains(from.ip());
+        known.then(|| self.cluster.unpack(from, bytes)).flatten()
+    }
+
     async fn send(&self, frame: &Frame<'_>, to: SocketAddr) {
         match self.cluster.pack(frame) {
             Ok(bytes) => transmit(Some(&self.socket), &bytes, to.into()).await,
@@ -197,8 +209,127 @@ impl Gateway {
             Some(Frame::ToDevice(route, datagram)) => {
                 transmit(self.secure.as_ref(), datagram, route).await;
             }
-            Some(Frame::Hello(_)) | None => {}
+            Some(Frame::Session(to, sealed)) => self.adopt(from, to, sealed).await,
+            Some(Frame::Hello(_) | Frame::Taken(_) | Frame::Adopted(..)) | None => {}
         }
+    }
+
+    /// A session of a gateway that stops.
+    async fn adopt(&mut self, from: SocketAddr, to: cluster::NodeId, sealed: &[u8]) {
+        let (Some(n), Some(dtls)) = (&mut self.neighbours, &mut self.dtls) else {
+            return;
+        };
+        let session = n.cluster.open(to, sealed);
+        let Some((moving, answers)) = session.and_then(|s| Moving::decode(&s)) else {
+            return;
+        };
+        let cid = moving.cid;
+        // This gateway stops too: the other one gets no reply and ends the session.
+        if self.draining {
+            return;
+        }
+        let now = Instant::now();
+        if n.cluster.take(cid, now) {
+            if let Some(id) = dtls.adopt(moving, now) {
+                self.metrics.adopted.fetch_add(1, Relaxed);
+                let now = self.metrics.now();
+                self.endpoint.restore(&Peer::Secure(id), answers, now);
+            }
+            // At once, so that the others do not wait for the next second.
+            self.announce().await;
+        }
+        if let Some(n) = &self.neighbours {
+            n.send(&Frame::Taken(cid), from).await;
+        }
+    }
+
+    async fn announce(&self) {
+        let (Some(n), Some(dtls)) = (&self.neighbours, &self.dtls) else {
+            return;
+        };
+        let ids: Vec<_> = dtls.adopted().into_iter().collect();
+        if ids.is_empty() {
+            return;
+        }
+        let addresses = n.addresses.lock().map(|a| a.all()).unwrap_or_default();
+        for to in addresses {
+            n.send(&Frame::Adopted(n.cluster.id(), ids.clone()), to)
+                .await;
+        }
+    }
+
+    /// Everything can move to a different gateway, also the answers. So there is no reason to wait.
+    fn can_hand_over(&self) -> bool {
+        let successor = self.neighbours.as_ref().and_then(|n| n.cluster.successor());
+        let movable = self.dtls.as_ref().is_some_and(Dtls::all_movable);
+        self.plain.is_none() && successor.is_some() && movable
+    }
+
+    /// Gives all sessions with a connection ID to a different gateway. For a short time after that,
+    /// this one sends the datagrams of the devices there.
+    async fn hand_over(&mut self) {
+        let (Some(n), Some(dtls)) = (&self.neighbours, &mut self.dtls) else {
+            return;
+        };
+        let Some((to, address)) = n.cluster.successor() else {
+            return;
+        };
+        let now = self.metrics.now();
+        let mut waiting = HashMap::new();
+        for (id, m) in dtls.take_movable() {
+            let answers = self.endpoint.answered(&Peer::Secure(id), now);
+            let sealed = m.encode(&answers).map(|s| n.cluster.seal(to, &s));
+            if let Some(Ok(sealed)) = sealed {
+                waiting.insert(m.cid, sealed);
+            }
+        }
+        let all = waiting.len();
+        if all == 0 {
+            return;
+        }
+        let end = tokio::time::Instant::now() + HAND_OVER;
+        let mut again = tokio::time::interval(Duration::from_millis(200));
+        let (mut a, mut b) = (vec![0; 65536], vec![0; 65536]);
+        loop {
+            tokio::select! {
+                () = tokio::time::sleep_until(end) => break,
+                _ = again.tick() => {
+                    // Not all at once, because the other side has a small buffer.
+                    for sealed in waiting.values().take(500) {
+                        n.send(&Frame::Session(to, sealed), address).await;
+                    }
+                }
+                r = receive(self.secure.as_ref(), &mut a) => if let Ok((len, size, from)) = r {
+                    for datagram in a[..len].chunks(size).filter(|d| cid::of(d).is_some()) {
+                        n.send(&Frame::ToOwner(from, datagram), address).await;
+                    }
+                },
+                r = n.socket.receive(&mut b) => if let Ok((len, size, from)) = r {
+                    for bytes in b[..len].chunks(size) {
+                        match n.accept(from.peer, bytes) {
+                            Some(Frame::Taken(cid)) => {
+                                waiting.remove(&cid);
+                            }
+                            Some(Frame::ToDevice(route, datagram)) => {
+                                transmit(self.secure.as_ref(), datagram, route).await;
+                            }
+                            Some(Frame::ToOwner(route, datagram)) => {
+                                n.send(&Frame::ToOwner(route, datagram), address).await;
+                            }
+                            _ => {}
+                        }
+                    }
+                    if !waiting.is_empty() && waiting.len() < all && waiting.len() % 500 == 0 {
+                        again.reset_immediately();
+                    }
+                }
+            }
+        }
+        let lost = waiting.len();
+        println!(
+            "sessions moved to a different gateway: {}, lost: {lost}",
+            all - lost
+        );
     }
 
     fn allow(&mut self, from: Route) -> bool {
@@ -289,6 +420,7 @@ impl Gateway {
                 n.send(&Frame::Hello(n.cluster.id()), to).await;
             }
         }
+        self.announce().await;
         let Some(dtls) = &mut self.dtls else { return };
         for (to, bytes) in dtls.tick(now) {
             self.send_record(to, &bytes).await;
@@ -510,10 +642,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         if gateway.in_flight > 0 {
             last_busy = Instant::now();
         }
-        if stop_at.is_some_and(|at| last_busy.elapsed() >= LINGER || Instant::now() >= at) {
+        let linger = |g: &Gateway| {
+            if g.can_hand_over() {
+                Duration::ZERO
+            } else {
+                LINGER
+            }
+        };
+        let idle = gateway.in_flight == 0;
+        if stop_at.is_some_and(|at| {
+            idle && last_busy.elapsed() >= linger(&gateway) || Instant::now() >= at
+        }) {
             break;
         }
     }
+    gateway.hand_over().await;
     let last = gateway.dtls.as_mut().map(Dtls::close).unwrap_or_default();
     for (to, bytes) in last {
         gateway.send_record(to, &bytes).await;

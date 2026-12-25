@@ -60,6 +60,8 @@ class Request:
     identity: Optional[str] = None
     """The device name that coap-gateway verified with DTLS. It is set only if the app has a
     token, because without a token any caller could send a false name."""
+    id: Optional[str] = None
+    """With ``SecureApp``: the same for each repetition of this request, on all servers."""
 
     @property
     def path(self) -> str:
@@ -223,6 +225,7 @@ class App:
         raw: _core.RawRequest,
         identity: Optional[str] = None,
         can_observe: bool = False,
+        id: Optional[str] = None,
     ) -> Tuple[int, List[Option], bytes]:
         detail, path, query, options, payload = raw
         method = METHODS[detail]
@@ -230,7 +233,7 @@ class App:
         pairs = (q.partition("=") for q in query)
         fields = {key: value for key, _, value in pairs}
         if self._authorize:
-            request = Request(method, segments, fields, tuple(options), payload, {}, identity)
+            request = Request(method, segments, fields, tuple(options), payload, {}, identity, id)
             try:
                 allowed = self._authorize(request)
                 if inspect.isawaitable(allowed):
@@ -248,7 +251,7 @@ class App:
             found = True
             if route.method != method:
                 continue
-            request = Request(method, segments, fields, tuple(options), payload, params, identity)
+            request = Request(method, segments, fields, tuple(options), payload, params, identity, id)
             try:
                 if inspect.iscoroutinefunction(route.handler):
                     result = await route.handler(request)

@@ -1,0 +1,12 @@
+name = "coap-queue-test"
+main = "queue_worker.mjs"
+compatibility_date = "2026-12-16"
+
+[[queues.producers]]
+queue = "telemetry"
+binding = "TELEMETRY"
+
+[[queues.consumers]]
+queue = "telemetry"
+max_batch_size = 100
+max_batch_timeout = 1

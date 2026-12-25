@@ -722,3 +722,195 @@ fn conversations_are_the_same_as_with_the_server_with_a_heap() {
     }
     println!("{codes:?}");
 }
+
+/// A handler that says too much, or a code that is not a response, must not reach the network.
+#[test]
+fn the_limits_of_an_answer_are_exact() {
+    let mut out = [0; 256];
+    for (len, code, expected) in [
+        (1024, Code::CONTENT, Code::CONTENT),
+        (1025, Code::CONTENT, Code::INTERNAL_SERVER_ERROR),
+        (1, Code::GET, Code::INTERNAL_SERVER_ERROR),
+        (1, Code::EMPTY, Code::INTERNAL_SERVER_ERROR),
+        (
+            1,
+            Code {
+                class: 2,
+                detail: 40,
+            },
+            Code::INTERNAL_SERVER_ERROR,
+        ),
+    ] {
+        let answer = |reply: &mut Reply| {
+            reply.write(&vec![1; len]);
+            reply.code = code;
+            reply.observe = Some(7);
+        };
+        let mut n = Node::verified();
+        let m = con(Code::GET, 1, "x")
+            .option(N::ECHO, &n.echo)
+            .to_vec()
+            .unwrap();
+        let size = n
+            .server
+            .receive(1, &m, 0, |_, reply| answer(reply), &mut out);
+        let got = Message::parse(&out[..size]).unwrap();
+        assert_eq!(got.code, expected, "{len} {code:?}");
+        // The same rule for a notification, which has a different path in the code.
+        n.ask(con(Code::GET, 2, "small").option(N::OBSERVE, &[]), 0);
+        n.server.changed(7);
+        let (_, size) = n
+            .server
+            .poll(0, |_, reply| answer(reply), &mut out)
+            .unwrap();
+        let got = Message::parse(&out[..size]).unwrap();
+        assert_eq!(got.code, expected, "notification {len} {code:?}");
+        let ended = expected.class != 2;
+        assert_eq!(find(&got, N::OBSERVE).is_empty(), ended);
+    }
+}
+
+#[test]
+fn a_large_notification_is_the_first_block() {
+    let mut out = [0; 256];
+    for (len, code, blocks, payload) in [
+        (128, Code::CONTENT, 0, 128),
+        (129, Code::CONTENT, 1, 128),
+        (300, Code::CONTENT, 1, 128),
+        (300, Code::NOT_FOUND, 0, 128),
+    ] {
+        let mut n = Node::verified();
+        n.ask(con(Code::GET, 1, "small").option(N::OBSERVE, &[]), 0);
+        n.server.changed(7);
+        let state = |_: u16, reply: &mut Reply| {
+            reply.write(&vec![1; len]);
+            reply.code = code;
+        };
+        let (_, size) = n.server.poll(0, state, &mut out).unwrap();
+        let m = Message::parse(&out[..size]).unwrap();
+        let block = find(&m, N::BLOCK2);
+        assert_eq!((block.len(), m.payload.len()), (blocks, payload), "{len}");
+        assert!(
+            block.iter().all(|b| b[..] == [0x0b]),
+            "block 0, more, 128 bytes"
+        );
+    }
+}
+
+#[test]
+fn each_own_message_has_a_new_id() {
+    let mut n = Node::verified();
+    let get = |mid| request(Type::NonConfirmable, Code::GET, mid, "small");
+    let ids: Vec<u16> = (1..5)
+        .map(|mid| n.ask(get(mid), 0).unwrap().message_id.0)
+        .collect();
+    assert!(
+        ids.windows(2).all(|w| w[1] == w[0].wrapping_add(1)),
+        "{ids:?}"
+    );
+}
+
+#[test]
+fn accept_is_only_about_content() {
+    let mut n = Node::verified();
+    let m = |mid, path, format| con(Code::GET, mid, path).option_uint(N::ACCEPT, format);
+    assert_eq!(n.ask(m(1, "large", 42), 0).unwrap().code, Code::CONTENT);
+    assert_eq!(
+        n.ask(m(2, "large", 0), 0).unwrap().code,
+        Code::NOT_ACCEPTABLE
+    );
+    assert_eq!(n.ask(m(3, "none", 42), 0).unwrap().code, Code::NOT_FOUND);
+}
+
+/// An address without a proof gets 136 bytes at most, and an answer of that size in one piece.
+#[test]
+fn a_small_answer_needs_no_proof() {
+    let mut out = [0; 256];
+    for len in 60..200 {
+        let mut n = Node::new();
+        let m = con(Code::GET, 1, "x").to_vec().unwrap();
+        let answer = |_: &Request, reply: &mut Reply| reply.content(42, &vec![1; len]);
+        let size = n.server.receive(1, &m, 0, answer, &mut out);
+        let m = Message::parse(&out[..size]).unwrap();
+        assert!(size <= 136, "{len}: {size}");
+        let expected = if len <= 96 { (len, 0) } else { (64, 1) };
+        assert_eq!(
+            (m.payload.len(), find(&m, N::ECHO).len()),
+            expected,
+            "{len}"
+        );
+    }
+}
+
+#[test]
+fn observations_have_rising_numbers_and_only_reads_change_them() {
+    let mut n = Node::verified();
+    let ask = |code, mid, value: &[u8]| {
+        con(code, mid, "small")
+            .token(&[9])
+            .option(N::OBSERVE, value)
+    };
+    let number = |m: &Message| find(m, N::OBSERVE).first().map(|v| decode_uint(v).unwrap());
+    let mut out = [0; 256];
+    let mut last = number(&n.ask(ask(Code::GET, 1, &[]), 0).unwrap()).unwrap();
+    for mid in 2..5 {
+        let next = number(&n.ask(ask(Code::GET, mid, &[]), 0).unwrap()).unwrap();
+        assert_eq!(next, last + 1);
+        n.server.changed(7);
+        let state = |_: u16, reply: &mut Reply| reply.content(0, b"v");
+        let (_, len) = n.server.poll(0, state, &mut out).unwrap();
+        last = number(&Message::parse(&out[..len]).unwrap()).unwrap();
+        assert_eq!(last, next + 1);
+    }
+    // A PUT with the same token does not end the observation.
+    let mut n = Node::verified();
+    n.ask(ask(Code::GET, 1, &[]), 0);
+    n.ask(ask(Code::PUT, 2, &[1]), 0);
+    n.server.changed(7);
+    assert_eq!(n.server.next_deadline(), Some(0));
+    n.ask(ask(Code::GET, 3, &[1]), 0);
+    assert_eq!(n.server.next_deadline(), None);
+}
+
+#[test]
+fn a_hop_limit_has_one_byte_that_is_not_zero() {
+    for (value, code) in [
+        (&[1][..], Code::CONTENT),
+        (&[255], Code::CONTENT),
+        (&[0], Code::BAD_REQUEST),
+        (&[], Code::BAD_REQUEST),
+        (&[1, 1], Code::BAD_REQUEST),
+    ] {
+        let m = con(Code::GET, 1, "small").option(N::HOP_LIMIT, value);
+        assert_eq!(Node::verified().ask(m, 0).unwrap().code, code, "{value:?}");
+    }
+}
+
+/// The time of an unfinished upload ends 247 seconds after its newest block.
+#[test]
+fn an_upload_ends_exactly_at_its_time() {
+    const END: u64 = 247_000;
+    let small = |mid, num, more| part(mid, num, more, 64);
+    for (now, code) in [
+        (END - 1, Code::CONTINUE),
+        (END, Code::REQUEST_ENTITY_INCOMPLETE),
+    ] {
+        let mut n = Node::new();
+        n.give(1, &small(1, 0, true), 0);
+        assert_eq!(
+            n.give(1, &small(2, 1, true), now).unwrap().code,
+            code,
+            "{now}"
+        );
+    }
+    // One of two places is used, so a stranger does not get the other one. At the end it does.
+    for (now, code) in [(END - 1, Code::UNAUTHORIZED), (END, Code::CONTINUE)] {
+        let mut n = Node::new();
+        n.give(1, &small(1, 0, true), 0);
+        assert_eq!(
+            n.give(2, &small(2, 0, true), now).unwrap().code,
+            code,
+            "{now}"
+        );
+    }
+}

@@ -43,8 +43,9 @@ fn the_initiator_makes_the_messages_of_the_rfc() {
         (&s.c_r[..], &s.message_3[..]),
         (&[0x27][..], &MESSAGE_3[..])
     );
-    assert_eq!((s.prk_4e3m, s.th_4), (PRK_4E3M, TH_4));
-    assert_eq!(oscore_keys(&s.prk_4e3m, &s.th_4), (SECRET, SALT));
+    assert_eq!((*s.prk_4e3m, s.th_4), (PRK_4E3M, TH_4));
+    let (secret, salt) = oscore_keys(&s.prk_4e3m, &s.th_4);
+    assert_eq!((*secret, *salt), (SECRET, SALT));
     s.check_message_4(&MESSAGE_4).unwrap();
 }
 

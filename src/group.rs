@@ -50,6 +50,7 @@ use hkdf::Hkdf;
 use p256::ecdsa::signature::{Signer, Verifier};
 use p256::ecdsa::{Signature, SigningKey, VerifyingKey};
 use sha2::Sha256;
+use zeroize::Zeroizing;
 
 use crate::edhoc::{shared, Credential, Identity};
 use crate::hash::{echo_value, same_secret};
@@ -57,8 +58,8 @@ use crate::message::Code;
 use crate::option::OptionNumber as N;
 use crate::oscore::{
     bytes, derive, encrypt0, head, join_request, join_response, nonce, outer_response, piv_bytes,
-    piv_value, read_text, refusal, split_response, Aead128, Header, OscoreError, Split, State,
-    MAX_SEQUENCE,
+    piv_value, read_text, refusal, secret, split_response, Aead128, Header, OscoreError, Secret,
+    Split, State, MAX_SEQUENCE,
 };
 use crate::owned::Message;
 use crate::server::{Policy, ReplyContext, Request, Response};
@@ -123,16 +124,17 @@ pub struct Group {
     manager: Vec<u8>,
     me: Identity,
     sign: SigningKey,
-    kdf: Hkdf<Sha256>,
-    sender_key: [u8; 16],
+    /// Makes the keys of the members.
+    prk: Secret<32>,
+    sender_key: Secret<16>,
     sender: Aead128,
     common_iv: [u8; 13],
-    signature_key: [u8; 16],
+    signature_key: Secret<16>,
     members: BTreeMap<Vec<u8>, Member>,
     sequence: u64,
     reserved: Option<u64>,
     /// Set after a restart: members must prove that their requests are new.
-    restored: Option<[u8; 16]>,
+    restored: Option<Secret<16>>,
 }
 
 impl core::fmt::Debug for Group {
@@ -156,12 +158,15 @@ impl Group {
         if id.len() > 7 || settings.id.len() > 200 {
             return Err(OscoreError::InvalidId);
         }
-        let kdf = Hkdf::<Sha256>::new(Some(settings.master_salt), settings.master_secret);
+        let (extracted, kdf) =
+            Hkdf::<Sha256>::extract(Some(settings.master_salt), settings.master_secret);
+        let mut prk = secret();
+        prk.copy_from_slice(&extracted);
         let gid = Some(settings.id);
-        let (mut sender_key, mut signature_key) = ([0; 16], [0; 16]);
+        let (mut sender_key, mut signature_key) = (secret(), secret());
         let mut common_iv = [0; 13];
-        derive(&kdf, id, gid, "Key", &mut sender_key);
-        derive(&kdf, &[], gid, "SEKey", &mut signature_key);
+        derive(&kdf, id, gid, "Key", &mut *sender_key);
+        derive(&kdf, &[], gid, "SEKey", &mut *signature_key);
         derive(&kdf, &[], gid, "IV", &mut common_iv);
         Ok(Self {
             gid: settings.id.to_vec(),
@@ -169,8 +174,8 @@ impl Group {
             manager: settings.manager.to_vec(),
             sign: SigningKey::from(&me.key),
             me,
-            kdf,
-            sender: Aead128::new(&sender_key.into()),
+            prk,
+            sender: Aead128::new((&*sender_key).into()),
             sender_key,
             common_iv,
             signature_key,
@@ -187,26 +192,28 @@ impl Group {
         if id.len() > 7 || id == self.id || self.members.contains_key(id) || !credential.full {
             return Err(OscoreError::InvalidId);
         }
-        let mut key = [0; 16];
-        derive(&self.kdf, id, Some(&self.gid), "Key", &mut key);
-        let secret = shared(&self.me.key, &credential.key);
+        let kdf = Hkdf::<Sha256>::from_prk(&*self.prk).map_err(|_| OscoreError::InvalidId)?;
+        let mut key = secret();
+        derive(&kdf, id, Some(&self.gid), "Key", &mut *key);
+        let shared = shared(&self.me.key, &credential.key);
         let mine = self.me.credential().ccs();
         let theirs = credential.ccs();
         // Section 2.5.1.
         let pairwise = |salt: &[u8; 16], sender: &[u8], from: &[u8], to: &[u8]| {
-            let kdf = Hkdf::<Sha256>::new(Some(salt), &[from, to, &secret].concat());
-            let mut key = [0; 16];
-            derive(&kdf, sender, Some(&self.gid), "Key", &mut key);
-            Aead128::new(&key.into())
+            let input = Zeroizing::new([from, to, &*shared].concat());
+            let kdf = Hkdf::<Sha256>::new(Some(salt), &input);
+            let mut key = secret();
+            derive(&kdf, sender, Some(&self.gid), "Key", &mut *key);
+            Aead128::new((&*key).into())
         };
         let member = Member {
             verify: VerifyingKey::from(&credential.key),
-            key: Aead128::new(&key.into()),
+            key: Aead128::new((&*key).into()),
             send: pairwise(&self.sender_key, &self.id, mine, theirs),
             receive: pairwise(&key, id, theirs, mine),
             credential: theirs.to_vec(),
             state: State::default(),
-            recovering: self.restored.map(|secret| echo_value(&secret, id, 0)),
+            recovering: self.restored.as_ref().map(|s| echo_value(s, id, 0)),
         };
         self.members.insert(id.to_vec(), member);
         Ok(())
@@ -230,7 +237,7 @@ impl Group {
     pub fn restore(&mut self, reserved: u64, random: [u8; 16]) {
         self.sequence = reserved;
         self.reserved = Some(reserved);
-        self.restored = Some(random);
+        self.restored = Some(Zeroizing::new(random));
         for (id, member) in &mut self.members {
             member.recovering = Some(echo_value(&random, &id[..], 0));
         }
@@ -281,7 +288,7 @@ impl Group {
         info.push(0xf4 | u8::from(request));
         head(&mut info, 0, SIGNATURE);
         let mut stream = [0; SIGNATURE];
-        let done = Hkdf::<Sha256>::new(Some(piv), &self.signature_key).expand(&info, &mut stream);
+        let done = Hkdf::<Sha256>::new(Some(piv), &*self.signature_key).expand(&info, &mut stream);
         debug_assert!(done.is_ok());
         for (a, b) in signature.iter_mut().zip(stream) {
             *a ^= b;
@@ -498,7 +505,7 @@ impl Group {
         if !opened.0.is_request() {
             return Err(refusal(OscoreError::InvalidContent));
         }
-        match join_request(request, opened, policy) {
+        match join_request(request, opened, policy, false) {
             Ok(inner) => {
                 binding.reply = Some(inner.context.clone());
                 Ok((kid.to_vec(), inner, binding))

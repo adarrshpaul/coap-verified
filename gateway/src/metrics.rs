@@ -22,6 +22,8 @@ pub struct Metrics {
     pub moved: AtomicU64,
     /// Datagrams that went to the gateway that has the session.
     pub forwarded: AtomicU64,
+    /// Sessions that came from a gateway that stopped.
+    pub adopted: AtomicU64,
     pub cluster_peers: AtomicU64,
     pub overloaded: AtomicU64,
     pub handshake_failures: AtomicU64,
@@ -45,6 +47,7 @@ impl Metrics {
             rate_limited: AtomicU64::new(0),
             moved: AtomicU64::new(0),
             forwarded: AtomicU64::new(0),
+            adopted: AtomicU64::new(0),
             cluster_peers: AtomicU64::new(0),
             overloaded: AtomicU64::new(0),
             handshake_failures: AtomicU64::new(0),
@@ -126,6 +129,12 @@ impl Metrics {
             "forwarded_total",
             "Datagrams sent to the gateway that has the session.",
             &self.forwarded,
+        );
+        metric(
+            "counter",
+            "adopted_total",
+            "Sessions that came from a gateway that stopped.",
+            &self.adopted,
         );
         metric(
             "gauge",

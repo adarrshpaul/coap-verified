@@ -15,7 +15,7 @@ Checked on 2026-12-24 against the [RFC Editor index](https://www.rfc-editor.org/
 | RFC | Subject | Status | Notes |
 |---|---|---|---|
 | [7252](https://www.rfc-editor.org/rfc/rfc7252) | CoAP | Part | Client and server. No proxy. DTLS is in the gateway. [The rules one by one](RFC7252-RULES.md). |
-| [7641](https://www.rfc-editor.org/rfc/rfc7641) | Observe | Part | Rust client and server; UDP servers in TypeScript and Python. Not through the gateway or in cloud functions. |
+| [7641](https://www.rfc-editor.org/rfc/rfc7641) | Observe | Part | Rust client and server; UDP servers in TypeScript and Python. In cloud functions with OSCORE (`SecureApp`), if you have a way to the device, such as a WebSocket. Not through the gateway. |
 | [7959](https://www.rfc-editor.org/rfc/rfc7959) | Block-wise transfer | Yes | Uploads and downloads, client and server. |
 | [7967](https://www.rfc-editor.org/rfc/rfc7967) | No-Response | Yes | Server. A client can add the option, but still waits for its timeout. |
 | [8132](https://www.rfc-editor.org/rfc/rfc8132) | FETCH, PATCH, iPATCH | Yes | Your handler applies the patch. |
@@ -45,7 +45,7 @@ Checked on 2026-12-24 against the [RFC Editor index](https://www.rfc-editor.org/
 
 | RFC | Subject | Status | Notes |
 |---|---|---|---|
-| [8613](https://www.rfc-editor.org/rfc/rfc8613) | OSCORE | Part | Rust. Gives the same bytes as vectors 4 to 8 of Appendix C; works with aiocoap and libcoap. No uploads above one datagram, no key update (Appendix B.2). Safe after power loss (B.1). No independent review. |
+| [8613](https://www.rfc-editor.org/rfc/rfc8613) | OSCORE | Part | Rust. Gives the same bytes as vectors 4 to 8 of Appendix C; works with aiocoap and libcoap. Uploads in blocks in TypeScript and Python (`SecureApp`). No key update (Appendix B.2). Safe after power loss (B.1). No independent review. |
 | [9146](https://www.rfc-editor.org/rfc/rfc9146) | DTLS Connection ID | Yes | In the gateway, DTLS 1.2, tested with Mbed TLS. |
 | [9528](https://www.rfc-editor.org/rfc/rfc9528) | EDHOC | Part | Rust. Method 3 with cipher suite 2 only. Gives the messages of the RFC 9529 example; works with lakers. No independent review. |
 | [9668](https://www.rfc-editor.org/rfc/rfc9668) | EDHOC with OSCORE | Part | The combined request (option 21), tested with aiocoap. |

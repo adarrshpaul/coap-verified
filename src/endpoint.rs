@@ -108,6 +108,14 @@ pub struct ExchangeId(pub u64);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ObserverId(pub u64);
 
+/// A message ID that a peer used, see [`Endpoint::answered`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Answered {
+    pub message_id: u16,
+    /// The bytes that a repeated request gets again. `None`: a repeated request gets nothing.
+    pub reply: Option<Vec<u8>>,
+}
+
 /// Result of [`Endpoint::receive`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
@@ -321,6 +329,48 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
             next_place: 0,
             next_mid: (seed >> 16) as u16,
             random: seed | 1,
+        }
+    }
+
+    /// The requests of `peer` that must not run again. Use it to move a client to a different
+    /// server. A request that still runs is in the list without a reply.
+    pub fn answered(&self, peer: &P, now: u64) -> Vec<Answered> {
+        let of_peer = (peer.clone(), 0)..=(peer.clone(), u16::MAX);
+        let ids = self.by_mid.range(of_peer);
+        let known = ids.filter_map(|(key, id)| Some((key.1, self.exchanges.get(id)?)));
+        known
+            .filter(|(_, e)| e.expires > now)
+            .map(|(message_id, e)| Answered {
+                message_id,
+                reply: match &e.state {
+                    State::Done { reply } => reply.clone(),
+                    State::Processing { .. } => None,
+                },
+            })
+            .collect()
+    }
+
+    /// Continues with the list from [`Endpoint::answered`] of a different server. `peer` must have
+    /// proved its address there.
+    pub fn restore(&mut self, peer: &P, answered: Vec<Answered>, now: u64) {
+        for a in answered {
+            if self.by_mid.contains_key(&(peer.clone(), a.message_id)) {
+                continue;
+            }
+            let size = a.reply.as_ref().map_or(0, Vec::len);
+            let state = State::Done { reply: a.reply };
+            let peer = peer.clone();
+            self.remember(
+                peer,
+                a.message_id,
+                true,
+                None,
+                None,
+                state,
+                size,
+                false,
+                now,
+            );
         }
     }
 

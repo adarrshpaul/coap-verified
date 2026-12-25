@@ -86,14 +86,21 @@ const stores = {
   Firestore: () => {
     const rows = new Map();
     let n = 0;
+    let writes = 0;
+    // Firestore does this if several clients write one document at the same time.
+    const busy = () => {
+      if (++writes % 2) throw failure({ code: 10 });
+    };
     return firestoreStore({
       doc: (id) => ({
         get: async () => ({ exists: rows.has(id), updateTime: rows.get(id)?.time, data: () => rows.get(id).data }),
         async create(data) {
+          busy();
           if (rows.has(id)) throw failure({ code: 6 });
           rows.set(id, { data, time: ++n });
         },
         async update(data, { lastUpdateTime }) {
+          busy();
           if (rows.get(id)?.time !== lastUpdateTime) throw failure({ code: 9 });
           rows.set(id, { data, time: ++n });
         },
