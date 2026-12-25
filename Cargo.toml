@@ -31,7 +31,7 @@ zeroize = { version = "1.8", default-features = false, features = ["alloc"], opt
 
 [dev-dependencies]
 proptest = "1.4"
-hex-literal = "0.4"
+hex-literal = "1.1"
 coap-lite = "0.13"
 hkdf = "0.12"
 p256 = { version = "0.14", default-features = false, features = ["ecdh"] }
