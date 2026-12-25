@@ -58,7 +58,7 @@ figcaption strong { color: var(--text); margin-right: 8px; }
 .lit, tr.lit > * { color: var(--accent); }
 .group.lit { border-color: var(--accent); }
 
-.scroll { overflow-x: auto; position: relative; }
+.scroll { overflow-x: auto; position: relative; margin-top: 12px; }
 table { border-collapse: collapse; width: 100%; font-size: 14px; line-height: 1.45; font-variant-numeric: tabular-nums; }
 th, td { text-align: left; vertical-align: top; padding: 7px 14px 7px 0; border-top: 1px solid var(--line); }
 thead th { border-top: 0; color: var(--muted); font-weight: 500; white-space: nowrap; }
@@ -150,8 +150,8 @@ h2 a, h3 a { color: inherit; }
   h2 { margin-top: 56px; }
   .lead { font-size: 16px; }
   .pane { padding: 14px; }
-  .pane thead th { white-space: normal; }
-  .pane th, .pane td { padding-right: 10px; }
+  .pane thead th, .states thead th { white-space: normal; }
+  .pane th, .pane td, .states th, .states td { padding-right: 10px; }
   .matrix th:first-child { width: 150px; min-width: 150px; }
   .clauses { min-width: 0; }
   .clauses, .clauses tbody, .clauses tr, .clauses td { display: block; }

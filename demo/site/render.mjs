@@ -1,6 +1,8 @@
 // HTML for bytes, runs and checks. The build uses it for the first view, and the browser for each change.
 
 export const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
+// A long test name breaks after an underscore, not inside a word.
+export const name = (text) => esc(text).replaceAll('_', '_<wbr>');
 export const number = (n) => n.toString().replace(/\B(?=(\d{3})+$)/g, ',');
 const pairs = (hex) => hex.match(/../g) ?? [];
 const door = (s) => (s.open ? 'open' : 'locked');

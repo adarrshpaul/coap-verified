@@ -1,5 +1,5 @@
 // The small part of Markdown that our own documents use. The website shows them, so that a fact has one place.
-import { esc } from './render.mjs';
+import { esc, name } from './render.mjs';
 
 /** The text below a heading, up to the next heading of the same or a higher level. */
 export function section(text, title) {
@@ -19,7 +19,7 @@ export function html(text, link, level = 0) {
     return esc(s.replace(/`([^`]+)`/g, (_, c) => `\u0001${code.push(c) - 1}\u0001`))
       .replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_, t, to) => `<a href="${link(to)}">${t}</a>`)
       .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
-      .replace(/\u0001(\d+)\u0001/g, (_, i) => `<code>${esc(code[i])}</code>`);
+      .replace(/\u0001(\d+)\u0001/g, (_, i) => `<code>${name(code[i])}</code>`);
   };
   const cells = (l) => l.replace(/^\||\|$/g, '').split('|').map((c) => inline(c.trim()));
   const out = [];

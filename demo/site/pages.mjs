@@ -1,5 +1,5 @@
 // The five pages. Everything here is text or comes from `data`, `docs` and a run of the library.
-import { esc, facts, frame, number, problems, runs, split, states, verdict } from './render.mjs';
+import { esc, facts, frame, name, number, problems, runs, split, states, verdict } from './render.mjs';
 import { html, section } from './markdown.mjs';
 import { projects, readOn, rows } from '../data/matrix.mjs';
 import { groups, readiness } from '../data/spec.mjs';
@@ -13,13 +13,13 @@ export function pages(site) {
   const blob = (path, l) => `${REPO}/blob/${build.sha}/${path}${l ? `#L${l}` : ''}`;
   const link = (dir) => (to) => (/^(https?:|#)/.test(to) ? to : new URL(to, `${REPO}/blob/${build.sha}/${dir}/`).href);
   const rfc = (n, id) => `https://www.rfc-editor.org/rfc/rfc${n}#${/^[A-Z]/.test(id) ? 'appendix' : 'section'}-${id}`;
-  const own = (path, test) => `<a href="${blob(path, line(path, test))}"><code>${esc(test)}</code></a>`;
+  const own = (path, test) => `<a href="${blob(path, line(path, test))}"><code>${name(test)}</code></a>`;
   const { kept, lost } = trace;
   const at = lost.broken_at;
 
   const page = (path, title, about, body) => {
     const up = path ? '../' : '';
-    const nav = NAV.map(([to, name]) => `<a href="${up}${to}"${to === path ? ' aria-current="page"' : ''}>${name}</a>`).join('');
+    const nav = NAV.map(([to, label]) => `<a href="${up}${to}"${to === path ? ' aria-current="page"' : ''}>${label}</a>`).join('');
     return `<!doctype html>
 <html lang="en">
 <head>
@@ -92,7 +92,7 @@ ${command('cargo run -p coap-demo --example replay -- 7')}</figure>
   };
   const evidence = (r) => projects.map((p) => {
     const c = r.cells[p.id];
-    const what = c.path ? `<a href="${url(p, c)}"><code>${esc(c.test)}</code></a>` : MARK[c.status][1];
+    const what = c.path ? `<a href="${url(p, c)}"><code>${name(c.test)}</code></a>` : MARK[c.status][1];
     return `<li><strong>${p.name}</strong> ${what}${c.note ? `. ${esc(c.note)}` : ''}</li>`;
   }).join('');
   const matrix = `<section id="faults">
