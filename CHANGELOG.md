@@ -1,8 +1,8 @@
 # Changes
 
-No version is on crates.io, npm or PyPI yet.
+## 0.2.0 (2026-12-25)
 
-## Not released
+On npm. Not on crates.io or PyPI yet.
 
 ### Added
 - Several gateways that work as one, and stores that several functions share (`SecureApp`).
@@ -23,7 +23,7 @@ No version is on crates.io, npm or PyPI yet.
 - Push to quiet devices over WebSockets, on Workers and Azure Web PubSub.
 - `Telemetry`: batches to Kinesis, IoT Core, Event Hubs, Pub/Sub and Cloudflare Queues.
 - Gateways give their DTLS sessions to another gateway when they stop, if the device uses Connection IDs.
-- A release workflow for crates.io, npm and PyPI. It has not published anything.
+- A release workflow for crates.io, npm and PyPI. The first npm version was published by hand.
 
 ### Changed
 - **Rust 1.88 is necessary** (before: 1.82). The crates below `p256` 0.14 need it.
