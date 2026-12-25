@@ -228,6 +228,8 @@
 #![forbid(unsafe_code)]
 #![warn(clippy::all)]
 #![allow(unknown_lints)]
+// coap-verified: a new rule. The original has these, and a change would break its interface.
+#![allow(clippy::try_from_instead_of_from_str)]
 #![deny(missing_docs)]
 #![deny(missing_debug_implementations)]
 
