@@ -63,7 +63,7 @@ replay window; [the evidence page](docs/EVIDENCE.md#what-the-proofs-cover) says 
 expert has reviewed the code, it hasn't run in a real cloud account, and we know of nobody who uses it in production.
 Version 0.2 isn't on crates.io, npm or PyPI yet, so you build it from source.
 
-**We found and repaired many faults in our own code this way.** [All 33 entries](docs/EVIDENCE.md#what-the-judges-found)
+**We found and repaired many faults in our own code this way.** [All 34 entries](docs/EVIDENCE.md#what-the-judges-found)
 say what was wrong and what found it. Some were serious: a recorded "unlock" worked again after a power loss, and a flood
 of messages could make a command run twice.
 
@@ -143,13 +143,17 @@ await server.notify('/door');
 
 In Python: `@app.get("/door", obs=True)`, `server = await app.serve_udp()` and `await server.notify("/door")`.
 
+A device that sleeps behind a router can keep a WebSocket to a Worker open. The Worker pushes a change
+when you call `notify`, encrypted with OSCORE: [`worker-devices.mjs`](examples/typescript/worker-devices.mjs).
+
 ### The gateway
 
 - DTLS 1.2 with a different key for each device, or with X.509 certificates. With Connection IDs (RFC 9146), a session
   survives when the address of the device changes.
 - Your function gets the verified device name as `request.identity`.
 - Routes: send `/telemetry` to one cloud and `/alerts` to another.
-- Several gateways work as one, and a removed device loses its session in about 2 seconds.
+- Several gateways work as one, and a removed device loses its session in about 2 seconds. A gateway that stops for an
+  update gives its sessions to another one, if the devices use Connection IDs.
 - `/healthz`, `/readyz` and Prometheus `/metrics`. Limits for each address. SIGTERM finishes running requests.
 
 `coap-gateway --help` lists all settings. There is a [Dockerfile](gateway/Dockerfile).
@@ -201,7 +205,7 @@ the test for each, and what is still open. In short:
 - The DTLS code is OpenSSL. The part that connects it to many devices is ours. Nobody outside this
   project has reviewed it.
 - The gateway decrypts DTLS, so it is a trusted part of the system. OSCORE encrypts from end to end. The Rust
-  library has it, and TypeScript has it for servers (`SecureApp`). In Rust, save the result of `oscore::Context::reserve` before you send: a sequence number that is used twice breaks the encryption.
+  library has it, and TypeScript and Python have it for servers (`SecureApp`). In Rust, save the result of `oscore::Context::reserve` before you send: a sequence number that is used twice breaks the encryption.
 - `request.identity` is empty if the app has no token, because anyone could then send a false name.
 - Give the gateway and the function the same `COAP_TOKEN`. Without it, anyone can call the function.
 - With DTLS, a false sender address gets one answer that is smaller than its request. Without DTLS it gets at most

@@ -411,3 +411,174 @@ fn a_message_belongs_to_one_group() {
     assert!(!group_of(2, identity(2), b"g2", b"gm").matches(option));
     assert!(!group(2).matches(&[]));
 }
+
+// The next functions make the bytes of RFC 10021 without the library. If both sides of the library
+// had the same fault, the other tests would not see it.
+
+fn cbor(major: u8, bytes: &[u8]) -> Vec<u8> {
+    let head = match bytes.len() {
+        n @ 0..=23 => vec![major << 5 | n as u8],
+        n @ 24..=255 => vec![major << 5 | 24, n as u8],
+        n => vec![major << 5 | 25, (n >> 8) as u8, n as u8],
+    };
+    [&head, bytes].concat()
+}
+
+/// Section 3.4 and RFC 9338 section 3.3, for a request of device 1 in the group "g1".
+fn text_to_sign(piv: u8, option: &[u8], ciphertext: &[u8]) -> Vec<u8> {
+    let aad = [
+        &[0x89, 1, 0x84, 10, 10, 0x26, 0x38, 26][..],
+        &cbor(2, &[1]),
+        &cbor(2, &[piv]),
+        &[0x40],
+        &cbor(2, b"g1"),
+        &cbor(2, option),
+        &cbor(2, identity(1).credential().ccs()),
+        &cbor(2, b"gm"),
+    ]
+    .concat();
+    let name = cbor(3, b"CounterSignature0");
+    [
+        &[0x85][..],
+        &name,
+        &[0x40, 0x40],
+        &cbor(2, &aad),
+        &cbor(2, ciphertext),
+    ]
+    .concat()
+}
+
+/// Section 4.2: the bytes that hide the signature.
+fn mask(piv: u8) -> [u8; 64] {
+    let info = [&[0x85, 0x40, 0x42][..], b"g1", &[10, 0x65], b"SEKey", &[16]].concat();
+    let mut key = [0; 16];
+    let kdf = hkdf::Hkdf::<sha2::Sha256>::new(Some(&[]), &[7; 16]);
+    kdf.expand(&info, &mut key).unwrap();
+    let info = [&[0x84, 0x41, 1, 0x42][..], b"g1", &[0xf5, 0x18, 64]].concat();
+    let mut out = [0; 64];
+    let kdf = hkdf::Hkdf::<sha2::Sha256>::new(Some(&[piv]), &key);
+    kdf.expand(&info, &mut out).unwrap();
+    out
+}
+
+#[test]
+fn the_signature_covers_the_bytes_of_the_rfc() {
+    use p256::ecdsa::{signature::Verifier, Signature, VerifyingKey};
+    let mut g = group(1);
+    let secret = p256::SecretKey::from_slice(&[1; 32]).unwrap();
+    let key = VerifyingKey::from(&secret.public_key());
+    for piv in 0..3 {
+        let (mut m, _) = g.protect_request(&put(), To::Everyone).unwrap();
+        // One byte of PIV, a KID, a KID context, and the group flag.
+        let option = option_of(&mut m).clone();
+        assert_eq!(option, [&[0x39, piv, 2][..], b"g1", &[1]].concat());
+        let (text, hidden) = m.payload.split_at(m.payload.len() - 64);
+        let clear: Vec<u8> = hidden.iter().zip(mask(piv)).map(|(a, b)| a ^ b).collect();
+        let signature = Signature::from_slice(&clear).unwrap();
+        key.verify(&text_to_sign(piv, &option, text), &signature)
+            .unwrap();
+        assert!(key
+            .verify(&text_to_sign(piv, &option, &text[1..]), &signature)
+            .is_err());
+    }
+}
+
+#[test]
+fn an_answer_must_come_from_the_member_that_got_the_request() {
+    let (mut client, mut two, mut three) = (group(1), group(2), group(3));
+    let (all, mut to_all) = client.protect_request(&put(), To::Everyone).unwrap();
+    let from_three = answer(&mut three, &all);
+    let (_, mut to_two) = client.protect_request(&put(), To::One(&[2])).unwrap();
+    // An answer with the name of member 3 does not fit to a request for member 2.
+    let r = client.unprotect_response(&mut to_two, &from_three);
+    assert_eq!(r.unwrap_err(), OscoreError::UnknownContext);
+    assert_eq!(
+        client
+            .unprotect_response(&mut to_all, &from_three)
+            .unwrap()
+            .0,
+        [3]
+    );
+    // The name of the right member is permitted, also in an answer to a request for one member.
+    let from_two = answer(&mut two, &all);
+    to_all = client.protect_request(&put(), To::One(&[2])).unwrap().1;
+    let r = client.unprotect_response(&mut to_all, &from_two);
+    assert_eq!(
+        r.unwrap_err(),
+        OscoreError::DecryptionFailed,
+        "the name fits, the request not"
+    );
+    let unknown = client.protect_request(&put(), To::One(&[9])).unwrap_err();
+    assert_eq!(unknown, OscoreError::UnknownContext);
+}
+
+#[test]
+fn numbers_end_at_the_last_one() {
+    let last = (1 << 40) - 1;
+    let mut g = group(1);
+    g.restore(last - 1, [0; 16]);
+    g.reserve(10);
+    for piv in [last - 1, last] {
+        let (mut m, _) = g.protect_request(&put(), To::Everyone).unwrap();
+        assert_eq!(option_of(&mut m)[1..6], piv.to_be_bytes()[3..]);
+    }
+    let end = g.protect_request(&put(), To::Everyone).unwrap_err();
+    assert_eq!(end, OscoreError::SequenceExhausted);
+}
+
+#[test]
+fn a_group_finds_its_requests_and_hides_its_keys() {
+    let mut g = group(1);
+    let (mut m, _) = g.protect_request(&put(), To::Everyone).unwrap();
+    let option = option_of(&mut m).clone();
+    assert!(group(2).matches(&option));
+    assert!(!group_of(2, identity(2), b"g2", b"gm").matches(&option));
+    assert!(!group(2).matches(&[]));
+    let text = format!("{g:?}");
+    assert!(
+        text.starts_with("Group {") && text.contains("members: 2"),
+        "{text}"
+    );
+    assert!(!text.contains("key") && !text.contains("prk"), "{text}");
+}
+
+/// Two different answers to one request must never use the number of the request two times.
+#[test]
+fn each_answer_to_one_request_has_its_own_nonce() {
+    let (mut client, mut server) = (group(1), group(2));
+    let (all, mut binding) = client.protect_request(&put(), To::Everyone).unwrap();
+    let (_, _, mut b) = server.open(&arrive(&all), &policy()).unwrap();
+    let mut numbers = Vec::new();
+    for text in [&b"one"[..], b"two", b"three"] {
+        let mut m = message(server.seal(&mut b, &Response::content(0, text)));
+        let option = option_of(&mut m).clone();
+        let len = usize::from(option.first().map_or(0, |f| f & 7));
+        numbers.push(option.get(1..=len).unwrap_or(&[]).to_vec());
+        let (_, got) = client.unprotect_response(&mut binding, &m).unwrap();
+        assert_eq!(got.payload, text);
+    }
+    assert_eq!(numbers, [vec![], vec![0], vec![1]]);
+}
+
+#[test]
+fn ids_have_seven_bytes_at_most_and_the_group_must_fit() {
+    let mut g = group(1);
+    let key = identity(9).credential().clone();
+    assert!(g.add(&[9; 7], key.clone()).is_ok());
+    assert_eq!(g.add(&[9; 8], key), Err(OscoreError::InvalidId));
+    // The name of a different group in an answer.
+    let (mut client, mut server) = (group(1), group(2));
+    let (all, mut binding) = client.protect_request(&put(), To::Everyone).unwrap();
+    let mut m = answer(&mut server, &all);
+    // Flags, KID context "g2", KID 2.
+    *option_of(&mut m) = [&[0x18, 2][..], b"g2", &[2]].concat();
+    let r = client.unprotect_response(&mut binding, &m);
+    assert_eq!(r.unwrap_err(), OscoreError::UnknownContext);
+    *option_of(&mut m) = [&[0x18, 2][..], b"g1", &[2]].concat();
+    let r = client.unprotect_response(&mut binding, &m);
+    assert_eq!(
+        r.unwrap_err(),
+        OscoreError::DecryptionFailed,
+        "the group fits, the bytes do not"
+    );
+}

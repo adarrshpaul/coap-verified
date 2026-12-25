@@ -66,6 +66,22 @@ static size_t unhex(const char *text, unsigned char *bytes, size_t max) {
     return n;
 }
 
+/* The last request of get(), for "again". */
+static unsigned char request[200];
+static size_t request_len;
+
+/* The same CoAP message in a new record: what a device does if it did not get the answer. */
+static void again(mbedtls_ssl_context *ssl) {
+    unsigned char a[2000];
+    int r = mbedtls_ssl_write(ssl, request, request_len);
+    if (r < 0) die("write", r);
+    do {
+        r = mbedtls_ssl_read(ssl, a, sizeof a);
+    } while (r == MBEDTLS_ERR_SSL_WANT_READ);
+    if (r < 5) printf("again timeout\n");
+    else printf("again %d.%02d message=%d\n", a[1] >> 5, a[1] & 31, a[3]);
+}
+
 /* Sends GET and prints the code, if the request had a connection ID, the size of the answer and
  * the payload. The next request returns the Echo value of this answer, if it has one. */
 static void get(mbedtls_ssl_context *ssl, const char *path) {
@@ -85,6 +101,8 @@ static void get(mbedtls_ssl_context *ssl, const char *path) {
         memcpy(m + n, echo, echo_len);
         n += echo_len;
     }
+    memcpy(request, m, n);
+    request_len = n;
     int r = mbedtls_ssl_write(ssl, m, n);
     if (r < 0) die("write", r);
     int with_cid = last[0] == 25;
@@ -193,6 +211,8 @@ int main(int argc, char **argv) {
     for (int i = 6; i < argc; i++) {
         if (!strcmp(argv[i], "get") && i + 1 < argc) {
             get(&ssl, argv[++i]);
+        } else if (!strcmp(argv[i], "again")) {
+            again(&ssl);
         } else if (!strcmp(argv[i], "upload")) {
             upload(&ssl);
         } else if (!strcmp(argv[i], "sleep") && i + 1 < argc) {

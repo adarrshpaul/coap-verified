@@ -46,6 +46,18 @@
     "./workers-udp": {
       "types": "./dist/workers-udp.d.ts",
       "default": "./dist/workers-udp.js"
+    },
+    "./workers-sockets": {
+      "types": "./dist/workers-sockets.d.ts",
+      "default": "./dist/workers-sockets.js"
+    },
+    "./web-pubsub": {
+      "types": "./dist/web-pubsub.d.ts",
+      "default": "./dist/web-pubsub.js"
+    },
+    "./telemetry": {
+      "types": "./dist/telemetry.d.ts",
+      "default": "./dist/telemetry.js"
     }
   },
   "scripts": {

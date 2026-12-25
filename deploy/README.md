@@ -102,7 +102,9 @@ extra_routes = [
 
 - **Metrics:** `http://GATEWAY:9090/metrics`, only from inside the network. Look at `coap_responses_total{class="5xx"}`,
   `coap_overloaded_total`, `coap_rate_limited_total` and `coap_handshake_failures_total`.
-- **An instance stops:** its devices must make a new DTLS session. Their CoAP library must do that after a timeout. A
+- **An instance stops for an update:** with a cluster, it gives the sessions that use Connection IDs to another gateway. The
+  platform must wait some seconds after SIGTERM.
+- **An instance crashes, or a device has no Connection ID:** its devices must make a new DTLS session. Their CoAP library must do that after a timeout. A
   request that was in progress can run a second time on the new instance, so make handlers safe to repeat. With
   `oscore = true` it does not run a second time.
 - **Scaling on AWS:** the load balancer can send devices to another task when tasks start, stop or change health. Those

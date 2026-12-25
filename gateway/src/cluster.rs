@@ -1,13 +1,15 @@
 //! Several gateways behind one UDP load balancer.
 //!
 //! The balancer selects a gateway from the address of the device. After the address changes, the
-//! datagrams arrive at a gateway that does not have the DTLS session. OpenSSL cannot move a session
-//! to a different process, so the datagram goes to the owner instead. The connection ID begins with
+//! datagrams arrive at a gateway that does not have the DTLS session, so it sends them to the owner. The connection ID begins with
 //! the ID of the owner. The answer goes back the same way, because the NAT router of the device and
 //! the balancer accept it only from there.
 //!
 //! Gateways find each other with a signed message each second. Datagrams of devices stay encrypted
 //! between the gateways, and each frame is signed.
+//!
+//! A gateway that stops gives its sessions to one other gateway (`handover.rs`). That one tells the
+//! others each second which IDs it took over.
 
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
@@ -19,6 +21,7 @@ use openssl::memcmp;
 use openssl::pkey::{PKey, Private};
 use openssl::rand::rand_bytes;
 use openssl::sign::Signer;
+use openssl::symm::{decrypt_aead, encrypt_aead, Cipher};
 
 use crate::cid;
 use crate::net::Route;
@@ -33,6 +36,9 @@ const HEADER: usize = 9;
 const MAX_AGE: u64 = 30;
 /// A gateway that is silent for this time has stopped.
 const SILENT: Duration = Duration::from_secs(5);
+/// A frame is valid from 30 seconds before its time to 30 seconds after it.
+const REMEMBER_TAKEN: Duration = Duration::from_secs(3 * MAX_AGE);
+const NONCE: usize = 12;
 const MAX_PEERS: usize = 1000;
 /// A gateway that stops leaves DNS first and then ends its exchanges. Until then it needs its peers.
 const KEEP_ADDRESS: Duration = Duration::from_secs(60);
@@ -44,15 +50,33 @@ pub enum Frame<'a> {
     ToOwner(Route, &'a [u8]),
     /// An answer for a device, for the gateway that has the way to it.
     ToDevice(Route, &'a [u8]),
+    /// A session for this gateway, encrypted.
+    Session(NodeId, &'a [u8]),
+    /// The gateway got this session, so do not send it again.
+    Taken(cid::Cid),
+    /// The first gateway has the sessions of the others.
+    Adopted(NodeId, Vec<NodeId>),
+}
+
+struct Neighbour {
+    address: SocketAddr,
+    seen: Instant,
+    since: Instant,
 }
 
 pub struct Cluster {
     key: PKey<Private>,
+    session_key: [u8; 32],
     id: NodeId,
-    peers: HashMap<NodeId, (SocketAddr, Instant)>,
+    peers: HashMap<NodeId, Neighbour>,
+    /// Gateways that stopped, and who has their sessions.
+    adopted: HashMap<NodeId, (NodeId, Instant)>,
+    /// Sessions that this gateway took, for longer than a copy of the frame is valid. A second start
+    /// with the same counters would break the encryption.
+    taken: HashMap<cid::Cid, Instant>,
 }
 
-fn put_address(out: &mut Vec<u8>, ip: Option<IpAddr>) {
+pub fn put_address(out: &mut Vec<u8>, ip: Option<IpAddr>) {
     match ip {
         None => out.push(0),
         Some(IpAddr::V4(ip)) => {
@@ -66,7 +90,7 @@ fn put_address(out: &mut Vec<u8>, ip: Option<IpAddr>) {
     }
 }
 
-fn take_address(bytes: &[u8]) -> Option<(Option<IpAddr>, &[u8])> {
+pub fn take_address(bytes: &[u8]) -> Option<(Option<IpAddr>, &[u8])> {
     let (&len, rest) = bytes.split_first()?;
     let (ip, rest) = rest.split_at_checked(usize::from(len))?;
     let ip = match len {
@@ -87,10 +111,19 @@ impl Cluster {
     pub fn new(key: &[u8]) -> Result<Self, ErrorStack> {
         let mut id = [0; ID_LEN];
         rand_bytes(&mut id)?;
+        let key = PKey::hmac(key)?;
+        let mut session_key = [0; 32];
+        let mut derive = Signer::new(MessageDigest::sha256(), &key)?;
+        // The text does not begin like a frame, so no tag shows a part of this key.
+        derive.update(b"coap-gateway session key")?;
+        derive.sign(&mut session_key)?;
         Ok(Self {
-            key: PKey::hmac(key)?,
+            key,
+            session_key,
             id,
             peers: HashMap::new(),
+            adopted: HashMap::new(),
+            taken: HashMap::new(),
         })
     }
 
@@ -107,7 +140,47 @@ impl Cluster {
     pub fn owner(&self, datagram: &[u8]) -> Option<SocketAddr> {
         let cid = cid::of(datagram)?;
         let id = NodeId::try_from(&cid[..ID_LEN]).ok()?;
-        Some(self.peers.get(&id)?.0)
+        let id = self.adopted.get(&id).map_or(id, |(owner, _)| *owner);
+        Some(self.peers.get(&id)?.address)
+    }
+
+    /// Who gets the sessions of this gateway: the one that joined last. In an update, the older ones
+    /// stop too.
+    pub fn successor(&self) -> Option<(NodeId, SocketAddr)> {
+        let last = self.peers.iter().max_by_key(|(id, p)| (p.since, **id))?;
+        Some((*last.0, last.1.address))
+    }
+
+    /// Encrypts a session for one gateway. No other one accepts it.
+    pub fn seal(&self, to: NodeId, session: &[u8]) -> Result<Vec<u8>, ErrorStack> {
+        let (mut nonce, mut tag) = ([0; NONCE], [0; TAG]);
+        rand_bytes(&mut nonce)?;
+        let cipher = Cipher::aes_256_gcm();
+        let data = encrypt_aead(
+            cipher,
+            &self.session_key,
+            Some(&nonce),
+            &to,
+            session,
+            &mut tag,
+        )?;
+        Ok([&nonce[..], &data, &tag].concat())
+    }
+
+    /// `None` if the session is for a different gateway.
+    pub fn open(&self, to: NodeId, sealed: &[u8]) -> Option<Vec<u8>> {
+        let (nonce, rest) = sealed.split_at_checked(NONCE)?;
+        let (data, tag) = rest.split_at_checked(rest.len().checked_sub(TAG)?)?;
+        if to != self.id {
+            return None;
+        }
+        let cipher = Cipher::aes_256_gcm();
+        decrypt_aead(cipher, &self.session_key, Some(nonce), &to, data, tag).ok()
+    }
+
+    /// Says if this is the first time that the session arrives.
+    pub fn take(&mut self, session: cid::Cid, now: Instant) -> bool {
+        self.taken.insert(session, now).is_none()
     }
 
     fn tag(&self, body: &[u8]) -> Result<Vec<u8>, ErrorStack> {
@@ -127,11 +200,24 @@ impl Cluster {
             Frame::Hello(_) => (1, None),
             Frame::ToOwner(r, d) => (2, Some((r, d))),
             Frame::ToDevice(r, d) => (3, Some((r, d))),
+            Frame::Session(..) => (4, None),
+            Frame::Taken(_) => (5, None),
+            Frame::Adopted(..) => (6, None),
         };
         let mut out = vec![kind];
         out.extend(time.to_be_bytes());
-        if let Frame::Hello(id) = frame {
-            out.extend(id);
+        match frame {
+            Frame::Hello(id) => out.extend(id),
+            Frame::Session(to, sealed) => {
+                out.extend(to);
+                out.extend(*sealed);
+            }
+            Frame::Taken(session) => out.extend(session),
+            Frame::Adopted(owner, ids) => {
+                out.extend(owner);
+                out.extend(ids.iter().flatten());
+            }
+            Frame::ToOwner(..) | Frame::ToDevice(..) => {}
         }
         if let Some((route, datagram)) = content {
             put_address(&mut out, Some(route.peer.ip()));
@@ -145,7 +231,7 @@ impl Cluster {
     }
 
     /// `None` for a frame that no gateway of this cluster made, or that is old.
-    fn unpack<'a>(&self, from: SocketAddr, bytes: &'a [u8]) -> Option<Frame<'a>> {
+    pub fn unpack<'a>(&self, from: SocketAddr, bytes: &'a [u8]) -> Option<Frame<'a>> {
         let (body, tag) = bytes.split_at_checked(bytes.len().checked_sub(TAG)?)?;
         let (header, rest) = body.split_at_checked(HEADER)?;
         let expected = self.tag(body).ok()?;
@@ -156,8 +242,18 @@ impl Cluster {
         if time.abs_diff(unix_time()) > MAX_AGE {
             return None;
         }
-        if header[0] == 1 {
-            return Some(Frame::Hello(rest.try_into().ok()?));
+        match header[0] {
+            1 => return Some(Frame::Hello(rest.try_into().ok()?)),
+            4 => {
+                let (to, sealed) = rest.split_at_checked(ID_LEN)?;
+                return Some(Frame::Session(to.try_into().ok()?, sealed));
+            }
+            5 => return Some(Frame::Taken(rest.try_into().ok()?)),
+            6 => {
+                let mut ids = rest.chunks_exact(ID_LEN).filter_map(|c| c.try_into().ok());
+                return Some(Frame::Adopted(ids.next()?, ids.collect()));
+            }
+            _ => {}
         }
         let (ip, rest) = take_address(rest)?;
         let (port, rest) = rest.split_at_checked(2)?;
@@ -181,11 +277,20 @@ impl Cluster {
     /// gateway from a different address is a copy.
     fn hello(&mut self, id: NodeId, from: SocketAddr, now: Instant) {
         let ok = match self.peers.get(&id) {
-            Some((address, seen)) => *address == from || now.duration_since(*seen) >= SILENT,
+            Some(p) => p.address == from || now.duration_since(p.seen) >= SILENT,
             None => self.peers.len() < MAX_PEERS,
         };
         if ok && id != self.id {
-            self.peers.insert(id, (from, now));
+            let since = self.peers.get(&id).map_or(now, |p| p.since);
+            let address = from;
+            self.peers.insert(
+                id,
+                Neighbour {
+                    address,
+                    seen: now,
+                    since,
+                },
+            );
         }
     }
 
@@ -202,16 +307,26 @@ impl Cluster {
             return None;
         }
         let frame = self.unpack(from, bytes)?;
-        if let Frame::Hello(id) = frame {
-            self.hello(id, from, now);
-            return None;
+        match frame {
+            Frame::Hello(id) => self.hello(id, from, now),
+            Frame::Adopted(owner, ids) => {
+                if self.peers.get(&owner).is_some_and(|p| p.address == from) {
+                    let ids = ids.into_iter().take(MAX_PEERS);
+                    self.adopted.extend(ids.map(|id| (id, (owner, now))));
+                }
+            }
+            other => return Some(other),
         }
-        Some(frame)
+        None
     }
 
     pub fn tick(&mut self, now: Instant) {
         self.peers
+            .retain(|_, p| now.duration_since(p.seen) < SILENT);
+        self.adopted
             .retain(|_, (_, seen)| now.duration_since(*seen) < SILENT);
+        self.taken
+            .retain(|_, at| now.duration_since(*at) < REMEMBER_TAKEN);
     }
 }
 
@@ -372,5 +487,62 @@ mod tests {
         let new = "10.0.0.4:5685".parse().unwrap();
         a.hello([9, 9, 9], new, now + SILENT);
         assert_eq!(a.owner(&datagram), Some(new));
+    }
+
+    #[test]
+    fn a_session_is_for_one_gateway_and_one_time() {
+        let key = [1; 32];
+        let (a, mut b, c) = (
+            Cluster::new(&key).unwrap(),
+            Cluster::new(&key).unwrap(),
+            Cluster::new(&key).unwrap(),
+        );
+        let sealed = a.seal(b.id(), b"session").unwrap();
+        assert!(!sealed.windows(7).any(|w| w == b"session"));
+        assert_eq!(b.open(b.id(), &sealed).unwrap(), b"session");
+        assert_eq!(c.open(b.id(), &sealed), None, "for a different gateway");
+        assert_eq!(c.open(c.id(), &sealed), None, "with a changed receiver");
+        for i in 0..sealed.len() {
+            let mut bad = sealed.clone();
+            bad[i] ^= 1;
+            assert_eq!(b.open(b.id(), &bad), None);
+            assert_eq!(b.open(b.id(), &sealed[..i]), None);
+        }
+        let other = Cluster::new(&[2; 32]).unwrap();
+        assert_eq!(other.open(b.id(), &sealed), None);
+
+        // A copy starts the counters again, as long as its frame is valid.
+        let now = Instant::now();
+        assert!(b.take([5; 8], now));
+        assert!(!b.take([5; 8], now));
+        b.tick(now + Duration::from_secs(2 * MAX_AGE));
+        assert!(!b.take([5; 8], now + Duration::from_secs(2 * MAX_AGE)));
+    }
+
+    #[test]
+    fn the_sessions_of_a_stopped_gateway_are_at_the_newest_one() {
+        let key = [1; 32];
+        let mut a = Cluster::new(&key).unwrap();
+        let now = Instant::now();
+        let at = |port: u16| SocketAddr::from(([10, 0, 0, 1], port));
+        let mut list = Addresses::default();
+        list.update(0, Some(vec![at(1)]), now);
+        assert_eq!(a.successor(), None);
+        let (old, new, gone) = ([1; 3], [2; 3], [9; 3]);
+        a.hello(old, at(1), now);
+        a.hello(new, at(2), now + Duration::from_secs(1));
+        a.hello(old, at(1), now + Duration::from_secs(2));
+        assert_eq!(a.successor(), Some((new, at(2))));
+        let mut datagram = [0; 30];
+        datagram[0] = cid::TLS12_CID;
+        datagram[11..14].copy_from_slice(&gone);
+        assert_eq!(a.owner(&datagram), None);
+        let frame = a.pack(&Frame::Adopted(new, vec![gone])).unwrap();
+        a.receive(at(1), &frame, &list, now);
+        assert_eq!(a.owner(&datagram), None, "only the owner itself says this");
+        a.receive(at(2), &frame, &list, now);
+        assert_eq!(a.owner(&datagram), Some(at(2)));
+        a.tick(now + SILENT);
+        assert_eq!(a.owner(&datagram), None);
     }
 }

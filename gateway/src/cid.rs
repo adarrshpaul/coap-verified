@@ -59,6 +59,22 @@ pub fn number(record: &[u8]) -> u64 {
         .map_or(0, u64::from_be_bytes)
 }
 
+/// Number and nonce of the last encrypted record that OpenSSL wrote.
+pub fn last_written(datagrams: &[Vec<u8>]) -> Option<(u64, u64)> {
+    let encrypted = |r: &&[u8]| r[3..5] == [0, 1];
+    let all = datagrams.iter().flat_map(|d| records(d, 0));
+    let last = all.filter(encrypted).reduce(|_, r| r)?;
+    let nonce = last.get(HEADER..HEADER + NONCE)?.try_into().ok()?;
+    Some((number(last), u64::from_be_bytes(nonce)))
+}
+
+/// What a [`Link`] is made of, except the ID of the session.
+pub struct LinkParts {
+    pub suite: u8,
+    pub keys: [u8; 40],
+    pub client_cid: Vec<u8>,
+}
+
 struct Direction {
     key: [u8; 16],
     iv: [u8; 4],
@@ -189,10 +205,10 @@ impl Link {
     /// `None` until the handshake has a master secret.
     pub fn new(ssl: &SslRef, server_cid: Cid, client_cid: &[u8]) -> Option<Self> {
         let name = ssl.current_cipher()?.name();
-        let (cipher, tag) = match name {
-            n if n.ends_with("AES128-GCM-SHA256") => (Cipher::aes_128_gcm(), 16),
-            n if n.ends_with("AES128-CCM8") => (Cipher::aes_128_ccm(), 8),
-            n if n.ends_with("AES128-CCM") => (Cipher::aes_128_ccm(), 16),
+        let suite = match name {
+            n if n.ends_with("AES128-GCM-SHA256") => 0,
+            n if n.ends_with("AES128-CCM8") => 1,
+            n if n.ends_with("AES128-CCM") => 2,
             _ => return None,
         };
         let (mut master, mut client, mut server) = ([0; 48], [0; 32], [0; 32]);
@@ -201,7 +217,22 @@ impl Link {
         }
         ssl.client_random(&mut client);
         ssl.server_random(&mut server);
-        let block = key_block(&master, &client, &server).ok()?;
+        let parts = LinkParts {
+            suite,
+            keys: key_block(&master, &client, &server).ok()?,
+            client_cid: client_cid.to_vec(),
+        };
+        Self::from_parts(&parts, server_cid)
+    }
+
+    pub fn from_parts(parts: &LinkParts, server_cid: Cid) -> Option<Self> {
+        let (cipher, tag, is_ccm) = match parts.suite {
+            0 => (Cipher::aes_128_gcm(), 16, false),
+            1 => (Cipher::aes_128_ccm(), 8, true),
+            2 => (Cipher::aes_128_ccm(), 16, true),
+            _ => return None,
+        };
+        let block = &parts.keys;
         let direction = |key: usize, iv: usize| {
             Some(Direction {
                 key: block[key..key + 16].try_into().ok()?,
@@ -211,16 +242,56 @@ impl Link {
         Some(Self {
             cipher,
             tag,
-            is_ccm: name.contains("CCM"),
+            is_ccm,
             from_client: direction(0, 32)?,
             from_server: direction(16, 36)?,
             server_cid,
-            client_cid: client_cid.to_vec(),
+            client_cid: parts.client_cid.clone(),
         })
+    }
+
+    pub fn parts(&self) -> LinkParts {
+        let mut keys = [0; 40];
+        let (c, s) = (&self.from_client, &self.from_server);
+        let all = c.key.iter().chain(&s.key).chain(&c.iv).chain(&s.iv);
+        keys.iter_mut().zip(all).for_each(|(to, from)| *to = *from);
+        LinkParts {
+            suite: match (self.is_ccm, self.tag) {
+                (false, _) => 0,
+                (true, 8) => 1,
+                (true, _) => 2,
+            },
+            keys,
+            client_cid: self.client_cid.clone(),
+        }
     }
 
     /// Changes a record from the device into the form that OpenSSL reads.
     pub fn incoming(&self, bytes: &[u8]) -> Option<Vec<u8>> {
+        let (kind, nonce, text) = self.read(bytes)?;
+        let aad = plain_aad(bytes, kind, text.len() as u16);
+        let fragment = seal(self, &self.from_client, nonce, &aad, &text).ok()?;
+        Some(record(kind, bytes, &[], &fragment))
+    }
+
+    /// Encrypts one record in the form that the device expects. The caller never uses a nonce or a
+    /// number again.
+    pub fn write(&self, kind: u8, number: u64, nonce: u64, text: &[u8]) -> Option<Vec<u8>> {
+        let head = [&[kind, 0xfe, 0xfd][..], &number.to_be_bytes()].concat();
+        let nonce = nonce.to_be_bytes();
+        if self.client_cid.is_empty() {
+            let aad = plain_aad(&head, kind, text.len() as u16);
+            let fragment = seal(self, &self.from_server, &nonce, &aad, text).ok()?;
+            return Some(record(kind, &head, &[], &fragment));
+        }
+        let text = [text, &[kind]].concat();
+        let aad = cid_aad(&head, &self.client_cid, text.len() as u16);
+        let fragment = seal(self, &self.from_server, &nonce, &aad, &text).ok()?;
+        Some(record(TLS12_CID, &head, &self.client_cid, &fragment))
+    }
+
+    /// Decrypts a record from the device: type, nonce, content.
+    pub fn read<'a>(&self, bytes: &'a [u8]) -> Option<(u8, &'a [u8], Vec<u8>)> {
         if of(bytes)? != self.server_cid {
             return None;
         }
@@ -232,12 +303,7 @@ impl Link {
             text.pop();
         }
         let kind = text.pop().filter(|k| (20..=23).contains(k))?;
-        if text.is_empty() {
-            return None;
-        }
-        let aad = plain_aad(bytes, kind, text.len() as u16);
-        let fragment = seal(self, &self.from_client, nonce, &aad, &text).ok()?;
-        Some(record(kind, bytes, &[], &fragment))
+        (!text.is_empty()).then_some((kind, nonce, text))
     }
 
     /// Changes the encrypted records of one datagram from OpenSSL into the form that the

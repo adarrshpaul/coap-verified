@@ -53,6 +53,7 @@ fn request_to_js(r: &Request) -> Object {
     set(&o, "query", strings(r.query()));
     set(&o, "options", options_to_js(&r.options));
     set(&o, "payload", Uint8Array::from(r.payload.as_slice()));
+    set(&o, "token", Uint8Array::from(r.context.token()));
     o
 }
 
@@ -116,6 +117,18 @@ pub fn respond(
 #[wasm_bindgen]
 pub fn ws_hello() -> Vec<u8> {
     server::ws_hello()
+}
+
+/// Writes a response as a WebSocket message (RFC 8323), also if no request is in memory.
+#[wasm_bindgen]
+pub fn ws_response(
+    token: &[u8],
+    code: u8,
+    options: &Array,
+    payload: Vec<u8>,
+) -> Result<Vec<u8>, JsError> {
+    let r = response(code, options, payload)?;
+    Ok(server::ws_response(token, &r)?)
 }
 
 #[wasm_bindgen]
@@ -281,6 +294,33 @@ fn response_to_js(r: &Response) -> Object {
 #[wasm_bindgen]
 pub struct OscoreBinding(oscore::Binding);
 
+/// Encrypts what `SecureApp` keeps in the store.
+#[wasm_bindgen]
+pub struct StoreCipher(oscore::StoreCipher);
+
+#[wasm_bindgen]
+impl StoreCipher {
+    #[wasm_bindgen(constructor)]
+    pub fn new(secret: &[u8], salt: &[u8], device_id: &[u8]) -> StoreCipher {
+        Self(oscore::StoreCipher::new(secret, salt, device_id))
+    }
+
+    /// `nonce`: 13 new random bytes.
+    pub fn seal(&self, nonce: &[u8], place: &str, data: &[u8]) -> Result<Vec<u8>, JsError> {
+        let nonce = nonce
+            .try_into()
+            .map_err(|_| JsError::new("the nonce needs 13 bytes"))?;
+        self.0
+            .seal(nonce, place.as_bytes(), data)
+            .ok_or_else(|| JsError::new("too much data"))
+    }
+
+    /// `undefined`: damaged, or from a different place.
+    pub fn open(&self, place: &str, sealed: &[u8]) -> Option<Vec<u8>> {
+        self.0.open(place.as_bytes(), sealed)
+    }
+}
+
 /// OSCORE keys of one device, for servers that share the state in a store.
 #[wasm_bindgen]
 pub struct OscoreKeys(Context);
@@ -335,6 +375,7 @@ impl OscoreKeys {
             recognize,
             ..Policy::default()
         };
+        self.0.accept_blocks();
         let claim = self.0.open_shared(state, &outer, &policy, 1);
         let o = Object::new();
         if let Some(s) = claim.save {
@@ -343,11 +384,56 @@ impl OscoreKeys {
         match claim.result {
             Ok((inner, binding)) => {
                 set(&o, "request", request_to_js(&inner));
+                if let Some(b) = inner.block1() {
+                    let block = Object::new();
+                    set(&block, "num", b.num());
+                    set(&block, "more", b.more());
+                    set(&block, "size", b.size() as u32);
+                    set(&o, "block1", block);
+                }
+                set(&o, "piv", Uint8Array::from(binding.piv()));
                 set(&o, "binding", OscoreBinding(binding));
             }
             Err(r) => set(&o, "refusal", response_to_js(&r)),
         }
         Ok(o)
+    }
+
+    /// Claims the number of one notification. `piv`, `method`, `options` and `payload` are those of
+    /// the request that started the observation. Store `save` as for `open`, then run the handler.
+    /// `undefined`: no numbers are left.
+    pub fn notification(
+        &mut self,
+        state: &[u8],
+        piv: &[u8],
+        method: u8,
+        options: &Array,
+        payload: Vec<u8>,
+        recognize: Vec<u16>,
+    ) -> Result<Option<Object>, JsError> {
+        let state = state
+            .try_into()
+            .ok()
+            .and_then(State::from_bytes)
+            .ok_or_else(|| JsError::new("the stored state is damaged"))?;
+        let mut m = Message::new(Type::Confirmable, Code::from_u8(method), 0);
+        m.options = options_from_js(options)?;
+        m.payload = payload;
+        let policy = Policy {
+            recognize,
+            ..Policy::default()
+        };
+        let Incoming::Request(request) = server::accept(&m.to_vec()?, &policy) else {
+            return Err(JsError::new("not a request"));
+        };
+        let claim = self.0.claim_notification(state, piv, &request);
+        Ok(claim.map(|(state, binding)| {
+            let o = Object::new();
+            set(&o, "save", Uint8Array::from(&state.to_bytes()[..]));
+            set(&o, "request", request_to_js(&request));
+            set(&o, "binding", OscoreBinding(binding));
+            o
+        }))
     }
 
     pub fn seal(

@@ -287,3 +287,260 @@ fn retransmission_times() {
     );
     assert!(*first.first().unwrap() < 2100 && *first.last().unwrap() > 2900);
 }
+
+fn done(e: &mut Endpoint<u8>, peer: u8, mid: u16, size: usize, unverified: bool) -> Option<u64> {
+    let state = State::Done {
+        reply: Some(vec![0; size]),
+    };
+    e.remember(peer, mid, true, None, None, state, size, unverified, 0)
+}
+
+#[test]
+fn the_table_of_requests_is_used_to_the_last_byte() {
+    let new = || {
+        Endpoint::<u8>::new(
+            Config {
+                max_exchanges: 8,
+                max_exchange_bytes: 100,
+                ..Config::default()
+            },
+            1,
+        )
+    };
+    let mids = |e: &Endpoint<u8>| e.by_mid.keys().map(|k| k.1).collect::<Vec<_>>();
+    // One entry can have all bytes, but not one more.
+    assert!(done(&mut new(), 1, 1, 100, false).is_some());
+    assert!(done(&mut new(), 1, 1, 101, false).is_none());
+    // Two entries with exactly all bytes stay. One more byte removes the first.
+    let mut e = new();
+    done(&mut e, 1, 1, 60, false);
+    done(&mut e, 2, 2, 40, false);
+    assert_eq!(mids(&e), [1, 2]);
+    done(&mut e, 3, 3, 1, false);
+    assert_eq!(mids(&e), [2, 3]);
+    audit(&e);
+    // Without a proof: half of the bytes, or one large entry.
+    let mut e = new();
+    done(&mut e, 1, 1, 70, true);
+    assert_eq!(mids(&e), [1]);
+    done(&mut e, 2, 2, 20, true);
+    assert_eq!(mids(&e), [2]);
+    done(&mut e, 3, 3, 30, true);
+    assert_eq!(mids(&e), [2, 3], "50 bytes are half");
+    done(&mut e, 4, 4, 1, true);
+    assert_eq!(mids(&e), [3, 4]);
+    audit(&e);
+    // A peer with a quarter of the bytes loses its own entry, not the older one of a different peer.
+    for (size, left) in [(25, [1, 3]), (24, [2, 3])] {
+        let mut e = new();
+        done(&mut e, 1, 1, 60, false);
+        done(&mut e, 2, 2, size, false);
+        done(&mut e, 2, 3, 30, false);
+        assert_eq!(mids(&e), left, "{size}");
+    }
+}
+
+#[test]
+fn a_pushed_response_has_its_own_place() {
+    let mut e = Endpoint::<u8>::new(Config::default(), 1);
+    e.trust(1, 0);
+    e.push_reliably(&1, &[1], &Response::new(Code::CONTENT), 0);
+    let m = Message::new(Type::Confirmable, Code::GET, 7).option(N::URI_PATH, b"x");
+    let Event::Request(id, _) = e.receive(1, &m.to_vec().unwrap(), 0) else {
+        panic!()
+    };
+    // The acknowledgement goes out first, so the answer is a separate message.
+    let wait = e.config.ack_delay_ms;
+    assert_eq!(e.poll(wait).len(), 1);
+    e.complete(id, &Response::new(Code::CONTENT), wait);
+    assert_eq!(e.outgoing.len(), 2, "both wait for an acknowledgement");
+    for n in 3..8 {
+        e.push_reliably(&1, &[n], &Response::new(Code::CONTENT), wait);
+        done(&mut e, 2, u16::from(n), 1, false);
+        assert_eq!(e.outgoing.len(), usize::from(n));
+    }
+    let shared = e.outgoing.keys().filter(|id| e.exchanges.contains_key(id));
+    assert!(
+        shared.count() <= 1,
+        "only the answer has the number of its request"
+    );
+}
+
+#[test]
+fn trust_can_end_and_random_numbers_differ() {
+    let mut e = Endpoint::<u8>::new(Config::default(), 1);
+    e.trust(1, 0);
+    e.trust(2, 0);
+    e.distrust(&1);
+    assert_eq!([1, 2].map(|p| e.is_trusted(&p, 1)), [false, true]);
+    let mut numbers: Vec<u64> = (0..50).map(|_| e.random()).collect();
+    numbers.sort_unstable();
+    numbers.dedup();
+    assert!(numbers.len() > 40, "{numbers:?}");
+}
+
+#[test]
+fn answers_move_to_a_different_server() {
+    let config = || Config {
+        ack_delay_ms: 100,
+        ..Config::default()
+    };
+    let (mut old, mut new) = (
+        Endpoint::<u8>::new(config(), 1),
+        Endpoint::<u8>::new(config(), 2),
+    );
+    let ask = |mid| {
+        Message::new(Type::Confirmable, Code::POST, mid)
+            .token(&[mid as u8])
+            .to_vec()
+            .unwrap()
+    };
+    let mut open = |mid| {
+        old.trust(1, 0);
+        match old.receive(1, &ask(mid), 0) {
+            Event::Request(id, _) => id,
+            e => panic!("{e:?}"),
+        }
+    };
+    let first = open(1);
+    open(2);
+    let (_, reply) = old
+        .complete(first, &Response::new(Code::CHANGED), 0)
+        .unwrap();
+    old.trust(3, 0);
+    old.receive(3, &ask(5), 0);
+    let list = old.answered(&1, 10);
+    let expected = [(1, Some(reply.clone())), (2, None)];
+    let expected = expected.map(|(message_id, reply)| Answered { message_id, reply });
+    assert_eq!(list, expected, "not the requests of others");
+    assert_eq!(old.answered(&1, EXCHANGE_LIFETIME_MS), []);
+    new.trust(9, 0);
+    // The device already sent a new request, which stays.
+    assert!(matches!(new.receive(9, &ask(2), 0), Event::Request(..)));
+    new.restore(&9, list, 0);
+    audit(&new);
+    assert_eq!(
+        new.receive(9, &ask(1), 0),
+        Event::Send(reply),
+        "the old answer, and no second run"
+    );
+    assert!(matches!(new.receive(9, &ask(3), 0), Event::Request(..)));
+}
+
+#[test]
+fn one_peer_gets_half_of_the_bytes_or_one_transfer() {
+    let config = Config {
+        max_transfer_bytes: 100,
+        ..Config::default()
+    };
+    for (first, second, good) in [
+        (20, 30, true),
+        (20, 31, false),
+        (1, 49, true),
+        (1, 50, false),
+        (60, 1, false),
+    ] {
+        for peer in [1, 2] {
+            let mut all = Transfers::<u8, ()>::new();
+            let t = |size| Transfer {
+                size,
+                value: (),
+                expires: 10,
+            };
+            assert!(all.insert((1, Code::PUT, vec![]), t(first), &config, false, 0));
+            let done = all.insert((peer, Code::POST, vec![]), t(second), &config, false, 0);
+            assert_eq!(done, good || peer == 2, "{first} + {second} for {peer}");
+        }
+    }
+}
+
+#[test]
+fn an_upload_ends_exactly_at_its_time() {
+    let part = |num: u32, more: bool, mid| {
+        let block = BlockValue::new(num, more, 0).unwrap();
+        let m = Message::new(Type::Confirmable, Code::PUT, mid).option(N::URI_PATH, b"x");
+        let m = m
+            .option(N::BLOCK1, block.encode(&mut [0; 4]))
+            .payload(&[1; 16]);
+        m.to_vec().unwrap()
+    };
+    for (late, good) in [(0, false), (1, true)] {
+        let mut e = Endpoint::<u8>::new(
+            Config {
+                verify_addresses: false,
+                ..Config::default()
+            },
+            1,
+        );
+        e.receive(1, &part(0, true, 1), 0);
+        let now = e.config.transfer_lifetime_ms - late;
+        let event = e.receive(1, &part(1, false, 2), now);
+        assert_eq!(matches!(event, Event::Request(..)), good, "{late}");
+    }
+}
+
+#[test]
+fn an_answer_with_exactly_the_free_size_is_not_changed() {
+    let full = |verify_addresses, len| {
+        let mut e = Endpoint::<u8>::new(
+            Config {
+                verify_addresses,
+                ..Config::default()
+            },
+            1,
+        );
+        let m = Message::new(Type::Confirmable, Code::GET, 1).option(N::URI_PATH, b"x");
+        let Event::Request(id, _) = e.receive(1, &m.to_vec().unwrap(), 0) else {
+            panic!()
+        };
+        e.complete(id, &Response::content(42, &vec![1; len]), 0)
+            .unwrap()
+            .1
+    };
+    let mut exact = false;
+    for len in UNVERIFIED_LIMIT - 30..UNVERIFIED_LIMIT + 5 {
+        let (free, normal) = (full(false, len), full(true, len));
+        assert!(normal.len() <= UNVERIFIED_LIMIT);
+        assert_eq!(normal == free, free.len() <= UNVERIFIED_LIMIT, "{len}");
+        exact |= free.len() == UNVERIFIED_LIMIT;
+    }
+    assert!(exact);
+}
+
+#[test]
+fn observations_use_a_limited_number_of_bytes() {
+    for (extra, good) in [(0, true), (1, false)] {
+        let mut e = Endpoint::<u8>::new(
+            Config {
+                max_observers: 9,
+                verify_addresses: false,
+                ..Config::default()
+            },
+            1,
+        );
+        let mut observe = |mid: u16, less: usize| {
+            let m = Message::new(Type::Confirmable, Code::GET, mid).token(&[mid as u8]);
+            let m = m.option(N::URI_PATH, b"x").option(N::OBSERVE, &[]);
+            let Event::Request(id, _) = e.receive(1, &m.to_vec().unwrap(), 0) else {
+                panic!()
+            };
+            if e.observer_bytes > 0 {
+                e.config.max_exchange_bytes = 2 * e.observer_bytes - less;
+            }
+            e.complete(id, &Response::new(Code::CONTENT).option(N::OBSERVE, &[]), 0);
+            e.observers.len()
+        };
+        assert_eq!(observe(1, 0), 1);
+        assert_eq!(observe(2, extra), 1 + usize::from(good));
+    }
+}
+
+#[test]
+fn old_places_of_strangers_are_forgotten() {
+    let mut e = Endpoint::<u8>::new(Config::default(), 1);
+    done(&mut e, 1, 1, 5, true);
+    e.poll(1);
+    assert_eq!(e.finished_unverified.len(), 1);
+    e.poll(EXCHANGE_LIFETIME_MS);
+    assert_eq!((e.finished_unverified.len(), e.len()), (0, 0));
+}

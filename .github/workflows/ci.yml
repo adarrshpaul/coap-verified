@@ -152,7 +152,8 @@ jobs:
           cc -I/tmp/mbedtls/include tests/interop/cid_client.c -L/tmp/mbedtls/library \
             -lmbedtls -lmbedx509 -lmbedcrypto -o /tmp/cid_client
           python tests/interop/cid.py /tmp/cid_client
-          python tests/interop/cluster.py /tmp/cid_client
+          python tests/interop/cluster.py /tmp/cid_client balance
+          python tests/interop/cluster.py /tmp/cid_client update
       - name: aiocoap over a network that loses 15% of the packets
         if: ${{ !cancelled() }}
         run: |
@@ -189,12 +190,15 @@ jobs:
           - cloud: aws
             start: docker run -d -p 8000:8000 amazon/dynamodb-local:3.3.2
             port: 8000
+            python: boto3
           - cloud: azure
             start: docker run -d -p 10002:10002 mcr.microsoft.com/azure-storage/azurite:3.38.0 azurite-table --tableHost 0.0.0.0 --skipApiVersionCheck
             port: 10002
+            python: azure-data-tables
           - cloud: gcp
             start: docker run -d -p 8080:8080 gcr.io/google.com/cloudsdktool/google-cloud-cli:emulators gcloud emulators firestore start --host-port=0.0.0.0:8080
             port: 8080
+            python: google-cloud-firestore
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
@@ -209,6 +213,10 @@ jobs:
           timeout 120 sh -c 'until nc -z 127.0.0.1 ${{ matrix.port }}; do sleep 1; done'
           sleep 3
           cd deploy/function && timeout 120 node test-stores.mjs ${{ matrix.cloud }}
+      - run: |
+          python3 -m venv /tmp/v
+          /tmp/v/bin/pip install -q ./bindings/python ${{ matrix.python }}
+          cd bindings/python/tests && timeout 120 /tmp/v/bin/python stores_emulator.py ${{ matrix.cloud }}
 
   etsi:
     name: ETSI plugtest list, with the Californium checker

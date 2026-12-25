@@ -16,7 +16,7 @@
 //! the encryption breaks. Before you send, save the result of [`Context::reserve`] in permanent
 //! memory. After a restart, also after a crash, give it to [`Context::restore`] (Appendix B.1).
 //!
-//! Not included: Block1 inside OSCORE, the key update of Appendix B.2, and `Proxy-Uri`. No independent expert has reviewed this module.
+//! Block1 inside OSCORE: see [`Context::accept_blocks`]. Not included: the key update of Appendix B.2, and `Proxy-Uri`. No independent expert has reviewed this module.
 
 use alloc::vec;
 use alloc::vec::Vec;
@@ -28,6 +28,7 @@ use ccm::consts::{U13, U8};
 use ccm::Ccm;
 use hkdf::Hkdf;
 use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
 
 use crate::codec::{body_len, split_body, Writer};
 use crate::hash::same_secret;
@@ -37,6 +38,13 @@ use crate::owned::{collect, sorted, understands, Message, OwnedOption};
 use crate::server::{
     check_request, without_state, Checked, Policy, ReplyContext, Request, Response,
 };
+
+/// A derived key. It is overwritten when it goes out of scope.
+pub(crate) type Secret<const L: usize> = Zeroizing<[u8; L]>;
+
+pub(crate) fn secret<const L: usize>() -> Secret<L> {
+    Zeroizing::new([0; L])
+}
 
 pub(crate) type Aead128 = Ccm<Aes128, U8, U13>;
 
@@ -199,6 +207,39 @@ impl State {
     }
 }
 
+/// Encrypts data that servers keep in a shared store, with a key that only they and the device
+/// have. It is not part of RFC 8613, and its key is different from the keys for messages.
+pub struct StoreCipher<C = SoftwareAes>(C);
+
+impl StoreCipher {
+    /// Give it the secret, the salt and the ID of the device, as for [`Context::new`].
+    pub fn new(master_secret: &[u8], master_salt: &[u8], device_id: &[u8]) -> Self {
+        Self::with_cipher(master_secret, master_salt, device_id)
+    }
+}
+
+impl<C: Cipher> StoreCipher<C> {
+    pub fn with_cipher(master_secret: &[u8], master_salt: &[u8], device_id: &[u8]) -> Self {
+        let kdf = Hkdf::<Sha256>::new(Some(master_salt), master_secret);
+        let mut key = secret();
+        derive(&kdf, device_id, None, "coap-verified store", &mut *key);
+        Self(C::new(&key))
+    }
+
+    /// `nonce` must be random and new for each call. `place` says where the data belongs: the
+    /// data cannot be opened at a different place.
+    pub fn seal(&self, nonce: &[u8; 13], place: &[u8], data: &[u8]) -> Option<Vec<u8>> {
+        let mut out = nonce.to_vec();
+        out.extend(self.0.encrypt(nonce, place, data)?);
+        Some(out)
+    }
+
+    pub fn open(&self, place: &[u8], sealed: &[u8]) -> Option<Vec<u8>> {
+        let (nonce, data) = sealed.split_first_chunk::<13>()?;
+        self.0.decrypt(nonce, place, data)
+    }
+}
+
 /// Connects a response to its request. Keep it until the last response or notification.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Binding {
@@ -212,6 +253,14 @@ pub struct Binding {
     newest: Option<u64>,
     /// Server: the Accept and Block2 options of the inner request.
     reply: Option<ReplyContext>,
+}
+
+impl Binding {
+    /// The number of the request. Keep it with an observation, see
+    /// [`Context::claim_notification`].
+    pub fn piv(&self) -> &[u8] {
+        &self.piv
+    }
 }
 
 /// The result of [`Context::open_shared`].
@@ -239,6 +288,8 @@ pub struct Context<C = SoftwareAes> {
     reserved: Option<u64>,
     /// The replay window is lost. The next request must have this Echo value.
     recovering: Option<[u8; 8]>,
+    /// The caller joins the blocks of an upload.
+    uploads: bool,
 }
 
 impl<C> core::fmt::Debug for Context<C> {
@@ -480,7 +531,12 @@ pub(crate) fn read_text(text: &[u8]) -> Result<Opened, OscoreError> {
 }
 
 /// The inner request with the options for proxies.
-pub(crate) fn join_request(request: &Request, opened: Opened, policy: &Policy) -> Checked {
+pub(crate) fn join_request(
+    request: &Request,
+    opened: Opened,
+    policy: &Policy,
+    uploads: bool,
+) -> Checked {
     let (method, inner, payload) = opened;
     let outer_observe = request.option(N::OBSERVE).is_some();
     let mut options: Vec<OwnedOption> = request
@@ -495,8 +551,13 @@ pub(crate) fn join_request(request: &Request, opened: Opened, policy: &Policy) -
             .filter(|(n, _)| !is_outer(*n) && (*n != N::OBSERVE || outer_observe)),
     );
     options.sort_by_key(|(n, _)| *n);
-    check_request(method, options, &payload, request.context.inner(), policy)
-        .and_then(without_state)
+    check_request(method, options, &payload, request.context.inner(), policy).and_then(|r| {
+        if uploads {
+            Ok(r)
+        } else {
+            without_state(r)
+        }
+    })
 }
 
 /// The inner response. The second value is the sequence number of a notification.
@@ -629,8 +690,8 @@ impl<C: Cipher> Context<C> {
         }
         let kdf = Hkdf::<Sha256>::new(Some(master_salt), master_secret);
         let key = |id: &[u8]| {
-            let mut key = [0; 16];
-            derive(&kdf, id, id_context.as_deref(), "Key", &mut key);
+            let mut key = secret();
+            derive(&kdf, id, id_context.as_deref(), "Key", &mut *key);
             C::new(&key)
         };
         let mut common_iv = [0; 13];
@@ -645,6 +706,7 @@ impl<C: Cipher> Context<C> {
             state: State::default(),
             reserved: None,
             recovering: None,
+            uploads: false,
         })
     }
 
@@ -897,7 +959,7 @@ impl<C: Cipher> Context<C> {
             newest: None,
             reply: None,
         };
-        match join_request(request, opened, policy) {
+        match join_request(request, opened, policy, self.uploads) {
             Ok(inner) => {
                 binding.reply = Some(inner.context.clone());
                 Ok((inner, binding))
@@ -907,6 +969,45 @@ impl<C: Cipher> Context<C> {
                 Err(self.seal(&mut binding, &response))
             }
         }
+    }
+
+    /// Server: from now on, [`Context::open_shared`] also gives you single blocks of an upload.
+    ///
+    /// You must join them: look at [`Request::block1`], keep the payload, and answer 2.31
+    /// (Continue) until the last block. Without this call, such a request gets 4.02.
+    pub fn accept_blocks(&mut self) {
+        self.uploads = true;
+    }
+
+    /// Server: reserves the number of one notification, if several servers share the [`State`].
+    ///
+    /// `piv` is [`Binding::piv`] of the request that started the observation, and `request` is
+    /// that request, decrypted. Save the returned state on the condition that the stored one did
+    /// not change. Only then read the resource and call [`Context::seal`]: so a higher number
+    /// never has an older value. `None`: the numbers are used up, or `piv` is not valid.
+    pub fn claim_notification(
+        &mut self,
+        stored: State,
+        piv: &[u8],
+        request: &Request,
+    ) -> Option<(State, Binding)> {
+        let number = stored.sender_sequence;
+        if number > MAX_SEQUENCE || piv.is_empty() || piv.len() > 5 {
+            return None;
+        }
+        self.state = stored;
+        self.recovering = None;
+        self.state.sender_sequence = number + 1;
+        self.reserved = Some(self.state.sender_sequence);
+        let binding = Binding {
+            kid: self.recipient_id.clone(),
+            piv: piv.to_vec(),
+            nonce_used: true,
+            own: Some(number..number + 1),
+            newest: None,
+            reply: Some(request.context.clone()),
+        };
+        Some((self.state, binding))
     }
 
     /// Server: encrypts a response or a notification for [`Endpoint::complete`] or

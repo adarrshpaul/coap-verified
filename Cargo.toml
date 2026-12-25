@@ -15,7 +15,7 @@ default = ["std"]
 std = ["alloc"]
 alloc = []
 # Object security (RFC 8613). Uses the RustCrypto crates.
-oscore = ["alloc", "dep:aes", "dep:ccm", "dep:hkdf", "dep:sha2"]
+oscore = ["alloc", "dep:aes", "dep:ccm", "dep:hkdf", "dep:sha2", "dep:zeroize"]
 # Key exchange for OSCORE (RFC 9528 and RFC 9668).
 edhoc = ["oscore", "dep:p256"]
 # Encryption for groups (RFC 10021).
@@ -27,11 +27,15 @@ ccm = { version = "0.5", default-features = false, features = ["alloc"], optiona
 hkdf = { version = "0.12", default-features = false, optional = true }
 p256 = { version = "0.14", default-features = false, features = ["ecdh"], optional = true }
 sha2 = { version = "0.10", default-features = false, optional = true }
+zeroize = { version = "1.8", default-features = false, features = ["alloc"], optional = true }
 
 [dev-dependencies]
 proptest = "1.4"
 hex-literal = "0.4"
 coap-lite = "0.13"
+hkdf = "0.12"
+p256 = { version = "0.14", default-features = false, features = ["ecdh"] }
+sha2 = "0.10"
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
@@ -54,5 +58,10 @@ name = "group"
 required-features = ["group"]
 
 # Full debug data for each test program took several GB. Line numbers are enough.
+# macOS does not load the Python library after Rust 1.97 strips it: "mis-aligned LINKEDIT".
+[profile.python]
+inherits = "release"
+strip = "none"
+
 [profile.dev]
 debug = "line-tables-only"

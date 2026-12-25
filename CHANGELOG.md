@@ -11,6 +11,12 @@ No version is on crates.io, npm or PyPI yet.
 - Fuzzing against libcoap, Kani proofs, ETSI tests, simulations and weekly mutation testing.
 - Test packets for other CoAP libraries in `vectors`.
 
+- `SecureApp` for Python, and large uploads and Observe in both languages.
+- Push to quiet devices over WebSockets, on Workers and Azure Web PubSub.
+- `Telemetry`: batches to Kinesis, IoT Core, Event Hubs, Pub/Sub and Cloudflare Queues.
+- Gateways give their DTLS sessions to another gateway when they stop, if the device uses Connection IDs.
+- A release workflow for crates.io, npm and PyPI. It has not published anything.
+
 ### Changed
 - **Rust 1.88 is necessary** (before: 1.82). The crates below `p256` 0.14 need it.
 - Servers send only small answers until a client proves its address. `verify_addresses` changes that.
@@ -19,7 +25,8 @@ No version is on crates.io, npm or PyPI yet.
 - `p256` 0.14 instead of 0.13, because of
   [RUSTSEC-2026-0387](https://rustsec.org/advisories/RUSTSEC-2026-0387): operations that should always take the same time
   could depend on secret values. EDHOC and Group OSCORE use this crate.
-- 33 faults in our own code: [the list](docs/EVIDENCE.md#what-the-judges-found).
+- Derived keys are erased from the heap after use.
+- 34 faults in our own code: [the list](docs/EVIDENCE.md#what-the-judges-found).
 
 ## 0.1.0
 

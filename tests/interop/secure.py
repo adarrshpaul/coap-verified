@@ -28,6 +28,7 @@ CLIENT = next(
     None,
 )
 KEY, OTHER = "00112233445566778899aabbccddeeff", "ffeeddccbbaa99887766554433221100"
+THIRD = "0f1e2d3c4b5a69788796a5b4c3d2e1f0"
 BIG = "0123456789abcdef" * 300
 
 

@@ -1,5 +1,6 @@
 import { CoapApp, CoapResponse, type RawRequest } from './app.js';
 import { senderOf, type PlainResponse } from './secure.js';
+import { deviceFromQuery, deviceName, type SocketDevice } from './sockets.js';
 
 interface Namespace {
   idFromName(name: string): any;
@@ -14,11 +15,15 @@ export interface DeviceRouterOptions {
    * runs before the object is called.
    */
   isKnown: (kid: Uint8Array, kidContext?: Uint8Array) => boolean | Promise<boolean>;
+  /**
+   * Sends WebSockets with `?kid=<hex>` in the address to the object of the device. Its class needs
+   * the methods of `DeviceSockets`. These devices need no token, because their messages are
+   * encrypted. Without the `kid`, a WebSocket works like HTTP: with the token, and without Observe.
+   */
+  sockets?: boolean;
   /** As in `CoapAppOptions`, for callers over HTTP. */
   token?: string | ((env: any) => string | undefined);
 }
-
-const hex = (b: Uint8Array) => Array.from(b, (x) => x.toString(16).padStart(2, '0')).join('');
 
 /**
  * Sends each encrypted request to the Durable Object of its device. The object is selected by the
@@ -41,11 +46,23 @@ export class DeviceRouter extends CoapApp {
     if (!sender || !(await this.#options.isKnown(sender.kid, sender.kidContext))) {
       return new CoapResponse('Security context not found', { code: '4.01' });
     }
-    const namespace = this.#options.namespace();
-    const context = sender.kidContext ? hex(sender.kidContext) : 'none';
-    const stub = namespace.get(namespace.idFromName(`${context}-${hex(sender.kid)}`));
-    const r = (await stub.answer(raw)) as PlainResponse;
+    const r = (await this.#object(sender).answer(raw)) as PlainResponse;
     const code = `${r.code >> 5}.${String(r.code & 31).padStart(2, '0')}`;
     return new CoapResponse(r.payload, { code, options: r.options });
+  }
+
+  #object(device: SocketDevice): any {
+    const namespace = this.#options.namespace();
+    return namespace.get(namespace.idFromName(deviceName(device)));
+  }
+
+  protected override async upgrade(request: Request, allowed: boolean): Promise<Response> {
+    const { searchParams } = new URL(request.url);
+    if (!this.#options.sockets || !searchParams.has('kid')) return super.upgrade(request, allowed);
+    const device = deviceFromQuery((name) => searchParams.get(name));
+    if (!device || !(await this.#options.isKnown(device.kid, device.kidContext))) {
+      return new Response(null, { status: 401 });
+    }
+    return this.#object(device).fetch(request);
   }
 }

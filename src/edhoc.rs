@@ -47,10 +47,11 @@ use p256::ecdh::diffie_hellman;
 use p256::elliptic_curve::sec1::ToSec1Point;
 use p256::{PublicKey, Sec1Point, SecretKey};
 use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
 
 use crate::message::Code;
 use crate::option::OptionNumber as N;
-use crate::oscore::{head, kid_of, Context};
+use crate::oscore::{head, kid_of, secret, Context, Secret};
 use crate::owned::Message;
 use crate::server::{Request, Response};
 
@@ -66,7 +67,7 @@ const MAX_MESSAGE: usize = 1024;
 /// An exchange must finish in this time.
 const SESSION_LIFETIME_MS: u64 = 60_000;
 
-type Hash = [u8; 32];
+type Hash = [u8; 32]; // Public. Keys are `Secret`.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -324,9 +325,11 @@ fn x_of(key: &PublicKey) -> [u8; 32] {
     x
 }
 
-pub(crate) fn shared(private: &SecretKey, public: &PublicKey) -> [u8; 32] {
-    let secret = diffie_hellman(private.to_nonzero_scalar(), public.as_affine());
-    (*secret.raw_secret_bytes()).into()
+pub(crate) fn shared(private: &SecretKey, public: &PublicKey) -> Secret<32> {
+    let mut out = secret();
+    let shared = diffie_hellman(private.to_nonzero_scalar(), public.as_affine());
+    out.copy_from_slice(shared.raw_secret_bytes());
+    out
 }
 
 fn private_key(bytes: &[u8; 32]) -> Result<SecretKey> {
@@ -407,37 +410,39 @@ fn hash(parts: &[&[u8]]) -> Hash {
     h.finalize().into()
 }
 
-fn extract(salt: &[u8], secret: &[u8; 32]) -> Hash {
-    Hkdf::<Sha256>::extract(Some(salt), secret).0.into()
+fn extract(salt: &[u8], input: &Secret<32>) -> Secret<32> {
+    let mut out = secret();
+    out.copy_from_slice(&Hkdf::<Sha256>::extract(Some(salt), &**input).0);
+    out
 }
 
-fn kdf(prk: &Hash, label: u8, context: &[u8], out: &mut [u8]) {
+fn kdf(prk: &Secret<32>, label: u8, context: &[u8], out: &mut [u8]) {
     let mut info = vec![label];
     info.extend(bstr(context));
     head(&mut info, 0, out.len());
     // It fails only for more than 8160 bytes. A message has at most MAX_MESSAGE.
-    let done = Hkdf::<Sha256>::from_prk(prk).map(|k| k.expand(&info, out));
+    let done = Hkdf::<Sha256>::from_prk(&**prk).map(|k| k.expand(&info, out));
     debug_assert!(matches!(done, Ok(Ok(()))));
 }
 
-fn derive<const L: usize>(prk: &Hash, label: u8, context: &[u8]) -> [u8; L] {
-    let mut out = [0; L];
-    kdf(prk, label, context, &mut out);
+fn derive<const L: usize>(prk: &Secret<32>, label: u8, context: &[u8]) -> Secret<L> {
+    let mut out = secret();
+    kdf(prk, label, context, &mut *out);
     out
 }
 
-fn xor_keystream(prk_2e: &Hash, th_2: &Hash, data: &mut [u8]) {
-    let mut stream = vec![0; data.len()];
+fn xor_keystream(prk_2e: &Secret<32>, th_2: &Hash, data: &mut [u8]) {
+    let mut stream = Zeroizing::new(vec![0; data.len()]);
     kdf(prk_2e, 0, th_2, &mut stream);
-    for (a, b) in data.iter_mut().zip(stream) {
+    for (a, b) in data.iter_mut().zip(stream.iter()) {
         *a ^= b;
     }
 }
 
 /// Encrypts or decrypts message 3 (`label` 3) or 4 (`label` 8).
-fn aead(prk: &Hash, label: u8, th: &Hash, text: &[u8], encrypt: bool) -> Option<Vec<u8>> {
-    let key = Ccm::<Aes128, U8, U13>::new(&derive::<16>(prk, label, th).into());
-    let nonce = derive::<13>(prk, label + 1, th).into();
+fn aead(prk: &Secret<32>, label: u8, th: &Hash, text: &[u8], encrypt: bool) -> Option<Vec<u8>> {
+    let key = Ccm::<Aes128, U8, U13>::new((&*derive::<16>(prk, label, th)).into());
+    let nonce = (*derive::<13>(prk, label + 1, th)).into();
     let aad = [&b"\x83\x68Encrypt0\x40"[..], &bstr(th)].concat();
     let payload = Payload {
         msg: text,
@@ -458,40 +463,53 @@ fn equal(a: &[u8], b: &[u8; 8]) -> bool {
 /// The state after `message_2`.
 #[derive(Clone)]
 struct Two {
-    prk_3e2m: Hash,
+    prk_3e2m: Secret<32>,
     mac: [u8; 8],
 }
 
-fn two(th_2: &Hash, prk_2e: &Hash, g_rx: &[u8; 32], c_r: &[u8], r: &Credential, ead: &[u8]) -> Two {
-    let prk_3e2m = extract(&derive::<32>(prk_2e, 1, th_2), g_rx);
+fn two(
+    th_2: &Hash,
+    prk_2e: &Secret<32>,
+    g_rx: &Secret<32>,
+    c_r: &[u8],
+    r: &Credential,
+    ead: &[u8],
+) -> Two {
+    let prk_3e2m = extract(&*derive::<32>(prk_2e, 1, th_2), g_rx);
     let context = [&identifier(c_r)[..], &r.id(), &bstr(th_2), &r.ccs, ead].concat();
-    let mac = derive(&prk_3e2m, 2, &context);
+    let mac = *derive(&prk_3e2m, 2, &context);
     Two { prk_3e2m, mac }
 }
 
 /// The state after `message_3`.
 struct Three {
-    prk_4e3m: Hash,
+    prk_4e3m: Secret<32>,
     mac: [u8; 8],
 }
 
-fn three(prk_3e2m: &Hash, th_3: &Hash, g_iy: &[u8; 32], i: &Credential, ead: &[u8]) -> Three {
-    let prk_4e3m = extract(&derive::<32>(prk_3e2m, 5, th_3), g_iy);
+fn three(
+    prk_3e2m: &Secret<32>,
+    th_3: &Hash,
+    g_iy: &Secret<32>,
+    i: &Credential,
+    ead: &[u8],
+) -> Three {
+    let prk_4e3m = extract(&*derive::<32>(prk_3e2m, 5, th_3), g_iy);
     let context = [&i.id()[..], &bstr(th_3), &i.ccs, ead].concat();
-    let mac = derive(&prk_4e3m, 6, &context);
+    let mac = *derive(&prk_4e3m, 6, &context);
     Three { prk_4e3m, mac }
 }
 
 /// The OSCORE Master Secret and Master Salt (Appendix A.1).
-fn oscore_keys(prk_4e3m: &Hash, th_4: &Hash) -> ([u8; 16], [u8; 8]) {
-    let prk_out: Hash = derive(prk_4e3m, 7, th_4);
-    let exporter: Hash = derive(&prk_out, 10, &[]);
+fn oscore_keys(prk_4e3m: &Secret<32>, th_4: &Hash) -> (Secret<16>, Secret<8>) {
+    let prk_out: Secret<32> = derive(prk_4e3m, 7, th_4);
+    let exporter: Secret<32> = derive(&prk_out, 10, &[]);
     (derive(&exporter, 0, &[]), derive(&exporter, 1, &[]))
 }
 
-fn context(prk_4e3m: &Hash, th_4: &Hash, sender: &[u8], recipient: &[u8]) -> Result<Context> {
+fn context(prk_4e3m: &Secret<32>, th_4: &Hash, sender: &[u8], recipient: &[u8]) -> Result<Context> {
     let (secret, salt) = oscore_keys(prk_4e3m, th_4);
-    Context::new(&secret, &salt, sender, recipient, None).map_err(|_| EdhocError::InvalidId)
+    Context::new(&*secret, &*salt, sender, recipient, None).map_err(|_| EdhocError::InvalidId)
 }
 
 /// `ID_CRED, MAC, ? EAD` from a plaintext.
@@ -559,7 +577,7 @@ pub struct Session {
     pub peer: usize,
     c_r: Vec<u8>,
     message_3: Vec<u8>,
-    prk_4e3m: Hash,
+    prk_4e3m: Secret<32>,
     th_4: Hash,
 }
 
@@ -698,7 +716,7 @@ struct Pending {
     c_r: [u8; 5],
     c_i: Vec<u8>,
     y: SecretKey,
-    prk_3e2m: Hash,
+    prk_3e2m: Secret<32>,
     th_3: Hash,
     expires: u64,
     /// The client proved its address.
@@ -867,7 +885,7 @@ impl Responder {
         peer_key: &PublicKey,
         message_1: &Hash,
         c_r: &[u8],
-    ) -> (Vec<u8>, Hash, Hash) {
+    ) -> (Vec<u8>, Secret<32>, Hash) {
         let me = &self.me.credential;
         let g_y = x_of(&y.public_key());
         let th_2 = hash(&[&bstr(&g_y), &bstr(message_1)]);
