@@ -13,19 +13,25 @@ const [DOOR, LAMP] = Object.keys(secrets);
 const none = new Uint8Array();
 const open = new Set();
 
+const key = (message) => Buffer.from(message.token).toString('hex');
+
 /** One socket is one address, so one flow. */
 function address() {
   const socket = createSocket('udp4');
   open.add(socket);
   const waiting = new Map();
   socket.on('message', (b) => {
-    waiting.get(decode(b).messageId)?.(b);
+    const m = decode(b);
+    // A slow server first sends an empty acknowledgement, and the answer later with its own message ID (RFC 7252
+    // section 5.2.2). So the token finds the request, not the message ID.
+    if (m.code === '0.00') return;
+    if (m.type === 'CON') socket.send(encode({ type: 'ACK', code: '0.00', messageId: m.messageId }), port, host);
+    waiting.get(key(m))?.(b);
   });
   return {
     async send(bytes, wait = 20_000) {
-      const id = decode(bytes).messageId;
+      const reply = new Promise((done) => waiting.set(key(decode(bytes)), done));
       const end = Date.now() + wait;
-      const reply = new Promise((done) => waiting.set(id, done));
       while (Date.now() < end) {
         socket.send(bytes, port, host);
         const r = await Promise.race([reply, new Promise((done) => setTimeout(done, 1500))]);

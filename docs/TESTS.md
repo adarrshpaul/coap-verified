@@ -6,12 +6,12 @@
 |---|---|---|
 | Before a commit, about a minute | format, lint, all Rust tests with fewer random cases | your computer: `scripts/check.sh` |
 | Each pull request | everything above, with a short fuzz run | [GitHub](../.github/workflows/ci.yml) |
-| Each night | 10 fuzz targets for 25 minutes in each of 2 modes, 1.2 million random conversations, as many networks and 120,000 simulated clusters | [GitHub](../.github/workflows/nightly.yml) |
+| Each night | 15 fuzz targets for 25 minutes in each of 2 modes, 1.2 million random conversations, as many networks and 120,000 simulated clusters | [GitHub](../.github/workflows/nightly.yml) |
 | Each Sunday | mutation testing of all lines | [GitHub](../.github/workflows/mutation.yml) |
 
 `scripts/check.sh clean` deletes the build output.
 
-- **Fuzzing:** libcoap and our parser read the same random bytes. Ten targets, each with and without debug checks. One of
+- **Fuzzing:** libcoap and our parser read the same random bytes. Fifteen targets, each with and without debug checks. One of
   them gets behind the encryption, where random bytes never come.
 - **Proofs:** Kani checks 7 properties for all inputs of a limited size.
 - **Bad networks:** loss, restarts, new addresses, and 120 simulated days with crashes and damaged memory.
@@ -48,6 +48,12 @@
 | Each claim of the demo page, and the page itself in Chrome | [`claims.rs`](../demo/tests/claims.rs), [`page.py`](../demo/tests/page.py) |
 | Packets of published faults, every cut and every changed bit of them, while a healthy request waits | [`cve_class_regressions`](../tests/cve_class_regressions) |
 | Five CoAP libraries with the same packets: [results](LIBRARIES.md) | [`tests/libraries`](../tests/libraries) |
+| A proxy with its cache: loops, wrong servers, shared observations | [`proxy`](../tests/proxy.rs), [`proxy.py`](../tests/interop/proxy.py) |
+| A directory of devices, with hostile devices | [`rd`](../tests/rd.rs), [`rd.py`](../tests/interop/rd.py) |
+| Access tokens: false, old, revoked and foreign ones | [`ace`](../tests/ace.rs), [`ace.py`](../tests/interop/ace.py) |
+| New keys after a restart, in random histories of loss, repetition and restarts, and with libcoap | [`renew`](../tests/renew.rs), [`renew.py`](../tests/interop/renew.py) |
+| DNS over CoAP, also with false and damaged DNS answers | [`dns`](../tests/dns.rs), [`dns.py`](../tests/interop/dns.py) |
+| CBOR, SenML, multipart and problem details | [`data_formats`](../tests/data_formats.rs) |
 | Link lists and the translation to HTTP | [`links_and_http`](../tests/links_and_http.rs) |
 | EDHOC with lakers and aiocoap, Q-Block with libcoap, groups with aiocoap | [`edhoc.py`](../tests/interop/edhoc.py), [`qblock.py`](../tests/interop/qblock.py), [`group.py`](../tests/interop/group.py) |
 | DTLS Connection IDs with Mbed TLS | [`cid.py`](../tests/interop/cid.py) |

@@ -7,9 +7,9 @@ CoAP is the small UDP cousin of HTTP that sensors, locks and meters speak. This 
 for TypeScript and Python. A TypeScript handler runs unchanged on a server, AWS Lambda, Google Cloud Run, Azure Functions
 and Cloudflare Workers. For microcontrollers, there is a Rust server that needs no heap.
 
-[![The demo: the same attack on two simulated doors. The one without encryption is open](docs/images/demo.png)](demo)
+[![The demo: the same attack on two simulated doors. The one without encryption is open](docs/images/demo.png)](https://coap-verified.pages.dev)
 
-The [demo](demo) puts you between two phones and two door locks. You attack both at the same moment, and only one of them
+The [**live demo**](https://coap-verified.pages.dev) ([source](demo)) puts you between two phones and two door locks. You attack both at the same moment, and only one of them
 uses encryption.
 
 ## Try it
@@ -60,7 +60,8 @@ our servers. Everything runs on GitHub, where you can read the logs.
 
 It is **not** formally verified as a whole. The proofs cover parsing of short messages, number encoding and the OSCORE
 replay window; [the evidence page](docs/EVIDENCE.md#what-the-proofs-cover) says exactly which inputs. No independent
-expert has reviewed the code, it hasn't run in a real cloud account, and we know of nobody who uses it in production.
+expert has reviewed the code, and we know of nobody who uses it in production. Of the clouds, only Cloudflare Workers has
+seen a [real run](docs/CLOUD.md#results), without direct UDP.
 Version 0.2 isn't on crates.io, npm or PyPI yet, so you build it from source.
 
 **We found and repaired many faults in our own code this way.** [All 35 entries](docs/EVIDENCE.md#what-the-judges-found)
@@ -85,6 +86,26 @@ Published faults in CoAP software told us where to look. If you maintain a CoAP 
 against us. The packets are in [`cve_class_regressions`](tests/cve_class_regressions): run
 `cargo test --release --features oscore --test cve_class_regressions`. We also compare how
 [five CoAP libraries](docs/LIBRARIES.md) read the same packets. [The security page](docs/SECURITY.md) has the full list, including the attacks that **still work**.
+
+## Next to other CoAP libraries
+
+| | coap-verified | libcoap | aiocoap | Californium | go-coap |
+|---|---|---|---|---|---|
+| Language | Rust, TypeScript, Python | C | Python | Java | Go |
+| Public since | **October 2026** | 2015 | 2014 | 2015 | 2018 |
+| OSCORE | Part | Yes | Part | Yes | Yes |
+| Group OSCORE | Part | Yes | Part | – | – |
+| EDHOC | Part | – | Part | – | – |
+| DTLS | Part: 1.2, in the gateway | Yes | Part | 1.2 | 1.2 and 1.3 |
+| TCP | Part | Yes | Yes | Part | Yes |
+| Resource Directory | Yes | Part | Yes | – | – |
+| Access tokens (ACE) | Part | – | – | – | – |
+| DNS over CoAP | Part | – | – | – | – |
+| Handlers for cloud functions | Yes | – | – | – | – |
+| Model-checking proofs | Part: 7, for short inputs | – | – | – | – |
+
+"–" means that we found nothing in the project's documentation or source. [The full table](docs/COMPARISON.md) has 28 rows, coap-rs
+and Zephyr, the sources, and advice on which one to use. If you need something with years of production use, it isn't ours.
 
 ## How it fits together
 
@@ -115,13 +136,14 @@ in a real account, [please send the result](docs/CLOUD.md), good or bad.
 | Azure Functions | `app.azure` | `app.azure_function` | unit tests (TypeScript only) |
 | Google Cloud Run functions | `app.node` | `app.cloud_function` | unit tests with sample requests |
 
-Nothing in this table has run in a real cloud account yet. Complete examples:
+The table says how CI checks each one. In a real cloud account, only Workers has run, behind the gateway and over
+WebSockets: [results](docs/CLOUD.md#results). Complete examples:
 [TypeScript](examples/typescript), [Python](examples/python).
 
 ### UDP on Cloudflare Workers, without the gateway
 
 Since 2026-12-16, Workers [receive UDP](https://developers.cloudflare.com/workers/runtime-apis/handlers/connect/) through
-Spectrum, in public beta. Spectrum needs a paid plan. [`worker-udp.mjs`](examples/typescript/worker-udp.mjs) is a complete example.
+Spectrum, in public beta. That needs a domain on a Pro plan or higher, and the paid Spectrum add-on. An address on `workers.dev` cannot receive UDP. [`worker-udp.mjs`](examples/typescript/worker-udp.mjs) is a complete example.
 Know these limits before you use it:
 
 - **No DTLS.** `serveUdpFlow` starts only with `insecure: true`, or with an app that uses OSCORE:
@@ -191,14 +213,22 @@ The core has no dependencies (except with the features for encryption), no `unsa
 | `client` | `alloc` | client state: retransmission, Block1 and Block2, Observe, Echo |
 | `fixed` | `core` only | a full UDP server without a heap, for microcontrollers |
 | `qblock` | `alloc` | faster block-wise transfer on bad networks (RFC 9177) |
-| `proxy` | `alloc` | loop protection for proxies (RFC 8768) |
+| `proxy` | `alloc` | a forwarding proxy with a cache (RFC 7252), shared observations and loop protection (RFC 8768) |
+| `rd` | `alloc` | a directory where devices register what they have (RFC 9176) |
+| `senml`, `cbor`, `multipart`, `problem` | `alloc` | data formats for readings and errors (RFC 8428, 8790, 8949, 8710, 9290) |
+| `dns` | `alloc` | DNS over CoAP (RFC 9953) |
 | `oscore` | feature `oscore` | end-to-end encryption (RFC 8613), with the RustCrypto crates |
+| `renew` | feature `oscore` | OSCORE for devices that cannot save a counter: new keys after each restart (RFC 8613 Appendix B.2) |
+| `ace` | feature `oscore` | access tokens: who may do what, until when, and how to take it back (RFC 9200, 9203, 9237, 9770) |
+| `stateless` | feature `oscore` | open requests that need no memory (RFC 8974) |
 | `edhoc` | feature `edhoc` | key exchange for OSCORE (RFC 9528, RFC 9668) |
 | `group` | feature `group` | multicast with Group OSCORE (RFC 10020, RFC 10021) |
 
 [`examples/udp_server.rs`](examples/udp_server.rs) is a full server that uses only the standard library.
 [`examples/client.rs`](examples/client.rs) is a command-line client.
-[`examples/secure_server.rs`](examples/secure_server.rs) adds OSCORE and Observe.
+[`examples/secure_server.rs`](examples/secure_server.rs) adds OSCORE and Observe. There is also a complete
+[proxy](examples/proxy.rs), [directory](examples/directory.rs), [DNS forwarder](examples/dns.rs),
+[door with access tokens](examples/ace.rs) and [device that forgets everything at a restart](examples/renew.rs).
 
 ## Security
 
@@ -230,14 +260,15 @@ App(token=token, authorize=lambda r: r.method == "GET" or r.identity == "admin")
 
 ## Which RFCs work
 
-[RFC coverage](docs/RFC-COVERAGE.md) lists each CoAP RFC with its status. The largest gaps are proxying, DTLS 1.3 and
-key distribution for groups. If you need these today, look at
+[RFC coverage](docs/RFC-COVERAGE.md) lists each CoAP RFC with its status. The largest gaps are DTLS 1.3,
+key distribution for groups, and certificates over CoAP (EST). Most new parts exist in Rust only. If you need these today, look at
 [aiocoap](https://github.com/chrysn/aiocoap), [libcoap](https://libcoap.net) and
 [coap-rs](https://github.com/Covertness/coap-rs).
 
 ## More to read
 
 - [Evidence](docs/EVIDENCE.md): who checks the code, what they found, what's still open
+- [Side by side](docs/COMPARISON.md) with other CoAP libraries
 - [Security](docs/SECURITY.md): attacks, results, and how to report a fault
 - [Tests](docs/TESTS.md): every test suite, when it runs and how to run it
 - [Checklist](docs/CHECKLIST.md) of 22 properties, and [the rules of RFC 7252](docs/RFC7252-RULES.md) one by one

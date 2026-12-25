@@ -34,6 +34,9 @@ pub struct Policy {
     /// `None` cuts a response only if the client asks for blocks. Use `None` when the
     /// message travels in an HTTP body.
     pub block_szx: Option<u8>,
+    /// This is a proxy: it also accepts requests with Proxy-Uri or Proxy-Scheme, and unknown
+    /// options that are safe to forward. [`Proxy`](crate::proxy::Proxy) sets it.
+    pub forward: bool,
 }
 
 impl Default for Policy {
@@ -42,6 +45,7 @@ impl Default for Policy {
         Self {
             recognize: Vec::new(),
             block_szx: Some(6),
+            forward: false,
         }
     }
 }
@@ -134,8 +138,20 @@ impl Response {
         self
     }
 
-    pub(crate) fn uint(&self, number: u16) -> Option<u32> {
+    /// The number in an option, for example the Content-Format or Max-Age.
+    pub fn uint(&self, number: u16) -> Option<u32> {
         first(&self.options, number).and_then(decode_uint)
+    }
+}
+
+/// With message ID 0 and no token, for example for `oscore::Context::unprotect_response`.
+impl From<Response> for Message {
+    fn from(response: Response) -> Self {
+        Self {
+            options: response.options,
+            payload: response.payload,
+            ..Self::new(Type::Confirmable, response.code, 0)
+        }
     }
 }
 
@@ -544,7 +560,7 @@ pub(crate) fn classify(bytes: &[u8], policy: &Policy) -> Incoming {
     }
 }
 
-fn is_known_critical(number: u16, policy: &Policy) -> bool {
+pub(crate) fn is_known_critical(number: u16, policy: &Policy) -> bool {
     matches!(
         number,
         N::URI_HOST | N::URI_PORT | N::URI_PATH | N::URI_QUERY | N::ACCEPT | N::BLOCK1 | N::BLOCK2
@@ -565,10 +581,8 @@ pub(crate) fn check_request(
     let refused = context.clone();
     let fail = |code, text: &str| Err((refused, Response::error(code, text)));
 
-    if options
-        .iter()
-        .any(|(n, _)| matches!(*n, N::PROXY_URI | N::PROXY_SCHEME))
-    {
+    let proxy = |n: u16| matches!(n, N::PROXY_URI | N::PROXY_SCHEME);
+    if !policy.forward && options.iter().any(|(n, _)| proxy(*n)) {
         return fail(Code::PROXYING_NOT_SUPPORTED, "no proxy here");
     }
     // RFC 8768 section 3. All other elective options with a bad length are ignored.
@@ -585,6 +599,12 @@ pub(crate) fn check_request(
             && N::length_range(number).is_some()
             && kept.last().is_some_and(|(n, _)| *n == number);
         let known = !N::is_critical(number) || is_known_critical(number, policy);
+        let passes = !N::is_unsafe(number) || proxy(number);
+        let known = known || policy.forward && passes;
+        // RFC 7252 section 5.7.1: a proxy must not drop an unsafe option that it does not know.
+        if policy.forward && N::is_unsafe(number) && N::length_range(number).is_none() {
+            return fail(Code::BAD_OPTION, "unsafe option not accepted");
+        }
         if known && size_ok && !extra {
             kept.push((number, value));
         } else if N::is_critical(number) {

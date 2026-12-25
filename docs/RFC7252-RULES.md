@@ -50,7 +50,8 @@ this page does not exist.
 
 Not in the list:
 
-- Rules for proxies and caches (5.6, 5.7, 5.9.1, 10, 11.2): the library has none. `proxy` helps with Hop-Limit only.
+- Rules for proxies and caches (5.6, 5.7, 5.9.1, 11.2): `proxy` has a cache and forwards requests, tested in [`proxy`](../tests/proxy.rs) and
+  [`proxy.py`](../tests/interop/proxy.py). We have not listed those rules one by one here. A proxy between HTTP and CoAP (10) is not included.
 - Rules for your handler: GET changes nothing, PUT and DELETE are idempotent, error text is UTF-8, `Max-Age` is 0 if
   a response must not be cached.
 - Rules for the text form of URIs (6): the library works with options, not with URI text.

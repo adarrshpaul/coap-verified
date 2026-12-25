@@ -16,7 +16,9 @@
 //! the encryption breaks. Before you send, save the result of [`Context::reserve`] in permanent
 //! memory. After a restart, also after a crash, give it to [`Context::restore`] (Appendix B.1).
 //!
-//! Block1 inside OSCORE: see [`Context::accept_blocks`]. Not included: the key update of Appendix B.2, and `Proxy-Uri`. No independent expert has reviewed this module.
+//! Block1 inside OSCORE: see [`Context::accept_blocks`]. Not included: `Proxy-Uri`. A
+//! device that cannot save uses [`renew`](crate::renew). No independent expert has reviewed this
+//! module.
 
 use alloc::vec;
 use alloc::vec::Vec;
@@ -30,6 +32,7 @@ use hkdf::Hkdf;
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
+use crate::cbor::Value;
 use crate::codec::{body_len, split_body, Writer};
 use crate::hash::same_secret;
 use crate::message::Code;
@@ -240,6 +243,82 @@ impl<C: Cipher> StoreCipher<C> {
     }
 }
 
+/// The secret for a pair of devices, as RFC 9203 section 3.2.1 sends it.
+///
+/// Only the mandatory algorithms are possible.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Material {
+    /// A name for this secret, not an OSCORE ID.
+    pub id: Vec<u8>,
+    pub secret: Zeroizing<Vec<u8>>,
+    pub salt: Vec<u8>,
+    pub id_context: Option<Vec<u8>>,
+}
+
+impl core::fmt::Debug for Material {
+    /// Does not show the secret.
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Material")
+            .field("id", &self.id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Material {
+    /// `secret` must be random, new, and 16 bytes or more.
+    pub fn new(id: &[u8], secret: &[u8]) -> Self {
+        Self {
+            id: id.into(),
+            secret: Zeroizing::new(secret.into()),
+            salt: Vec::new(),
+            id_context: None,
+        }
+    }
+
+    pub fn to_value(&self) -> Value {
+        let mut map = vec![
+            (0.into(), self.id[..].into()),
+            (2.into(), self.secret[..].into()),
+        ];
+        if !self.salt.is_empty() {
+            map.push((5.into(), self.salt[..].into()));
+        }
+        map.extend(self.id_context.as_deref().map(|c| (6.into(), c.into())));
+        Value::Map(map)
+    }
+
+    /// `None` for a different algorithm or version, an unknown field, or a secret below 16 bytes.
+    pub fn from_value(value: &Value) -> Option<Self> {
+        let mut material = Self::new(value.get(0)?.as_bytes()?, value.get(2)?.as_bytes()?);
+        for (key, value) in value.as_map()? {
+            match (key.as_int()?, value) {
+                (0 | 2, _) | (1, Value::Int(1)) | (3, Value::Int(5)) | (4, Value::Int(10)) => {}
+                (5, Value::Bytes(salt)) => material.salt.clone_from(salt),
+                (6, Value::Bytes(c)) => material.id_context = Some(c.clone()),
+                _ => return None,
+            }
+        }
+        (material.secret.len() >= 16).then_some(material)
+    }
+
+    /// The keys after both sides sent a random number: first the client, then the server
+    /// (RFC 9203 section 4.3). With new numbers, all keys are new.
+    pub fn context(
+        &self,
+        client_nonce: &[u8],
+        server_nonce: &[u8],
+        sender_id: &[u8],
+        recipient_id: &[u8],
+    ) -> Result<Context, OscoreError> {
+        let mut salt = Vec::new();
+        for part in [&self.salt, client_nonce, server_nonce] {
+            bytes(&mut salt, part);
+        }
+        let id_context = self.id_context.as_deref();
+        Context::new(&self.secret, &salt, sender_id, recipient_id, id_context)
+    }
+}
+
 /// Connects a response to its request. Keep it until the last response or notification.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Binding {
@@ -260,6 +339,19 @@ impl Binding {
     /// [`Context::claim_notification`].
     pub fn piv(&self) -> &[u8] {
         &self.piv
+    }
+
+    /// Server: for a response to the request with this option, with its own number.
+    pub(crate) fn of_request(option: &[u8]) -> Option<Self> {
+        let header = Header::parse(option)?;
+        Some(Self {
+            kid: header.kid?.to_vec(),
+            piv: header.piv.to_vec(),
+            nonce_used: true,
+            own: None,
+            newest: None,
+            reply: None,
+        })
     }
 }
 
@@ -603,6 +695,7 @@ pub(crate) fn split_response(
     let policy = Policy {
         recognize: Vec::new(),
         block_szx: Some(INNER_SZX),
+        ..Policy::default()
     };
     let mut inner = match reply {
         Some(context) => context.shape(response, &policy),
@@ -712,6 +805,11 @@ impl<C: Cipher> Context<C> {
 
     pub fn state(&self) -> State {
         self.state
+    }
+
+    /// For a response that has the nonce of a request from `earlier` keys (Appendix B.2).
+    pub(crate) fn use_nonces_of(&mut self, earlier: &Self) {
+        self.common_iv = earlier.common_iv;
     }
 
     /// Reserves the next `count` sender sequence numbers. Save the result in permanent memory

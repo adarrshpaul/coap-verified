@@ -16,8 +16,9 @@ export interface UdpFlowOptions {
   insecure?: true;
   /**
    * The flow ends after this number of requests, and the next packet of the client starts a new one.
-   * Cloudflare limits the calls to other services in one flow. Default 900: the limit is 1,000 on the
-   * free plan. Use a smaller number if your handlers make more than one call.
+   * Cloudflare limits the calls to other services in one flow: 10,000 on the paid plan. The free plan
+   * permits 50, and 1,000 to services of Cloudflare. Default 900. On the free plan set 40. Use a
+   * smaller number if your handlers make more than one call.
    */
   maxRequests?: number;
   /** Largest joined upload in bytes. Default 64 KiB: all flows in an isolate share 128 MB. */

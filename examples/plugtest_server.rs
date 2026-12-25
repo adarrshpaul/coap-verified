@@ -179,6 +179,7 @@ fn main() -> std::io::Result<()> {
             recognize: vec![N::IF_MATCH, N::IF_NONE_MATCH],
             // The checker wants blocks of 64 bytes.
             block_szx: Some(2),
+            ..Policy::default()
         },
         ..Config::default()
     };

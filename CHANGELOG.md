@@ -10,6 +10,12 @@ No version is on crates.io, npm or PyPI yet.
 - Q-Block, EDHOC, Group OSCORE, and a server that needs no heap.
 - `link` (RFC 6690) and `http` (RFC 8075).
 - `connection`: CoAP over TCP for clients and servers (RFC 8323), also inside a TLS stream that you open.
+- `proxy` is now a full forwarding proxy with a cache and shared observations.
+- `rd`: a Resource Directory, and the device that registers in it (RFC 9176).
+- `ace`: access tokens, rights and revocation (RFC 9200, 9203, 9237, 9770).
+- `renew`: new OSCORE keys after each restart, for devices that cannot save a counter (RFC 8613 Appendix B.2).
+- `dns`: DNS over CoAP (RFC 9953). `stateless`: requests that need no memory (RFC 8974).
+- `cbor`, `senml`, `multipart`, `problem` and `uri`. The client obeys 4.29 (RFC 8516).
 - Fuzzing against libcoap, Kani proofs, ETSI tests, simulations and weekly mutation testing.
 - Test packets for other CoAP libraries in `vectors`.
 

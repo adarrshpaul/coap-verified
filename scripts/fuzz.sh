@@ -11,7 +11,7 @@ export LIBCOAP_PREFIX
 
 # The sanitizer flags are unstable. This lets the stable compiler accept them.
 export RUSTC_BOOTSTRAP=1
-targets=${FUZZ_TARGETS:-parse_vs_libcoap codec endpoint client connection edhoc fixed qblock group oscore}
+targets=${FUZZ_TARGETS:-parse_vs_libcoap codec endpoint client connection formats proxy rd edhoc fixed qblock group oscore renew ace}
 failed=0
 
 # First with debug assertions and overflow checks. Then as users get it, without them: a check
@@ -24,9 +24,11 @@ for mode in ${FUZZ_MODES:-checked release}; do
     pids=
     for target in $targets; do
         mkdir -p "fuzz/corpus/$target"
+        words=
+        [ -f "fuzz/$target.dict" ] && words="-dict=fuzz/$target.dict"
         # shellcheck disable=SC2086
         cargo fuzz run $flags "$target" "fuzz/corpus/$target" fuzz/seeds/messages fuzz/seeds/crashes -- \
-            -max_total_time="$seconds" -rss_limit_mb=2048 -timeout=10 -max_len=600 -print_final_stats=1 \
+            -max_total_time="$seconds" -rss_limit_mb=2048 -timeout=10 -max_len=600 -print_final_stats=1 $words \
             > "fuzz/target/$target-$mode.log" 2>&1 &
         pids="$pids $!"
     done

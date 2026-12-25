@@ -3,7 +3,7 @@
 A device talks CoAP over UDP and changes its address when it sleeps or moves. Load balancers and serverless platforms
 do not expect that. This page says what we recommend, what we built for it, and what is missing.
 
-**Nothing here has run in a real cloud account yet.** The tests use the real programs on one computer, emulators and
+**Only the Cloudflare Worker has run in a real cloud account, and not with direct UDP** ([results](#results)). The other tests use the real programs on one computer, emulators and
 mock cloud APIs. [You can help with that](#test-it-in-your-account).
 
 ## What to use
@@ -75,7 +75,7 @@ removed. "Real programs" means that the finished programs ran, on one computer.
 | Problem | Status | Evidence |
 |---|---|---|
 | A flow ends, or moves to another data center | Built: the state is in the Durable Object | Local Workers runtime: `worker_devices.mjs` |
-| Limit of calls in one flow (50 or 10,000) | Built: `maxRequests` ends the flow early, 900 by default. **On the Free plan set 40** | Local runtime, with a limit of 3 |
+| Limit of calls in one flow: 10,000, or on the Free plan 50 and 1,000 more to services of Cloudflare | Built: `maxRequests` ends the flow early, 900 by default. **On the Free plan set 40**: we do not know which of the two limits counts for Durable Objects | Local runtime, with a limit of 3 |
 | About 1,000 requests each second for one object | Avoided: one object for each device, none for all | Not measured |
 | False names create objects | Built: the Worker asks `isKnown` first | Unit test |
 | Messages above 1,200 bytes | Blocks of 1,024 bytes fit. The Worker logs larger answers | Unit test |
@@ -120,14 +120,15 @@ image: there is no public image yet, so you build it first.
    ```
 
 **Cloudflare, push over a WebSocket.** This part does not use Spectrum. Build the package first (`npm ci && npm run build` in
-`bindings/typescript`). Deploy the example as below, with a third name `check-push` in the secret `DEVICES`, and set the secret
+`bindings/typescript`). Deploy the example as below, with a third name `push1` in the secret `DEVICES` (a name has at most 7 bytes), and set the secret
 `COAP_TOKEN`. The check starts its encryption numbers at zero, so **each run needs a new key** for this name. Then run:
 
 ```bash
-node tests/interop/worker_sockets.mjs https://YOUR-WORKER.workers.dev check-push "$KEY" "$COAP_TOKEN"
+node tests/interop/worker_sockets.mjs https://YOUR-WORKER.workers.dev push1 "$KEY" "$COAP_TOKEN"
 ```
 
-**Cloudflare, UDP** needs a zone with a Spectrum plan that permits UDP for Workers. Use two names that no real device has:
+**Cloudflare, UDP** needs a zone on a Pro plan or higher with the paid Spectrum add-on. Pro and Business permit one UDP application
+with a Worker for each zone. Use two names that no real device has:
 
 ```bash
 cd examples/typescript && npx wrangler deploy -c wrangler.devices.toml
@@ -144,8 +145,13 @@ application for port 5683 with this Worker as its origin. Then send the check to
 node tests/interop/worker_devices.mjs 5683 "$DEVICES" coap.example.com
 ```
 
+## Results
+
 We add each result to this page, with its date and commit.
 
 | Cloud | Date | Commit | Result |
 |---|---|---|---|
-| none yet | | | |
+| Cloudflare: Workers, Durable Objects. UDP to `coap-gateway` on one computer, HTTPS from there | 2026-12-25 | `43f68ee` | All 6 checks of `worker_devices.mjs` passed, two times. 40 requests one after the other: median 199 ms, slowest 242 ms, from one place |
+| Cloudflare: push over a WebSocket on `workers.dev` | 2026-12-25 | `43f68ee` | All 8 checks of `worker_sockets.mjs` passed, one with 12 quiet seconds |
+| Cloudflare: UDP directly to the Worker (Spectrum) | | | Not tested: needs a paid add-on |
+| AWS, Azure, Google Cloud | | | Not tested |

@@ -110,7 +110,10 @@ which command it is; there is no padding.
 
 | Attack | Result | Evidence |
 |---|---|---|
-| Use the server to reach internal hosts (SSRF) | Holds: there is no proxy. `Proxy-Uri` and `Proxy-Scheme` get 5.05. The gateway calls only the URLs in its settings | `a_server_is_never_a_proxy` |
+| Use a server to reach internal hosts (SSRF) | Holds: a server is never a proxy. `Proxy-Uri` and `Proxy-Scheme` get 5.05. The gateway calls only the URLs in its settings | `a_server_is_never_a_proxy` |
+| Use the proxy (`proxy`) to reach internal hosts | Your program decides for each request. `internal_addresses` tests the function that finds loopback, private and link-local addresses, and [`examples/proxy.rs`](../examples/proxy.rs) uses it. A proxy without that check reaches everything | `internal_addresses` |
+| Endless loops between proxies | Holds: Hop-Limit | `a_loop_ends_and_names_the_proxies` |
+| Read the encrypted answer for another client from the cache | Holds: the proxy does not store encrypted messages | `encrypted_requests_pass_and_are_not_stored` |
 | A response has a critical option that our client does not know | **Fixed**: the client refuses it | `the_client_refuses_a_response_with_an_unknown_critical_option` |
 | A path with `..` reaches files outside a folder | **Fixed**: 4.00 | `dot_segments_are_refused` |
 | A proxy adds or removes the Observe option of an encrypted request | Holds: it must be inside and outside | `an_observation_needs_the_option_inside_and_outside` |
@@ -127,7 +130,17 @@ A path segment can contain `/` or a zero byte. If your handler uses a segment as
 | A server without encryption is open to the network by accident | **Fixed**: `serveUdp` and `serve_udp` need `insecure` for an address that is not loopback. The gateway needs `COAP_LISTEN` | same tests |
 
 Open: without `authorize`, everybody who can reach the app can use all routes, and the list of resources is public.
-Rust has no hook: check in your handler. No ACE (RFC 9200).
+Rust has no hook: check in your handler, or use access tokens (`ace`):
+
+| Attack | Result | Evidence |
+|---|---|---|
+| A false or changed token, or one for another device | Holds: the token is encrypted with the key of this device | `wrong_tokens` |
+| Use an old or revoked token, or keep an observation after its end | Holds | `an_old_token_ends_everything`, `revoked_tokens` |
+| Send a recorded login again, to end the login of the real client | Holds: the old login stays until the new one proves the key | `a_repeated_login_does_not_end_the_real_one` |
+| Register a device under the name of another one in the directory (`rd`) | Holds, if your program gives a real owner, for example the key of the device | `section_7_5_the_first_owner_keeps_the_name_until_the_end` |
+
+A device needs the correct time to see that a token is old. The device key is a shared secret: a device that is opened by
+an attacker gives it away, so each device has its own.
 
 ## Run the attacks
 

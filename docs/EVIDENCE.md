@@ -129,7 +129,7 @@ The fuzzer permits only these, and each one is a line in
 ## Still open
 
 - **No independent person has reviewed the code**, and no expert has reviewed OSCORE, Group OSCORE, EDHOC and DTLS.
-- Nobody uses it in production that we know of. It has not run in a real cloud account. [CLOUD.md](CLOUD.md) lists what is missing for each cloud.
+- Nobody uses it in production that we know of. In a real cloud account, only the Cloudflare Worker has run, without direct UDP ([results](CLOUD.md#results)). [CLOUD.md](CLOUD.md) lists what is missing for each cloud.
 - No test with real radio hardware (Thread, 6LoWPAN).
 - [CHECKLIST.md](CHECKLIST.md) lists 22 properties, and what is missing in each.
 - [SECURITY.md](SECURITY.md) lists the attacks that still work, in each area under "Open".

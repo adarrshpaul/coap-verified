@@ -15,7 +15,7 @@ use crate::block::BlockValue;
 use crate::endpoint::{ACK_TIMEOUT_MS, EXCHANGE_LIFETIME_MS, MAX_RETRANSMIT};
 use crate::message::{Code, MessageId, Type};
 use crate::option::{decode_uint, encode_uint, OptionNumber as N};
-use crate::owned::{understands, Message};
+use crate::owned::{understands, Message, OwnedOption};
 use crate::server::{empty, Response};
 
 /// Time to wait for the response after an acknowledgement or a Non-confirmable request.
@@ -88,6 +88,10 @@ pub struct Client {
     nstart: usize,
     recognize: Vec<u16>,
     max_body: usize,
+    /// The requests come from others, see [`Client::relay`].
+    relay: bool,
+    /// Requests that got 4.29, the response, and the end of the wait.
+    slow_down: VecDeque<(Code, Vec<OwnedOption>, Response, u64)>,
     /// Size exponent of the largest block.
     szx: u8,
     next: u64,
@@ -108,6 +112,8 @@ impl Client {
             nstart: 1,
             recognize: Vec::new(),
             max_body,
+            relay: false,
+            slow_down: VecDeque::new(),
             szx: 6,
             next: seed >> 8,
             next_mid: seed as u16,
@@ -139,13 +145,32 @@ impl Client {
         self
     }
 
+    /// For a proxy: an Echo option goes to the client of the proxy, because only that client can
+    /// say that its request is new (RFC 9175 section 2.3). A critical option in a response is
+    /// correct if it is safe to forward, and each unknown unsafe one is a failure (RFC 7252
+    /// section 5.7.1).
+    pub(crate) fn relay(mut self) -> Self {
+        self.relay = true;
+        self
+    }
+
+    /// No request is open.
+    pub fn is_idle(&self) -> bool {
+        self.pending.is_empty() && self.out.is_empty() && self.events.is_empty()
+    }
+
     fn understands(&self, id: u64, response: &Message) -> bool {
+        let strange = |n: u16| N::is_unsafe(n) && N::length_range(n).is_none();
+        if self.relay && response.options.iter().any(|(n, _)| strange(*n)) {
+            return false;
+        }
         understands(&response.options, |number| {
             let encrypted = || {
                 let p = self.pending.get(&id);
                 p.is_some_and(|p| p.request.options.iter().any(|(n, _)| *n == N::OSCORE))
             };
             matches!(number, N::BLOCK1 | N::BLOCK2)
+                || self.relay && !N::is_unsafe(number)
                 || number == N::OSCORE && encrypted()
                 || self.recognize.contains(&number)
         })
@@ -176,9 +201,27 @@ impl Client {
     /// Starts a request. A Confirmable request can wait until the one before it has an answer.
     /// The client sets the message ID and the token. To observe, add an
     /// Observe option with value 0.
+    ///
+    /// After a 4.29 (Too Many Requests), the client answers the same method and address by itself
+    /// with this 4.29, until its Max-Age is over (RFC 8516).
     pub fn send(&mut self, mut request: Message, now: u64) -> RequestId {
         self.next = self.next.wrapping_add(1);
         let id = self.next;
+        self.slow_down.retain(|(.., until)| *until > now);
+        let address = address(&request.options);
+        let slow = self
+            .slow_down
+            .iter()
+            .find(|(code, other, ..)| *code == request.code && *other == address);
+        if let Some((_, _, response, until)) = slow {
+            let mut response = response.clone();
+            response.options.retain(|(n, _)| *n != N::MAX_AGE);
+            let seconds = (until - now).div_ceil(1000) as u32;
+            let response = response.option_uint(N::MAX_AGE, seconds);
+            let event = ClientEvent::Response(RequestId(id), response);
+            self.events.push_back(event);
+            return RequestId(id);
+        }
         let upload = (request.payload.len() > 16 << self.szx).then_some((0, self.szx));
         let proved = request.options.iter().any(|(n, _)| *n == N::ECHO);
         if let Some(echo) = self.echo.take().filter(|_| !proved) {
@@ -431,7 +474,7 @@ impl Client {
             found.map(|(_, v)| v.as_slice())
         };
         // A server that restarts asks again. The limit stops an endless loop.
-        let can_prove = p.echoed < MAX_CHALLENGES;
+        let can_prove = p.echoed < MAX_CHALLENGES && !self.relay;
         // Prove our address and send again.
         if let (Code::UNAUTHORIZED, Some(echo), true) = (m.code, value(N::ECHO), can_prove) {
             p.echoed += 1;
@@ -519,6 +562,8 @@ impl Client {
         }
         let max_age = m.options.iter().find(|(n, _)| *n == N::MAX_AGE);
         let max_age = u64::from(max_age.and_then(|(_, v)| decode_uint(v)).unwrap_or(60));
+        let slow = (m.code == Code::TOO_MANY_REQUESTS && max_age > 0)
+            .then(|| (p.request.code, address(&p.request.options)));
         let mut response = Response::new(m.code).payload(&core::mem::take(&mut p.body));
         response.options = m.options;
         response
@@ -529,6 +574,14 @@ impl Client {
         if let Some((sequence, _)) = observing {
             let value = encode_uint(sequence, &mut [0; 4]).to_vec();
             response.options.push((N::OBSERVE, value));
+        }
+        if let Some((code, address)) = slow {
+            if self.slow_down.len() >= 16 {
+                self.slow_down.pop_front();
+            }
+            let until = now + max_age * 1000;
+            self.slow_down
+                .push_back((code, address, response.clone(), until));
         }
         let event = ClientEvent::Response(RequestId(id), response);
         if observing.is_some() {
@@ -545,4 +598,9 @@ impl Client {
         self.pending.remove(&id);
         self.events.push_back(event);
     }
+}
+
+fn address(options: &[OwnedOption]) -> Vec<OwnedOption> {
+    let part = |n: u16| matches!(n, N::URI_HOST | N::URI_PORT | N::URI_PATH | N::URI_QUERY);
+    options.iter().filter(|(n, _)| part(*n)).cloned().collect()
 }

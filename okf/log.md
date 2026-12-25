@@ -13,3 +13,5 @@
 - 2026-12-25T14:20+0530 (claude-code) PRs 8, 10, 11, 12, 13 and 17 are merged. PR 21 replaces PRs 14, 15, 16, 18, 19 and 20. Branch `claude/known-faults` has `docs/KNOWN-FAULTS.md`. See `facts/fact-known-faults-20261225.md`.
 - 2026-12-25T16:30+0530 (claude-code) Branch `claude/fault-regressions` (from PR 22): packets of published faults, comparison of 5 parsers, `link`, `http`, new demo with a browser test. See `facts/fact-library-comparison-20261225.md`. Not published.
 - 2026-12-25T14:52+0530 (claude-code) Branch `claude/coap-tcp` (from PR 23): CoAP over TCP (RFC 8323) for clients and servers, tested with aiocoap and libcoap. PRs 21 and 22 are merged. See `facts/fact-coap-over-tcp-20261225.md`.
+- 2026-12-25T16:10+0530 (claude-code) Branch `claude/rfc-coverage`: proxy with cache, directory, access tokens, DNS over CoAP, new OSCORE keys after a restart, data formats. See `facts/fact-rfc-modules-20261225.md`. Its pull request is open.
+- 2026-12-25T16:55+0530 (claude-code) Demo live on Cloudflare Pages. First real cloud run of the Worker. New comparison page. See `facts/fact-first-cloud-run-20261225.md`.

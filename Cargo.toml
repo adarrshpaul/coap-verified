@@ -50,6 +50,14 @@ name = "secure_server"
 required-features = ["oscore"]
 
 [[example]]
+name = "ace"
+required-features = ["oscore"]
+
+[[example]]
+name = "renew"
+required-features = ["oscore"]
+
+[[example]]
 name = "edhoc"
 required-features = ["edhoc"]
 
