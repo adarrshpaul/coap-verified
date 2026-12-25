@@ -9,8 +9,17 @@ export interface UdpFlow {
 }
 
 export interface UdpFlowOptions {
-  /** UDP on Workers has no encryption, and the port is open to the internet. You must accept that. */
-  insecure: true;
+  /**
+   * The port is open to the internet, and Workers have no DTLS. Use a `DeviceRouter` or a `SecureApp`,
+   * which encrypt from end to end. For a plain app, you must accept that everybody can read and write.
+   */
+  insecure?: true;
+  /**
+   * The flow ends after this number of requests, and the next packet of the client starts a new one.
+   * Cloudflare limits the calls to other services in one flow. Default 900: the limit is 1,000 on the
+   * free plan. Use a smaller number if your handlers make more than one call.
+   */
+  maxRequests?: number;
   /** Largest joined upload in bytes. Default 64 KiB: all flows in an isolate share 128 MB. */
   maxBody?: number;
   /** See `UdpOptions.verifyAddresses`. Default `true`. */
@@ -23,14 +32,16 @@ const MAX_DATAGRAM = 1200;
 /**
  * Makes a `connect` handler for Cloudflare Workers, which receive UDP through Spectrum (beta).
  *
- * The state lives as long as the flow: one client address and port, until the idle timeout. After that,
- * a repeated command runs again, and a half-finished upload starts again. Use coap-gateway if a command
- * must not run two times, or if clients observe resources.
+ * The state here lives as long as the flow: one client address and port, until the idle timeout. After
+ * that, a half-finished upload starts again. A repeated command runs again with a plain app. With a
+ * `DeviceRouter` it does not, because the Durable Object of the device knows it. Observe is not
+ * possible: a Worker cannot send to a client whose flow has ended.
  */
-export function serveUdpFlow(app: CoapApp, options: UdpFlowOptions): (flow: UdpFlow) => Promise<void> {
-  if (!options?.insecure) {
-    throw new Error('UDP on Workers is open to the internet without encryption: set insecure, or use coap-gateway');
+export function serveUdpFlow(app: CoapApp, options: UdpFlowOptions = {}): (flow: UdpFlow) => Promise<void> {
+  if (!app.encrypted && !options.insecure) {
+    throw new Error('UDP on Workers is open to the internet: use DeviceRouter or coap-gateway, or set insecure');
   }
+  const { maxRequests = 900 } = options;
   return async (flow) => {
     if (flow.protocol !== undefined && flow.protocol !== 'udp') throw new Error(`not UDP: ${flow.protocol}`);
     const writer = flow.writable.getWriter();
@@ -44,7 +55,11 @@ export function serveUdpFlow(app: CoapApp, options: UdpFlowOptions): (flow: UdpF
       { maxBody: 64 * 1024, ...options },
     );
     try {
-      for await (const bytes of flow.readable) engine.receive('', bytes);
+      for await (const bytes of flow.readable) {
+        engine.receive('', bytes);
+        if (engine.requests >= maxRequests) break;
+      }
+      await engine.idle();
     } finally {
       engine.close();
       writer.releaseLock();

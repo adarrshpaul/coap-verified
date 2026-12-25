@@ -20,6 +20,7 @@
 
 use alloc::vec;
 use alloc::vec::Vec;
+use core::ops::Range;
 
 use aes::Aes128;
 use ccm::aead::{Aead, KeyInit, Payload};
@@ -205,10 +206,24 @@ pub struct Binding {
     piv: Vec<u8>,
     /// Server: the nonce of the request is used up.
     nonce_used: bool,
+    /// Server: the numbers that belong to this request only, see [`Context::open_shared`].
+    own: Option<Range<u64>>,
     /// Client: sequence number of the newest notification.
     newest: Option<u64>,
     /// Server: the Accept and Block2 options of the inner request.
     reply: Option<ReplyContext>,
+}
+
+/// The result of [`Context::open_shared`].
+#[derive(Debug)]
+#[must_use]
+pub struct Claim {
+    /// Save this before you use `result`, and only if the stored state is still the one that you
+    /// gave. If it is not, drop the claim, load the new state and open the request again.
+    /// `None`: the request is not authentic or it is a repetition. There is nothing to save.
+    pub save: Option<State>,
+    /// As for [`Context::open`].
+    pub result: Result<(Request, Binding), Response>,
 }
 
 /// Keys and counters for one pair of devices.
@@ -733,6 +748,7 @@ impl<C: Cipher> Context<C> {
             kid: self.sender_id.clone(),
             piv,
             nonce_used: false,
+            own: None,
             newest: None,
             reply: None,
         };
@@ -777,6 +793,61 @@ impl<C: Cipher> Context<C> {
         request: &Request,
         policy: &Policy,
     ) -> Result<(Request, Binding), Response> {
+        self.open_with(request, policy, None)
+    }
+
+    /// Server: like [`Context::open`], if more than one server can get the requests of this
+    /// client: a cluster, serverless functions, or a server that can move.
+    ///
+    /// The servers share only the [`State`], in a store with a conditional write: a Durable Object,
+    /// DynamoDB, Firestore, Redis or SQL. For each request:
+    ///
+    /// 1. Load the state. Use [`State::default`] for new keys.
+    /// 2. Call this function. `responses` is the number of responses that you will seal, usually 1.
+    /// 3. Replace the state by [`Claim::save`], on the condition that it did not change.
+    /// 4. Only then run the handler, or send the refusal.
+    ///
+    /// So one request runs at most one time in the full cluster, and a server that was stopped and
+    /// continues late can do no harm: its numbers belong to its request, and it can claim no new
+    /// one with an old state. A lease or a timeout is not necessary. The state never goes back,
+    /// so its bytes are a good version for the condition.
+    ///
+    /// Each response has its own number here. Else, two servers that open the same request would
+    /// encrypt two responses with the nonce of the request.
+    ///
+    /// If a server stops between step 3 and its response, the client gets no answer, and a
+    /// repetition is refused. The client cannot know if the command ran. Save the sealed response
+    /// too if you want to repeat it.
+    pub fn open_shared(
+        &mut self,
+        stored: State,
+        request: &Request,
+        policy: &Policy,
+        responses: u32,
+    ) -> Claim {
+        let first = stored.sender_sequence;
+        let end = first.saturating_add(u64::from(responses.max(1)));
+        self.state = stored;
+        self.recovering = None;
+        let result = self.open_with(request, policy, Some(first..end));
+        let is_new = self.state != stored;
+        if is_new {
+            self.state.sender_sequence = end;
+        }
+        // Without a claim, this context can send nothing.
+        self.reserved = Some(self.state.sender_sequence);
+        Claim {
+            save: is_new.then_some(self.state),
+            result,
+        }
+    }
+
+    fn open_with(
+        &mut self,
+        request: &Request,
+        policy: &Policy,
+        own: Option<Range<u64>>,
+    ) -> Result<(Request, Binding), Response> {
         let fail = refusal;
         let header = request
             .option(N::OSCORE)
@@ -801,6 +872,7 @@ impl<C: Cipher> Context<C> {
                     piv: header.piv.to_vec(),
                     // The request can be a replay, so its nonce can be used up.
                     nonce_used: true,
+                    own: None,
                     newest: None,
                     reply: None,
                 };
@@ -821,6 +893,7 @@ impl<C: Cipher> Context<C> {
             kid: self.recipient_id.clone(),
             piv: header.piv.to_vec(),
             nonce_used: false,
+            own,
             newest: None,
             reply: None,
         };
@@ -853,10 +926,14 @@ impl<C: Cipher> Context<C> {
     ) -> Result<Response, OscoreError> {
         let (text, notification) = split_response(binding.reply.as_ref(), response)?;
         // The nonce of the request is good for one response only.
-        let own = if notification || binding.nonce_used {
-            self.next_piv()?
-        } else {
-            Vec::new()
+        let own = match &mut binding.own {
+            Some(numbers) => numbers
+                .next()
+                .filter(|n| *n <= MAX_SEQUENCE)
+                .map(piv_bytes)
+                .ok_or(OscoreError::NotReserved)?,
+            None if notification || binding.nonce_used => self.next_piv()?,
+            None => Vec::new(),
         };
         let nonce = if own.is_empty() {
             binding.nonce_used = true;

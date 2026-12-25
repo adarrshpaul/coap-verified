@@ -26,7 +26,7 @@ devices() {
 
 run() {
   # Container-Optimized OS refuses incoming packets by default.
-  for rule in "udp --dport 5684" "tcp --dport 9090"; do
+  for rule in "udp --dport 5684" "udp --dport 5685" "tcp --dport 9090"; do
     # shellcheck disable=SC2086
     iptables -w -C INPUT -p $rule -j ACCEPT 2>/dev/null || iptables -w -A INPUT -p $rule -j ACCEPT
   done
@@ -34,11 +34,13 @@ run() {
   sysctl -qw net.ipv4.ip_nonlocal_bind=1
   devices
   COAP_ROUTES=$(secret "$ROUTES")
-  export COAP_ROUTES
+  COAP_CLUSTER_KEY=$(secret "$CLUSTER")
+  export COAP_ROUTES COAP_CLUSTER_KEY
   docker rm -f coap-gateway >/dev/null 2>&1 || true
   exec docker run --rm --name coap-gateway --network host --read-only --cap-drop ALL \
     --security-opt no-new-privileges --log-driver gcplogs \
     -v "$FOLDER:/coap:ro" -e COAP_ROUTES -e COAP_DEVICES_FILE=/coap/devices.json \
+    -e COAP_CLUSTER_KEY -e "COAP_CLUSTER_PEERS=$PEERS" -e COAP_CLUSTER_LISTEN=0.0.0.0:5685 \
     -e "COAPS_LISTEN=$LISTEN" -e COAP_ADMIN_LISTEN=0.0.0.0:9090 "$IMAGE"
 }
 

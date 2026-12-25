@@ -20,6 +20,9 @@ pub struct Metrics {
     pub datagrams: AtomicU64,
     pub rate_limited: AtomicU64,
     pub moved: AtomicU64,
+    /// Datagrams that went to the gateway that has the session.
+    pub forwarded: AtomicU64,
+    pub cluster_peers: AtomicU64,
     pub overloaded: AtomicU64,
     pub handshake_failures: AtomicU64,
     pub in_flight: AtomicU64,
@@ -41,6 +44,8 @@ impl Metrics {
             datagrams: AtomicU64::new(0),
             rate_limited: AtomicU64::new(0),
             moved: AtomicU64::new(0),
+            forwarded: AtomicU64::new(0),
+            cluster_peers: AtomicU64::new(0),
             overloaded: AtomicU64::new(0),
             handshake_failures: AtomicU64::new(0),
             in_flight: AtomicU64::new(0),
@@ -115,6 +120,18 @@ impl Metrics {
             "address_changes_total",
             "DTLS sessions that continued from a new address.",
             &self.moved,
+        );
+        metric(
+            "counter",
+            "forwarded_total",
+            "Datagrams sent to the gateway that has the session.",
+            &self.forwarded,
+        );
+        metric(
+            "gauge",
+            "cluster_peers",
+            "Other gateways that answer.",
+            &self.cluster_peers,
         );
         metric(
             "gauge",

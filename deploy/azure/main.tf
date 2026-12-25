@@ -115,6 +115,25 @@ resource "azurerm_storage_container" "function" {
   storage_account_id = azurerm_storage_account.function[0].id
 }
 
+# One entity for each device key, and one for its sequence numbers. See var.oscore. The storage account has copies in
+# one place only. A copy in a second region can be old, and old numbers break the encryption.
+resource "azurerm_storage_table" "oscore" {
+  count              = local.oscore ? 1 : 0
+  name               = "oscore"
+  storage_account_id = azurerm_storage_account.function[0].id
+}
+
+resource "azurerm_storage_table_entity" "key" {
+  for_each         = local.oscore_ids
+  storage_table_id = azurerm_storage_table.oscore[0].id
+  partition_key    = "key-${each.value}"
+  row_key          = "coap"
+  entity = {
+    name   = each.key
+    secret = random_bytes.oscore[each.key].hex
+  }
+}
+
 resource "azurerm_service_plan" "function" {
   count               = local.create_function ? 1 : 0
   name                = "${var.name}-function"
@@ -139,7 +158,10 @@ resource "azurerm_function_app_flex_consumption" "coap" {
   instance_memory_in_mb       = 512
   https_only                  = true
   zip_deploy_file             = data.archive_file.function[0].output_path
-  app_settings                = { COAP_TOKEN = random_password.token.result }
+  app_settings = merge(
+    { COAP_TOKEN = random_password.token.result },
+    local.oscore ? { COAP_TABLE_CONNECTION = azurerm_storage_account.function[0].primary_connection_string } : {},
+  )
   site_config {
     minimum_tls_version = "1.2"
   }
@@ -151,4 +173,9 @@ locals {
 
 output "endpoint" {
   value = "coaps://${azurerm_container_group.gateway.fqdn}"
+}
+
+locals {
+  # Changes when the table for OSCORE is a different one. See random_bytes.oscore.
+  oscore_store = "${var.subscription_id}/${var.name}/${random_string.suffix.result}"
 }

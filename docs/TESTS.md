@@ -1,0 +1,70 @@
+# Tests
+
+## When they run
+
+| When | What runs | Where |
+|---|---|---|
+| Before a commit, about a minute | format, lint, all Rust tests with fewer random cases | your computer: `scripts/check.sh` |
+| Each pull request | everything above, with a short fuzz run | [GitHub](../.github/workflows/ci.yml) |
+| Each night | 9 fuzz targets for 25 minutes in each of 2 modes, 1.2 million random conversations, as many networks and 120,000 simulated clusters | [GitHub](../.github/workflows/nightly.yml) |
+| Each Sunday | mutation testing of all lines | [GitHub](../.github/workflows/mutation.yml) |
+
+`scripts/check.sh clean` deletes the build output.
+
+`scripts/check.sh clean` deletes the build output.
+
+- **Fuzzing:** libcoap and our parser read the same random bytes. Nine targets, each with and without debug checks. One of
+  them gets behind the encryption, where random bytes never come.
+- **Proofs:** Kani checks 7 properties for all inputs of a limited size.
+- **Bad networks:** loss, restarts, new addresses, and 120 simulated days with crashes and damaged memory.
+- **Other processors:** emulated big-endian and 32-bit, with Miri.
+- **Mutation testing:** each week we break the code on purpose and look if a test notices.
+
+## What they check
+
+| What | Where |
+|---|---|
+| RFC examples, and messages that version 0.1 handled wrongly | [`rfc7252_unit_tests`](../tests/rfc7252_unit_tests.rs), [`parser_regressions`](../tests/parser_regressions.rs) |
+| Random and damaged messages, compared field by field with the `coap-lite` parser | [`codec_properties`](../tests/codec_properties.rs) |
+| Server side of 28 scenarios from the ETSI CoAP#4 list, our own reading | [`etsi_scenarios`](../tests/etsi_scenarios.rs) |
+| Simulated networks with 25% loss, duplicates and reordering: a request never runs two times | [`network_scenarios`](../tests/network_scenarios.rs) |
+| 29 attacks with well-formed messages | [`attacks`](../tests/attacks.rs) |
+| Our parser and libcoap with the same random bytes; random sequences for the server and the client | [`fuzz`](../fuzz) |
+| Proofs for all inputs of a limited size | [`proofs.rs`](../src/proofs.rs) |
+| The heap during 8 attacks | [`memory_limits`](../tests/memory_limits.rs) |
+| aiocoap clients over a network that loses 15% of the packets | [`chaos.py`](../tests/interop/chaos.py) |
+| A simple server as the reference, random networks with small limits, simulated months with crashes | [`model`](../tests/model.rs), [`scenarios`](../tests/scenarios.rs), [`simulation`](../tests/simulation.rs) |
+| Both of our servers send the same bytes in random conversations | [`fixed`](../tests/fixed.rs) |
+| Clock jumps, largest block numbers, wrong UTF-8 | [`pockets`](../tests/pockets.rs) |
+| Floods, limits, bad uploads, expiry | [`network_scenarios`](../tests/network_scenarios.rs), [`server_rules`](../tests/server_rules.rs) |
+| The independent aiocoap client against seven server setups | [`tests/interop`](../tests/interop) |
+| The independent libcoap client with DTLS: wrong keys, false certificates, removed devices, loss, floods, shutdown | [`secure.py`](../tests/interop/secure.py) |
+| DTLS attacks: false addresses, replay, damaged records, handshake floods | [`dtls.rs`](../gateway/src/dtls.rs) |
+| Cloud modules with mock APIs, and each function package as its platform calls it | [`deploy`](../deploy) |
+| Exact limits and rare paths that mutation testing showed were unguarded, and a recount of all memory counters after each random step | [`precise_rules`](../tests/precise_rules.rs), [`endpoint_audit`](../src/endpoint_audit.rs) |
+| OSCORE test vectors of RFC 8613, replay, and every single-bit change of a message | [`oscore`](../tests/oscore.rs) |
+| OSCORE, Observe, Echo and our client with aiocoap and libcoap | [`oscore.py`](../tests/interop/oscore.py) |
+| Our option, code and Content-Format tables against the IANA registries | [`registry`](../tests/registry.rs) |
+| Each claim of the demo page | [`claims.rs`](../demo/tests/claims.rs) |
+| EDHOC with lakers and aiocoap, Q-Block with libcoap, groups with aiocoap | [`edhoc.py`](../tests/interop/edhoc.py), [`qblock.py`](../tests/interop/qblock.py), [`group.py`](../tests/interop/group.py) |
+| DTLS Connection IDs with Mbed TLS | [`cid.py`](../tests/interop/cid.py) |
+| The 46 ETSI tests of the Eclipse Californium checker | [`etsi.py`](../tests/interop/etsi.py) |
+| Wireshark's dissector reads our messages (CI) | [`check_tshark.sh`](../scripts/check_tshark.sh) |
+
+| Packets that other libraries can use too | [`vectors`](../vectors) |
+
+## Run them
+
+```bash
+cargo test --features group
+```
+
+The packages need Node 20 or later, `wasm-pack` and `maturin`:
+
+```bash
+cd bindings/typescript && npm ci && npm run build && npm test
+```
+
+```bash
+pip install ./bindings/python pytest && pytest bindings/python/tests
+```

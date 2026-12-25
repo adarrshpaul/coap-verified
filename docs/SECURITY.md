@@ -5,6 +5,9 @@ it. "Fixed" means that the attack worked before 2026-12-24. The list of areas fo
 [draft-ietf-core-attacks-on-coap-07](https://datatracker.ietf.org/doc/draft-ietf-core-attacks-on-coap/) ("IETF"
 below), RFC 9175 and published faults of other CoAP libraries.
 
+The CVE numbers name published faults of other projects. Their reports taught us what to test; read each report for the
+versions that it affects and that repair it.
+
 This page is not a certificate. **No independent expert has reviewed this library.**
 
 | | Meaning |
@@ -132,3 +135,29 @@ cargo test --features oscore --test attacks
 ```
 
 Found a hole? Open an issue that says only that you found one, without the details, and we will agree on a private way.
+
+## Several servers for one device
+
+This area is newer than the ten above.
+
+| Attack | Result | Evidence |
+|---|---|---|
+| A false or old message on the port between gateways | Holds: each has an HMAC and a time, and is refused after 30 seconds. Within that time, a copy only repeats a DTLS record, which DTLS refuses | `gateway/src/cluster.rs`, `cluster.py` |
+| A copied "hello" from another machine, to get the traffic of a gateway | Repaired: it worked for up to 30 seconds. Now only addresses from `COAP_CLUSTER_PEERS` count, and a live gateway cannot change its address. **Open**: a machine in the same network that can send with the address of a listed gateway. Let only the gateways reach this port, as our modules do | `gateway/src/cluster.rs` |
+| Somebody inside the network reads that port | **Open**: the frames are signed, not encrypted. They hold DTLS records, so only addresses and Connection IDs are visible | |
+| A false key ID or Connection ID, to reach another server or to make many objects | Holds: it is only a hint, the server checks the encryption, and the Worker asks for the device first | `src/route.rs`, `workers-udp.test.mjs` |
+| Two functions get the same command, or use the same encryption number | Holds with a store that compares before it writes | `tests/cluster.rs` |
+| Somebody deletes or restores the records of the OSCORE store | **Open**: old commands become valid again. Give only the function access to the table, make no backups. A renamed deployment gets new keys | [`module.tftest.hcl`](../deploy/aws/tests/module.tftest.hcl), the run "a new table has new keys" |
+
+## Known faults in dependencies
+
+`cargo deny` compares all dependencies with the RustSec list in CI. The first run found
+[RUSTSEC-2026-0387](https://rustsec.org/advisories/RUSTSEC-2026-0387) in the arithmetic below `p256`: its time could depend
+on secret values. EDHOC and Group OSCORE used it. We changed to `p256` 0.14 and did not try to measure an attack.
+**Open:** not all keys are erased from memory after use. The AES and P-256 crates do it, our copies of derived keys do not.
+
+## Report a fault
+
+If an attacker could use it, please don't put the details in a public issue. Open an issue with the title "Security
+contact" and no details, and Adarrsh Paul will give you a private way to send them. For all other faults, open an
+issue with the bytes that show it.

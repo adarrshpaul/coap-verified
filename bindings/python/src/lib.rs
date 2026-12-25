@@ -68,7 +68,7 @@ fn accept<'py>(py: Python<'py>, data: &[u8], http: bool, recognize: Vec<u16>) ->
 
 /// Writes the response to `request`, which must be the bytes that `accept` got.
 #[pyfunction]
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments, reason = "each one is a separate input")]
 fn respond<'py>(
     py: Python<'py>,
     request: &[u8],
@@ -153,7 +153,6 @@ impl UdpEndpoint {
     }
 
     /// Returns (kind, bytes, request, id).
-    #[allow(clippy::type_complexity)]
     fn receive<'py>(
         &mut self,
         py: Python<'py>,

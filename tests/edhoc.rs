@@ -307,3 +307,15 @@ fn wrong_keys_and_credentials_are_refused() {
         "the key is not printed"
     );
 }
+
+/// Logs often show a value with `{:?}`. The keys must not be in it.
+#[test]
+fn debug_output_has_no_keys() {
+    let r = run();
+    let session = r.client.receive(&known(), &r.message_2).unwrap();
+    for text in [format!("{:?}", r.client), format!("{session:?}")] {
+        for hidden in ["prk", "th_4", "[6, 6, 6", "[11, 11, 11"] {
+            assert!(!text.contains(hidden), "{hidden} in {text}");
+        }
+    }
+}

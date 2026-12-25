@@ -63,7 +63,7 @@ fn credential(claims: &[&[u8]], pairs: &[&[u8]]) -> Vec<u8> {
 #[test]
 fn a_credential_with_a_name_two_times_is_refused() {
     let me = Identity::new(&[5; 32], b"k", "s").unwrap();
-    let full = me.credential().key.to_encoded_point(false);
+    let full = me.credential().key.to_sec1_point(false);
     let x = [&[0x21][..], &bstr(full.x().unwrap())].concat();
     let y = [&[0x22][..], &bstr(full.y().unwrap())].concat();
     let subject = &[2, 0x61, b's'][..];
@@ -169,4 +169,18 @@ fn only_critical_data_ends_the_exchange() {
     ] {
         assert_eq!(check(bad), Err(EdhocError::InvalidMessage), "{bad:x?}");
     }
+}
+
+/// Two wrong bytes must not cancel each other out.
+#[test]
+fn a_mac_with_two_equal_changes_is_wrong() {
+    let mac = [7; 8];
+    assert!(equal(&mac, &mac));
+    for (i, j) in (0..8).flat_map(|i| (0..8).map(move |j| (i, j))) {
+        let mut bad = mac;
+        bad[i] ^= 1;
+        bad[j] ^= if i == j { 0 } else { 1 };
+        assert!(!equal(&bad, &mac), "{i} {j}");
+    }
+    assert!(!equal(&mac[..7], &mac));
 }

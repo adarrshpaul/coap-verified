@@ -630,7 +630,7 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
         Event::Send(bytes)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments, reason = "each one is a separate input")]
     fn remember(
         &mut self,
         peer: P,

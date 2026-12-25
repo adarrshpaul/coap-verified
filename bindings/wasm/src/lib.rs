@@ -1,8 +1,10 @@
 //! Small WebAssembly interface. The TypeScript package gives it a friendly shape.
 
 use coap_verified::endpoint::{Config, Endpoint, Event, ExchangeId, ObserverId};
+use coap_verified::oscore::{self, Context, State};
+use coap_verified::route::{routing_key, RouteKey};
 use coap_verified::server::{self, Incoming, Policy, Request, Response};
-use coap_verified::{Code, Message, MessageId, Type};
+use coap_verified::{Code, Message, MessageId, OptionNumber, Type};
 use js_sys::{Array, Object, Reflect, Uint8Array};
 use wasm_bindgen::prelude::*;
 
@@ -247,5 +249,134 @@ impl UdpEndpoint {
     pub fn poll(&mut self, now: f64) -> Array {
         let sent = self.0.poll(now as u64);
         sent.iter().map(|(peer, b)| datagram(peer, b)).collect()
+    }
+}
+
+/// The identifier of the device in a datagram: `{ cid }`, `{ kid, kidContext? }` or `undefined`.
+#[wasm_bindgen]
+pub fn route(datagram: &[u8], cid_len: usize) -> JsValue {
+    let o = Object::new();
+    match routing_key(datagram, cid_len) {
+        None => return JsValue::UNDEFINED,
+        Some(RouteKey::ConnectionId(id)) => set(&o, "cid", Uint8Array::from(id)),
+        Some(RouteKey::Oscore { kid, kid_context }) => {
+            set(&o, "kid", Uint8Array::from(kid));
+            if let Some(c) = kid_context {
+                set(&o, "kidContext", Uint8Array::from(c));
+            }
+        }
+    }
+    o.into()
+}
+
+fn response_to_js(r: &Response) -> Object {
+    let o = Object::new();
+    set(&o, "code", r.code.to_u8());
+    set(&o, "options", options_to_js(&r.options));
+    set(&o, "payload", Uint8Array::from(r.payload.as_slice()));
+    o
+}
+
+/// Connects a response to its request.
+#[wasm_bindgen]
+pub struct OscoreBinding(oscore::Binding);
+
+/// OSCORE keys of one device, for servers that share the state in a store.
+#[wasm_bindgen]
+pub struct OscoreKeys(Context);
+
+#[wasm_bindgen]
+impl OscoreKeys {
+    #[wasm_bindgen(constructor)]
+    pub fn new(
+        secret: &[u8],
+        salt: &[u8],
+        server_id: &[u8],
+        device_id: &[u8],
+        id_context: Option<Vec<u8>>,
+    ) -> Result<OscoreKeys, JsError> {
+        if secret.len() < 16 {
+            return Err(JsError::new("the master secret needs 16 random bytes"));
+        }
+        let c = Context::new(secret, salt, server_id, device_id, id_context.as_deref())?;
+        Ok(Self(c))
+    }
+
+    /// `state`: the stored bytes, or `undefined` for new keys. Returns `{ save?, request, binding }`
+    /// or `{ save?, refusal }`. If there is a `save`, store it on the condition that the old bytes
+    /// did not change, before you use the rest.
+    pub fn open(
+        &mut self,
+        state: Option<Vec<u8>>,
+        method: u8,
+        options: &Array,
+        payload: Vec<u8>,
+        recognize: Vec<u16>,
+    ) -> Result<Object, JsError> {
+        let state = match state {
+            None => State::default(),
+            Some(b) => b
+                .try_into()
+                .ok()
+                .and_then(|b| State::from_bytes(&b))
+                .ok_or_else(|| JsError::new("the stored state is damaged"))?,
+        };
+        let mut outer = Message::new(Type::Confirmable, Code::from_u8(method), 0);
+        outer.options = options_from_js(options)?;
+        outer.payload = payload;
+        let policy = Policy {
+            recognize: vec![OptionNumber::OSCORE],
+            block_szx: None,
+        };
+        let Incoming::Request(outer) = server::accept(&outer.to_vec()?, &policy) else {
+            return Err(JsError::new("not a request"));
+        };
+        let policy = Policy {
+            recognize,
+            ..Policy::default()
+        };
+        let claim = self.0.open_shared(state, &outer, &policy, 1);
+        let o = Object::new();
+        if let Some(s) = claim.save {
+            set(&o, "save", Uint8Array::from(&s.to_bytes()[..]));
+        }
+        match claim.result {
+            Ok((inner, binding)) => {
+                set(&o, "request", request_to_js(&inner));
+                set(&o, "binding", OscoreBinding(binding));
+            }
+            Err(r) => set(&o, "refusal", response_to_js(&r)),
+        }
+        Ok(o)
+    }
+
+    pub fn seal(
+        &mut self,
+        binding: &mut OscoreBinding,
+        code: u8,
+        options: &Array,
+        payload: Vec<u8>,
+    ) -> Result<Object, JsError> {
+        let r = response(code, options, payload)?;
+        Ok(response_to_js(&self.0.seal(&mut binding.0, &r)))
+    }
+
+    /// Client side, for tests and simulations. The keys must start with a new `state`.
+    pub fn request(&mut self, message: &[u8]) -> Result<Object, JsError> {
+        let (m, binding) = self.0.protect_request(&Message::parse(message)?)?;
+        let o = Object::new();
+        set(&o, "bytes", Uint8Array::from(m.to_vec()?.as_slice()));
+        set(&o, "binding", OscoreBinding(binding));
+        Ok(o)
+    }
+
+    /// Client side: decrypts a response to [`OscoreKeys::request`].
+    pub fn response(
+        &mut self,
+        binding: &mut OscoreBinding,
+        message: &[u8],
+    ) -> Result<Vec<u8>, JsError> {
+        let m = Message::parse(message)?;
+        Ok(self.0.unprotect_response(&mut binding.0, &m)?.to_vec()?)
     }
 }

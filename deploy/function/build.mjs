@@ -9,7 +9,7 @@ const files = {
     'package.json': {
       type: 'module',
       main: 'index.mjs',
-      dependencies: { '@google-cloud/functions-framework': '^5.0.0' },
+      dependencies: { '@google-cloud/firestore': '^9.0.0', '@google-cloud/functions-framework': '^5.0.0' },
     },
   },
   azure: {
@@ -29,8 +29,8 @@ for (const [cloud, extra] of Object.entries(files)) {
     format: 'esm',
     platform: 'node',
     target: 'node22',
-    // The Azure runtime supplies this module.
-    external: ['@azure/functions-core'],
+    // The platform supplies these, or installs them from package.json.
+    external: ['@azure/functions-core', '@aws-sdk/*', '@google-cloud/*'],
     // CommonJS packages in the bundle need `require`.
     banner: {
       js: "import { createRequire } from 'node:module'; const require = createRequire(import.meta.url);",

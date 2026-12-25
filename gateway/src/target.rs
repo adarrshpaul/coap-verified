@@ -3,10 +3,19 @@
 use std::time::Duration;
 
 use coap_verified::server::{Request, Response};
-use coap_verified::{Code, Message};
+use coap_verified::{Code, Message, OptionNumber};
 use reqwest::{redirect, Client};
 
 use crate::config::Route;
+
+/// Max-Age says when to try again (RFC 7252 section 5.9.3.4). The time is different for each
+/// request, so devices that wake up together do not come back together.
+pub fn busy() -> Response {
+    let mut random = [0];
+    let _ = openssl::rand::rand_bytes(&mut random);
+    let seconds = 5 + u32::from(random[0] % 26);
+    Response::new(Code::SERVICE_UNAVAILABLE).option_uint(OptionNumber::MAX_AGE, seconds)
+}
 
 pub struct Targets {
     client: Client,
@@ -17,6 +26,9 @@ pub struct Targets {
 
 enum Failure {
     Timeout,
+    /// The platform has no free instance, so the function did not run. Not for 503: Cloud Run also sends
+    /// that if an instance stops in the middle of a request.
+    Busy,
     Bad(String),
 }
 
@@ -59,6 +71,7 @@ impl Targets {
         match self.exchange(route, request, identity).await {
             Ok(response) => response,
             Err(Failure::Timeout) => Response::error(Code::GATEWAY_TIMEOUT, "function timeout"),
+            Err(Failure::Busy) => busy(),
             Err(Failure::Bad(reason)) => {
                 eprintln!("error: route /{}: {reason}", route.path.join("/"));
                 Response::error(Code::BAD_GATEWAY, "function error")
@@ -85,6 +98,9 @@ impl Targets {
             post = post.header("coap-identity", name);
         }
         let mut reply = post.send().await?;
+        if reply.status() == 429 {
+            return Err(Failure::Busy);
+        }
         if reply.status() != 200 {
             return Err(Failure::Bad(format!("HTTP status {}", reply.status())));
         }
@@ -97,5 +113,28 @@ impl Targets {
             bytes.extend_from_slice(&chunk);
         }
         Ok(Message::parse(&bytes).map_err(Failure::bad)?.into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_busy_platform_tells_devices_to_come_back_at_different_times() {
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 0..200 {
+            let answer = busy();
+            assert_eq!(answer.code, Code::SERVICE_UNAVAILABLE);
+            let (_, value) = answer
+                .options
+                .iter()
+                .find(|(n, _)| *n == OptionNumber::MAX_AGE)
+                .unwrap();
+            let seconds = value.iter().fold(0, |n, b| n << 8 | u32::from(*b));
+            assert!((5..=30).contains(&seconds));
+            seen.insert(seconds);
+        }
+        assert!(seen.len() > 10);
     }
 }

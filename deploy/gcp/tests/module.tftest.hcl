@@ -37,6 +37,55 @@ run "own_function" {
   }
 }
 
+run "gateways_find_each_other" {
+  assert {
+    condition     = strcontains(google_compute_instance_template.gateway.metadata["user-data"], "PEERS=10.30.0.2:5685,10.30.0.3:5685,") && strcontains(google_compute_instance_template.gateway.metadata["user-data"], "10.30.0.13:5685\n")
+    error_message = "the list must have all addresses that a VM can get"
+  }
+  assert {
+    condition     = !strcontains(google_compute_instance_template.gateway.metadata["user-data"], random_bytes.cluster.hex)
+    error_message = "the cluster key is a secret"
+  }
+  assert {
+    condition     = length(google_firestore_database.oscore) == 0
+    error_message = "the database is only for OSCORE"
+  }
+}
+
+run "too_many_gateways" {
+  command = plan
+  variables {
+    instances = 10
+  }
+  expect_failures = [var.instances]
+}
+
+run "oscore" {
+  variables {
+    oscore = true
+  }
+  assert {
+    condition     = jsondecode(google_firestore_document.key["sensor-1"].fields).secret.stringValue == output.oscore_keys["sensor-1"].secret
+    error_message = "the function needs the key of the device"
+  }
+  assert {
+    condition     = google_cloudfunctions2_function.coap[0].service_config[0].environment_variables["COAP_DATABASE"] == "coap-oscore"
+    error_message = "the function needs the database"
+  }
+}
+
+run "a_new_table_has_new_keys" {
+  variables {
+    oscore = true
+    name   = "other"
+    old    = run.oscore.oscore_keys["sensor-1"].secret
+  }
+  assert {
+    condition     = output.oscore_keys["sensor-1"].secret != var.old
+    error_message = "old keys with an empty table make recorded commands valid again"
+  }
+}
+
 run "function_on_another_cloud" {
   variables {
     function_url   = "https://coap-function.example.workers.dev/"

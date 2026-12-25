@@ -4,7 +4,7 @@
  * cc cid_client.c -lmbedtls -lmbedx509 -lmbedcrypto
  * cid_client PORT IDENTITY KEY_HEX OWN_CID_HEX SUITE COMMAND...
  *
- * Commands: get PATH | move | replay | replay-moved | damaged
+ * Commands: get PATH | move | upload | sleep MS | replay | replay-moved | damaged
  */
 #include <arpa/inet.h>
 #include <poll.h>
@@ -117,6 +117,37 @@ static void get(mbedtls_ssl_context *ssl, const char *path) {
     printf("%.*s\n", payload < 60 ? payload : 60, a + at + 1);
 }
 
+/* Sends 640 bytes to /echo in ten blocks, each one from a new address. Then gets the last block of
+ * the answer, which is right only if all blocks arrived. */
+static void upload(mbedtls_ssl_context *ssl) {
+    unsigned char a[2000];
+    int r = 0;
+    for (unsigned char num = 0; num < 11; num++) {
+        /* POST, Uri-Path "echo", Block1 (27 = 11 + 13 + 3): number, more, 64 bytes. */
+        unsigned char m[80] = { 0x41, 0x02, 1, num, 9, 0xb4, 'e', 'c', 'h', 'o', 0xd1, 3 };
+        m[12] = (unsigned char) (num << 4 | (num < 9 ? 8 : 0) | 2);
+        m[13] = 0xff;
+        memset(m + 14, 'a' + num, 64);
+        size_t len = 14 + 64;
+        if (num == 10) { /* Block2 (23 = 11 + 12) with number 9 */
+            m[10] = 0xc1;
+            m[11] = 9 << 4 | 2;
+            len = 12;
+        }
+        new_address();
+        if ((r = mbedtls_ssl_write(ssl, m, len)) < 0) die("write", r);
+        do {
+            r = mbedtls_ssl_read(ssl, a, sizeof a);
+        } while (r == MBEDTLS_ERR_SSL_WANT_READ || (r == 4 && a[1] == 0));
+        if (r < 5) {
+            printf("upload stopped at %d\n", num);
+            return;
+        }
+        if (num < 9 && a[1] != 95) break;
+    }
+    printf("upload %d.%02d ends with %c\n", a[1] >> 5, a[1] & 31, a[r - 1]);
+}
+
 int main(int argc, char **argv) {
     if (argc < 7) return 2;
     mbedtls_ssl_context ssl;
@@ -162,6 +193,10 @@ int main(int argc, char **argv) {
     for (int i = 6; i < argc; i++) {
         if (!strcmp(argv[i], "get") && i + 1 < argc) {
             get(&ssl, argv[++i]);
+        } else if (!strcmp(argv[i], "upload")) {
+            upload(&ssl);
+        } else if (!strcmp(argv[i], "sleep") && i + 1 < argc) {
+            usleep((useconds_t) atoi(argv[++i]) * 1000);
         } else if (!strcmp(argv[i], "move")) {
             new_address();
         } else if (!strncmp(argv[i], "replay", 6) || !strcmp(argv[i], "damaged")) {

@@ -21,15 +21,25 @@ jobs:
   core:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: stable
           components: clippy, rustfmt
           targets: thumbv6m-none-eabi, wasm32-unknown-unknown
       - run: cargo fmt --all --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo clippy --all-targets --features group -- -D warnings
       - run: cargo test
+      - name: Each feature alone
+        run: |
+          for f in alloc std oscore edhoc group; do
+            cargo clippy --lib --no-default-features --features $f -- -D warnings
+          done
+      - name: Documentation without broken links
+        run: cargo doc --no-deps --features group
+        env:
+          RUSTDOCFLAGS: -D warnings
       - run: cargo test --features oscore
       - run: cargo test --features group
       - name: More property test cases
@@ -37,10 +47,11 @@ jobs:
         env:
           PROPTEST_CASES: 200000
       - name: Long random conversations and networks
-        run: cargo test --release --features oscore --test model --test scenarios --test simulation
+        run: cargo test --release --features oscore --test model --test scenarios --test simulation --test cluster
         env:
           MODEL_RUNS: 20000
           SCENARIO_RUNS: 20000
+          CLUSTER_RUNS: 2000
       - name: Heap under attack
         run: cargo test --release --test memory_limits -- --nocapture
       - name: Bare metal, no allocator
@@ -55,26 +66,38 @@ jobs:
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y tshark
           scripts/check_tshark.sh
 
+  dependencies:
+    name: known faults and licences of dependencies
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
+        with:
+          arguments: --all-features --workspace
+
   minimum-rust:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.82
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.88"
       - run: cargo check --lib --features group
 
   packages:
     name: gateway, TypeScript, Python, interop
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: stable
           components: clippy
           targets: wasm32-unknown-unknown
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 24
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
       - run: cargo clippy -p coap-gateway -p coap-verified-python -- -D warnings
@@ -129,6 +152,7 @@ jobs:
           cc -I/tmp/mbedtls/include tests/interop/cid_client.c -L/tmp/mbedtls/library \
             -lmbedtls -lmbedx509 -lmbedcrypto -o /tmp/cid_client
           python tests/interop/cid.py /tmp/cid_client
+          python tests/interop/cluster.py /tmp/cid_client
       - name: aiocoap over a network that loses 15% of the packets
         if: ${{ !cancelled() }}
         run: |
@@ -140,7 +164,7 @@ jobs:
           cargo clippy -p coap-demo --all-targets -- -D warnings
           cargo test -p coap-demo
           node demo/build.mjs
-      - uses: opentofu/setup-opentofu@v1
+      - uses: opentofu/setup-opentofu@9d84900f3238fab8cd84ce47d658d25dd008be2f # v1
       - name: Cloud deployments, with mock cloud APIs
         if: ${{ !cancelled() }}
         run: |
@@ -154,13 +178,47 @@ jobs:
             (cd deploy/$cloud && tofu init -input=false && tofu validate && tofu test)
           done
 
+  stores:
+    name: cloud functions with ${{ matrix.cloud }} database emulator
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - cloud: aws
+            start: docker run -d -p 8000:8000 amazon/dynamodb-local:3.3.2
+            port: 8000
+          - cloud: azure
+            start: docker run -d -p 10002:10002 mcr.microsoft.com/azure-storage/azurite:3.38.0 azurite-table --tableHost 0.0.0.0 --skipApiVersionCheck
+            port: 10002
+          - cloud: gcp
+            start: docker run -d -p 8080:8080 gcr.io/google.com/cloudsdktool/google-cloud-cli:emulators gcloud emulators firestore start --host-port=0.0.0.0:8080
+            port: 8080
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          targets: wasm32-unknown-unknown
+      - run: ${{ matrix.start }}
+      - run: cargo install wasm-pack --version 0.13.1 --locked
+      - run: cd bindings/typescript && npm ci && npm run build
+      - run: cd deploy/function && npm ci && npm run build
+      - run: |
+          timeout 120 sh -c 'until nc -z 127.0.0.1 ${{ matrix.port }}; do sleep 1; done'
+          sleep 3
+          cd deploy/function && timeout 120 node test-stores.mjs ${{ matrix.cloud }}
+
   etsi:
     name: ETSI plugtest list, with the Californium checker
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/setup-java@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
         with:
           distribution: temurin
           java-version: 21
@@ -174,9 +232,10 @@ jobs:
     name: each parser branch has a test
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: stable
           components: llvm-tools
       - run: cargo install cargo-llvm-cov --version 0.9.4 --locked
       - run: scripts/coverage.sh
@@ -185,11 +244,13 @@ jobs:
     name: fuzzing, with libcoap as the reference
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
       - run: cargo install cargo-fuzz --version 0.13.2 --locked
       - run: scripts/fuzz.sh 60
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: failure()
         with:
           name: fuzz-artifacts
@@ -202,9 +263,10 @@ jobs:
       matrix:
         target: [s390x-unknown-linux-gnu, i686-unknown-linux-gnu]
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@nightly
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: nightly
           components: miri, rust-src
       - run: >
           cargo miri test --target ${{ matrix.target }} --lib --test codec_properties
@@ -218,8 +280,10 @@ jobs:
     name: proofs with Kani
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
       - run: cargo install kani-verifier --version 0.69.0 --locked
       - run: cargo kani setup
       - run: cargo kani --features oscore
@@ -228,7 +292,7 @@ jobs:
     name: container image
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - run: docker build -f gateway/Dockerfile -t coap-gateway .
       - name: The image starts and stops
         run: |

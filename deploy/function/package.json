@@ -6,10 +6,13 @@
     "build": "node build.mjs"
   },
   "dependencies": {
+    "@azure/data-tables": "^13.3.2",
     "@azure/functions": "^4.0.0",
     "coap-verified": "file:../../bindings/typescript"
   },
   "devDependencies": {
+    "@aws-sdk/client-dynamodb": "^3.1197.0",
+    "@google-cloud/firestore": "^9.4.1",
     "esbuild": "^0.28.2"
   }
 }

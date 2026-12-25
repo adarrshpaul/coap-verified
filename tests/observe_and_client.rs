@@ -245,7 +245,7 @@ impl Net {
     }
 
     fn put(&mut self, to_server: bool, bytes: Vec<u8>) {
-        for _ in 0..1 + u64::from(self.roll() % 10 == 0) {
+        for _ in 0..1 + u64::from(self.roll().is_multiple_of(10)) {
             if self.roll() % 100 >= self.loss {
                 let at = self.now + 10 + self.roll() % 90;
                 self.wire.push((at, to_server, bytes.clone()));

@@ -13,13 +13,16 @@ still open.
 | Kani, a model checker | Can any input break a rule? | 7 proofs hold | `cargo kani --features oscore` |
 | aiocoap clients | Is the server correct if the network loses 15% of the packets? | No wrong answer and no request that ran two times. In the last two runs of 180 exchanges, 359 were correct and 1 ended with a timeout | `python tests/interop/chaos.py` |
 | Eclipse Californium, the Java reference | Does our server pass the ETSI plugtests? | 46 of 46 | `python tests/interop/etsi.py` |
-| lakers, Mbed TLS, aiocoap and libcoap | Do other implementations work with ours? | 10 server setups; DTLS 23 checks, Connection IDs 18, OSCORE and client 15, EDHOC 13, Q-Block 12, groups 11 | [`tests/interop`](../tests/interop) |
+| lakers, Mbed TLS, aiocoap and libcoap | Do other implementations work with ours? | 12 server setups; DTLS 23 checks, Connection IDs 18, OSCORE and client 15, EDHOC 13, Q-Block 12, groups 11 | [`tests/interop`](../tests/interop) |
 | The heap itself | Can an attacker fill the memory? | At most 25 MiB in 8 attacks, each in 2 modes | `cargo test --release --test memory_limits -- --nocapture` |
-| Mutation testing | If someone breaks the code, do the tests see it? | First run on the server, client and parser: 999 of 1,401 changes caught, 92 missed, 13 did not end, 297 did not compile. We then added tests. No complete run since | [`mutation.yml`](../.github/workflows/mutation.yml) |
+| Mutation testing | If someone breaks the code, do the tests see it? | First run on the server, client and parser: 999 of 1,401 changes caught, 92 missed, 13 did not end, 297 did not compile. We then added tests. Run on all modules, commit `12258ae`, 11 of 12 parts (one stopped): 1,407 changes that compile, 1,192 noticed (85%, with 20 tests that did not end), 215 missed, most in Q-Block, the server limits, EDHOC and groups. The programs in `tests/interop` do not count in this run. For example, only the test with aiocoap protects the signature of a group message. We added tests for Q-Block, EDHOC and groups after it | [`mutation.yml`](../.github/workflows/mutation.yml) |
 | A second, simple server | Does our server do the same as a slow server of about 200 lines that only follows the rules? | 100,000 random conversations with 4.4 million requests: no difference. A run of 400,000 before the last repairs: no difference | `MODEL_RUNS=100000 cargo test --release --test model` |
 | Our own server without a heap | Do both servers send the same bytes? | 6,000 conversations: no difference, except four that the RFCs permit | `cargo test --test fixed` |
 | Simulated time | What happens in months, with crashes and damaged memory? | 120 days, 20,494 crashes, 94,309 replays: no number used two times, no replay accepted | `cargo test --release --features oscore --test simulation` |
 | Small limits, loss, restarts, new addresses | Does a client ever get a wrong body? | 300,000 random networks: no | `SCENARIO_RUNS=300000 cargo test --release --test scenarios` |
+| Simulated cluster | Does a command run two times if servers pause, crash and wake up again? | 400 clusters of 4 servers, 360,825 commands: no command ran two times and no number was used two times. 80,157 times the device got no clear answer. A store without compare-and-swap fails this test | `CLUSTER_RUNS=400 cargo test --release --features oscore --test cluster` |
+| Three real gateways behind a load balancer that ignores affinity | Do sessions, uploads and Observe continue? | All checks pass | `python tests/interop/cluster.py PATH_OF_CID_CLIENT` |
+| Emulators of DynamoDB, Azure Tables and Firestore | Do the stores really compare before they write? | All three pass with the client library of the cloud. An emulator is not the cloud | `node deploy/function/test-stores.mjs aws azure gcp` |
 | Miri, an interpreter for Rust | Is the code right on other processors? | The main tests pass on emulated big-endian (s390x) and 32-bit (i686) processors | the `processors` job in [`ci.yml`](../.github/workflows/ci.yml) |
 | Wireshark | Does its dissector accept our messages? | 68 messages of two full sessions, in CI | `scripts/check_tshark.sh` |
 | RFC 8613 and IANA | Do we give the published bytes and numbers? | Test vectors 4 to 8, and each registry entry | `cargo test --features oscore` |
@@ -66,9 +69,23 @@ simulated networks and the comparison of our two servers. These faults were in o
 | An upload failed if the answer to one block was lost and the client sent the block again with a new message ID. One block of a wrong size also ended it. | comparison of our two servers |
 | Our client kept memory for old message IDs and could lose notifications. | reading |
 | Q-Block stopped at a block without an ETag. | simulated bad network |
-| The library did not build with Rust 1.82, which we promise. | build with 1.82 |
+| The library did not build with Rust 1.82, which we promised at that time. | build with 1.82 |
 | A credential with the same field two times was accepted, and the last one counted. It comes from your configuration, not from the network. | reading, after advice on CBOR parsers |
 | A damaged saved number near the maximum became a small number in a release build. After one more restart, OSCORE could then use old numbers again. Our own storage format has a checksum, so this needs a different format. | reading |
+
+## Third round: several servers for one device
+
+We read all code again after the work on clusters and cloud stores. Each fault has a test that failed before the repair,
+except where the table says something else. The faults in the cluster and the stores were never in a release.
+
+| Fault | Found by |
+|---|---|
+| **Somebody inside the network could copy a "hello" between two gateways, send it from another machine and get the traffic of one gateway.** The records stay encrypted, but the devices lost their sessions. [SECURITY.md](SECURITY.md) said that this attack fails. That was wrong. | reading |
+| **A command got lost if the database wrote it but its reply did not arrive.** The cloud libraries write again, get a conflict with their own first write, and we took it for a different server. The device got 5.03. | reading |
+| **The gateway wrote a device key to its log** if the list of devices had a wrong form. A comment in the code said that this cannot happen. | strict lints, then reading |
+| `{:?}` of an EDHOC session showed the secrets from which the OSCORE keys come. | reading |
+| A renamed deployment got an empty table with the old keys, so old commands were valid again. | reading |
+| More than 8 gateways on AWS would not find each other, because Cloud Map shows only 8 addresses. The module now permits 4. | reading, then the AWS documentation |
 
 The big-endian test also found a difference in `coap-lite` 0.13.3, which we use only for comparison: it reads large
 option numbers in the wrong byte order there. We skip that comparison on such processors.
@@ -103,7 +120,7 @@ The fuzzer permits only these, and each one is a line in
 ## Still open
 
 - **No independent person has reviewed the code**, and no expert has reviewed OSCORE, Group OSCORE, EDHOC and DTLS.
-- Nobody uses it in production that we know of. It has not run in a real cloud account.
+- Nobody uses it in production that we know of. It has not run in a real cloud account. [CLOUD.md](CLOUD.md) lists what is missing for each cloud.
 - No test with real radio hardware (Thread, 6LoWPAN).
 - [CHECKLIST.md](CHECKLIST.md) lists 22 properties, and what is missing in each.
 - [SECURITY.md](SECURITY.md) lists the attacks that still work, in each area under "Open".

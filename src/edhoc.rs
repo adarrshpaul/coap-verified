@@ -44,8 +44,8 @@ use ccm::consts::{U13, U8};
 use ccm::Ccm;
 use hkdf::Hkdf;
 use p256::ecdh::diffie_hellman;
-use p256::elliptic_curve::sec1::ToEncodedPoint;
-use p256::{EncodedPoint, PublicKey, SecretKey};
+use p256::elliptic_curve::sec1::ToSec1Point;
+use p256::{PublicKey, Sec1Point, SecretKey};
 use sha2::{Digest, Sha256};
 
 use crate::message::Code;
@@ -283,7 +283,7 @@ impl Credential {
             .filter(|_| (kty, crv) == (Some(2), Some(1)) && matches!(alg, None | Some((1, 6))))?;
         if let Some(y) = y {
             // The full point must be on the curve.
-            let point = key.to_encoded_point(false);
+            let point = key.to_sec1_point(false);
             point.y().filter(|v| v[..] == y[..])?;
         }
         Some((kid, key, tag.is_some()))
@@ -312,13 +312,13 @@ fn point(tag: u8, x: &[u8]) -> Option<PublicKey> {
     let x: [u8; 32] = x.try_into().ok()?;
     let mut sec1 = [tag; 33];
     sec1[1..].copy_from_slice(&x);
-    let point = EncodedPoint::from_bytes(sec1).ok()?;
+    let point = Sec1Point::from_bytes(sec1).ok()?;
     PublicKey::try_from(point).ok()
 }
 
 fn x_of(key: &PublicKey) -> [u8; 32] {
     let mut x = [0; 32];
-    if let Some(v) = key.to_encoded_point(false).x() {
+    if let Some(v) = key.to_sec1_point(false).x() {
         x.copy_from_slice(v);
     }
     x
@@ -365,7 +365,7 @@ impl Identity {
 
     fn build(private: &[u8; 32], subject: &str, extra: &[u8]) -> Result<Self> {
         let key = private_key(private)?;
-        let public = key.public_key().to_encoded_point(false);
+        let public = key.public_key().to_sec1_point(false);
         let (Some(x), Some(y)) = (public.x(), public.y()) else {
             return Err(EdhocError::InvalidPrivateKey);
         };
@@ -552,7 +552,6 @@ pub struct Initiator {
 }
 
 /// The client side after it authenticated the server.
-#[derive(Debug)]
 pub struct Session {
     /// The new keys. The server is not sure about the client before it has `message_3`.
     pub context: Context,
@@ -562,6 +561,16 @@ pub struct Session {
     message_3: Vec<u8>,
     prk_4e3m: Hash,
     th_4: Hash,
+}
+
+/// Does not print the keys.
+impl core::fmt::Debug for Session {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Session")
+            .field("context", &self.context)
+            .field("peer", &self.peer)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Initiator {

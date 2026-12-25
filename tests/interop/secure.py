@@ -186,12 +186,15 @@ def limits(url):
 
 def pki(url, folder):
     certificates(folder)
+    revoked = folder / "revoked.json"
+    revoked.write_text("[]")
     g = Gateway(
         [{"path": "/", "url": url, "token": "interop"}],
         COAP_TLS_CERT=folder / "server.pem",
         COAP_TLS_KEY=folder / "server.key",
         COAP_TLS_CLIENT_CA=folder / "ca.pem",
         COAP_DEVICES=json.dumps({"sensor-1": KEY}),
+        COAP_REVOKED_FILE=revoked,
     )
 
     def ask(name, wait=3):
@@ -206,6 +209,13 @@ def pki(url, folder):
         r = g.ask("me", "-C", str(folder / "ca.pem"), name=None, wait=3)
         refused(r, "certificate: a client without one is refused")
         check("keys and certificates work together", g.ask("me") == "sensor-1")
+        revoked.write_text('["sensor-9"]')
+        time.sleep(3.5)
+        refused(ask("device"), "certificate: a revoked name is refused without a restart")
+        check("other devices continue", g.ask("me") == "sensor-1")
+        revoked.write_text("not json")
+        time.sleep(3.5)
+        refused(ask("device"), "a damaged list of revoked names changes nothing")
     finally:
         g.stop()
 

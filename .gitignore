@@ -18,3 +18,4 @@ deploy/function/dist/
 *.tfvars
 demo/dist/
 demo/pkg/
+coap-result.json

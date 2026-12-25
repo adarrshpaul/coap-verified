@@ -346,7 +346,7 @@ impl Group {
     }
 
     /// Checks the signature first, and then decrypts.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments, reason = "each one is a separate input")]
     fn decrypt(
         &self,
         member: &Member,

@@ -401,3 +401,13 @@ fn a_group_reservation_never_goes_back() {
         assert!(g.protect_request(&put(), To::Everyone).is_err());
     }
 }
+
+/// A device in two groups uses this to find the right keys.
+#[test]
+fn a_message_belongs_to_one_group() {
+    let (m, _) = group(1).protect_request(&put(), To::Everyone).unwrap();
+    let option = &m.options.iter().find(|(n, _)| *n == N::OSCORE).unwrap().1;
+    assert!(group(2).matches(option));
+    assert!(!group_of(2, identity(2), b"g2", b"gm").matches(option));
+    assert!(!group(2).matches(&[]));
+}
