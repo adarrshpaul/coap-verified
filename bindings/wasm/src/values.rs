@@ -1,9 +1,10 @@
 //! Translates between JavaScript values and [`Value`].
 
 use coap_verified::cbor::{Value, MAX_DEPTH};
-use coap_verified_shared as shared;
 use js_sys::{Array, BigInt, Error, Map, Object, Reflect, Symbol, Uint8Array};
 use wasm_bindgen::prelude::*;
+
+use crate::shared;
 
 /// The largest whole number that a JavaScript number has exactly.
 const SAFE: i128 = (1 << 53) - 1;
@@ -17,7 +18,7 @@ fn tag() -> JsValue {
     Symbol::for_("coap-verified.tag").into()
 }
 
-fn to_js(value: Value) -> Result<JsValue, JsValue> {
+pub(crate) fn to_js(value: Value) -> Result<JsValue, JsValue> {
     Ok(match value {
         Value::Int(n) if n.abs() <= SAFE => (n as f64).into(),
         Value::Int(n) => BigInt::from(n).into(),
@@ -64,7 +65,7 @@ fn to_js(value: Value) -> Result<JsValue, JsValue> {
     })
 }
 
-fn from_js(value: &JsValue, depth: usize) -> Result<Value, JsValue> {
+pub(crate) fn from_js(value: &JsValue, depth: usize) -> Result<Value, JsValue> {
     // Also stops at an object that contains itself.
     // The list of arguments is one level more.
     if depth > MAX_DEPTH + 1 {
@@ -143,19 +144,13 @@ fn from_js(value: &JsValue, depth: usize) -> Result<Value, JsValue> {
     Err(refused("this kind of value has no CBOR form"))
 }
 
-fn failed(e: shared::Error) -> JsValue {
+pub(crate) fn failed(e: shared::Error) -> JsValue {
     let error = Error::new(&e.text);
     if let Some(code) = e.code {
         // A new object has no reason to refuse it.
         let _ = Reflect::set(&error, &"code".into(), &code.into());
     }
     error.into()
-}
-
-/// See `coap_verified_shared::call`.
-#[wasm_bindgen]
-pub fn call(name: &str, args: &Array) -> Result<JsValue, JsValue> {
-    to_js(shared::call(name, from_js(args, 0)?).map_err(failed)?)
 }
 
 /// See `coap_verified_shared::Handle`.

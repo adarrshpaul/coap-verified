@@ -4,6 +4,8 @@
 //! [`call`] has the functions without a state. A [`Handle`] is one object with a state.
 
 mod data;
+#[cfg(feature = "dtls")]
+mod dtls;
 mod objects;
 
 use coap_verified::cbor::{CborError, Value};
@@ -13,7 +15,9 @@ use coap_verified::server::{accept, Incoming, Policy, Request, Response};
 use coap_verified::{CoapError, Code, Message, MessageId, OptionNumber as N, Type};
 
 pub use data::call;
-pub use objects::Handle;
+#[cfg(feature = "dtls")]
+pub use dtls::Dtls;
+pub use objects::{algorithm, Handle};
 
 /// The text for the user, and the response code that fits if the content came from a client.
 #[derive(Debug, Clone, PartialEq, Eq)]

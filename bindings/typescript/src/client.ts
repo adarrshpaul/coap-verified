@@ -1,10 +1,11 @@
-import { createSocket, type Socket } from 'node:dgram';
+import { createSocket } from 'node:dgram';
 import { lookup } from 'node:dns/promises';
 import { isIP } from 'node:net';
 import { CoapResponse } from './app.js';
 import { now } from './engine.js';
 import { parseCode, uint, type Method, type Option } from './message.js';
 import { toCoap, type PlainMessage } from './sealed.js';
+import type { Algorithm } from './secure.js';
 import { call, Handle, random } from './values.js';
 
 const METHODS = { GET: 1, POST: 2, PUT: 3, DELETE: 4, FETCH: 5, PATCH: 6, IPATCH: 7 };
@@ -23,9 +24,10 @@ const MAX_TRIES = 4;
  * - `invalid`: the response is not complete, too long, or not valid.
  * - `unprotected`: the response has no correct encryption. `response` can say why, but anybody in
  *   the network can write it.
+ * - `handshake`: the server did not prove its key or its certificate. `cause` says why.
  * - `closed`: you closed the client.
  */
-export type Failure = 'timeout' | 'rejected' | 'invalid' | 'unprotected' | 'closed';
+export type Failure = 'timeout' | 'handshake' | 'rejected' | 'invalid' | 'unprotected' | 'closed';
 
 export class RequestError extends Error {
   override readonly name = 'RequestError';
@@ -47,6 +49,8 @@ export interface ClientKeys {
   clientId: Uint8Array;
   /** Default: the byte 0x53, as in `DeviceKeys`. */
   serverId?: Uint8Array;
+  /** The same as in `DeviceKeys`. */
+  algorithm?: Algorithm;
   /**
    * How to never use a number two times with the same keys, which would open the encryption:
    *
@@ -64,8 +68,27 @@ export interface NumberStore {
   save(next: number): void | Promise<void>;
 }
 
+/** A secret that the server has too. At least 16 random bytes. DTLS 1.2. */
+export interface SharedKey {
+  identity: string;
+  key: Uint8Array;
+}
+
+/** All texts are PEM. DTLS 1.3, or 1.2 if the server has nothing newer. ECDSA only, not RSA. */
+export interface Certificates {
+  /** The authority of the server. There is no default. */
+  ca: string;
+  /** Our own, if the server asks who we are. `chain` starts with our certificate. */
+  certificate?: { chain: string; key: string };
+  /** The name in the certificate of the server. Default: the host of the address. */
+  server?: string;
+}
+
 export interface ClientOptions {
+  /** OSCORE: encryption of each message, also through proxies. */
   keys?: ClientKeys;
+  /** For `coaps://`: encryption of the connection. */
+  dtls?: SharedKey | Certificates;
   /** Largest response in bytes. Default 1 MiB. */
   maxBody?: number;
   /** The server is a proxy: requests can then have a full address, `coap://other.example/path`. */
@@ -95,7 +118,17 @@ interface Event {
   kind: 'response' | 'rejected' | 'timeout' | 'failed' | 'stale';
   response?: PlainMessage;
 }
-type Listener = (event: Event | { kind: 'closed' }) => void;
+type Listener = (event: Event | { kind: 'closed' } | { kind: 'handshake'; cause: Error }) => void;
+
+/** What the client needs from a socket. */
+export interface ClientSocket {
+  on(event: 'message', listener: (bytes: Uint8Array) => void): unknown;
+  on(event: 'error', listener: (error: Error) => void): unknown;
+  send(bytes: Uint8Array, callback: () => void): void;
+  close(): void;
+  /** Ends the session, because the server does not know it any more. */
+  reset?(): void;
+}
 
 /** Encrypts requests and decrypts their responses. */
 interface Channel {
@@ -107,11 +140,12 @@ interface Channel {
  * A client for one server. `uri` is for example `coap://192.0.2.1` or `coap://lamp.example:5683`.
  *
  * It repeats lost messages, joins large bodies from blocks, and answers the address checks of a
- * server. Without `keys` or `login`, there is no encryption.
+ * server. Without `dtls`, `keys` or `login`, there is no encryption. `coaps://` needs `dtls`.
  */
 export async function connect(uri: string, options: ClientOptions = {}): Promise<CoapClient> {
   const { scheme, host, port, options: target } = call('uri.parse', uri);
-  if (scheme !== 'coap') throw new TypeError(`${scheme} is not possible here, only coap`);
+  if (scheme !== 'coap' && scheme !== 'coaps') throw new TypeError(`${scheme} is not possible here, only coap and coaps`);
+  if ((scheme === 'coaps') !== (options.dtls !== undefined)) throw new TypeError('coaps:// and the option dtls belong together');
   if (target.some(([n]: Option) => n !== 3)) throw new TypeError('give the path to each request');
   const { address, family } = isIP(host) ? { address: host, family: isIP(host) } : await lookup(host);
   const keys = options.keys && (await channelOf(options.keys));
@@ -124,22 +158,29 @@ export async function connect(uri: string, options: ClientOptions = {}): Promise
       resolve();
     });
   });
-  return new CoapClient(socket, target, options, keys);
+  if (!options.dtls) return new CoapClient(socket, target, options, keys);
+  try {
+    const { SecureSocket } = await import('./dtls.js');
+    return new CoapClient(new SecureSocket(socket, options.dtls, host), target, options, keys);
+  } catch (error) {
+    socket.close();
+    throw error;
+  }
 }
 
 async function channelOf(keys: ClientKeys): Promise<Channel> {
-  const { masterSecret, masterSalt = new Uint8Array(), clientId, serverId = Uint8Array.of(0x53), numbers } = keys;
+  const { masterSecret, masterSalt = new Uint8Array(), clientId, serverId = Uint8Array.of(0x53), numbers, algorithm } = keys;
   if (numbers === 'renew') {
-    return { handle: new Handle('renew.client', masterSecret, masterSalt, clientId, serverId, random(8)) };
+    return { handle: new Handle('renew.client', masterSecret, masterSalt, clientId, serverId, random(8), algorithm) };
   }
   const next = await numbers.load();
   if (!Number.isSafeInteger(next) || next < 0) throw new TypeError('the stored number is damaged');
-  const handle = new Handle('oscore', masterSecret, masterSalt, clientId, serverId, next);
+  const handle = new Handle('oscore', masterSecret, masterSalt, clientId, serverId, next, algorithm);
   return { handle, numbers: { store: numbers, next, limit: next } };
 }
 
 export class CoapClient {
-  readonly #socket: Socket;
+  readonly #socket: ClientSocket;
   readonly #base: Option[];
   readonly #proxy: boolean;
   readonly #maxBody: number;
@@ -152,7 +193,7 @@ export class CoapClient {
   #closed = false;
 
   /** Use `connect`. */
-  constructor(socket: Socket, base: Option[], options: ClientOptions, channel?: Channel) {
+  constructor(socket: ClientSocket, base: Option[], options: ClientOptions, channel?: Channel) {
     this.#socket = socket;
     this.#base = base;
     this.#proxy = options.proxy ?? false;
@@ -163,8 +204,11 @@ export class CoapClient {
     socket.on('message', (bytes) => {
       if (!this.#closed) this.#step(this.#client.call('receive', bytes, now()));
     });
-    // For example a closed port. The server can start later, so the client goes on.
-    socket.on('error', () => {});
+    socket.on('error', (cause) => {
+      // Else for example a closed port. The server can start later, so the client goes on.
+      if (cause.name !== 'HandshakeError') return;
+      for (const listener of this.#listeners.values()) listener({ kind: 'handshake', cause });
+    });
   }
 
   get(path: string, options?: RequestOptions): Promise<CoapResponse> {
@@ -313,6 +357,7 @@ export class CoapClient {
           const event = newest!;
           newest = undefined;
           if (event.kind === 'closed') throw new RequestError('closed');
+          if (event.kind === 'handshake') throw new RequestError('handshake', undefined, { cause: event.cause });
           if (event.kind === 'stale') {
             yield {};
             continue;
@@ -402,7 +447,11 @@ export class CoapClient {
   #step(step: { send: Uint8Array[]; events: Event[]; at: number | null }): void {
     // The protocol repeats what is lost, also if a send fails.
     for (const bytes of step.send) this.#socket.send(bytes, () => {});
-    for (const event of step.events) this.#listeners.get(event.id)?.(event);
+    for (const event of step.events) {
+      // The server can have lost the session, for example after a restart.
+      if (event.kind === 'timeout') this.#socket.reset?.();
+      this.#listeners.get(event.id)?.(event);
+    }
     clearTimeout(this.#timer);
     if (step.at === null || step.at === undefined) return;
     this.#timer = setTimeout(() => this.#step(this.#client.call('poll', now())), Math.max(step.at - now(), 1));

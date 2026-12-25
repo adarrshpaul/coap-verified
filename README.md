@@ -62,7 +62,8 @@ It is **not** formally verified as a whole. The proofs cover parsing of short me
 replay window; [the evidence page](docs/EVIDENCE.md#what-the-proofs-cover) says exactly which inputs. No independent
 expert has reviewed the code, and we know of nobody who uses it in production. Of the clouds, only Cloudflare Workers has
 seen a [real run](docs/CLOUD.md#results), without direct UDP.
-For Rust and Python, build version 0.2 from source: it isn't on crates.io or PyPI yet. For TypeScript, run `npm install coap-verified`.
+For Rust and Python, build from source: they aren't on crates.io or PyPI yet. `npm install coap-verified` gives you
+version 0.2, which has no DTLS.
 
 **We found and repaired many faults in our own code this way.** [All 35 entries](docs/EVIDENCE.md#what-the-judges-found)
 say what was wrong and what found it. Some were serious: a recorded "unlock" worked again after a power loss, and a flood
@@ -93,11 +94,11 @@ against us. The packets are in [`cve_class_regressions`](tests/cve_class_regress
 |---|---|---|---|---|---|
 | Language | Rust, TypeScript, Python | C | Python | Java | Go |
 | Public since | **October 2026** | 2015 | 2014 | 2015 | 2018 |
-| OSCORE | Part | Yes | Part | Yes | Yes |
+| OSCORE | Yes | Yes | Part | Yes | Yes |
 | Group OSCORE | Part | Yes | Part | – | – |
 | EDHOC | Part | – | Part | – | – |
-| DTLS | Part: 1.2 | Yes | Part | 1.2 | 1.2 and 1.3 |
-| TCP | Part | Yes | Yes | Part | Yes |
+| DTLS | 1.2 and 1.3 | Yes | Part | 1.2 | 1.2 and 1.3 |
+| TCP | Yes, in Rust | Yes | Yes | Part | Yes |
 | Resource Directory | Yes | Part | Yes | – | – |
 | Access tokens (ACE) | Part | – | – | – | – |
 | DNS over CoAP | Part | – | – | – | – |
@@ -128,6 +129,7 @@ in a real account, [please send the result](docs/CLOUD.md), good or bad.
 | Platform | TypeScript | Python | Checked with |
 |---|---|---|---|
 | UDP server | `serveUdp(app)` | `app.run_udp()` | aiocoap client |
+| UDP server with DTLS | `serveDtls(app, { devices })` | `app.serve_dtls(devices=…)` | libcoap, OpenSSL |
 | Google Cloud Run, containers | `createServer(app.node)` | `uvicorn main:app` | aiocoap through the gateway |
 | Cloudflare Workers | `{ fetch: app.fetch }` | not available | aiocoap, local `workerd` runtime |
 | Cloudflare Workers, UDP (beta) | `{ connect: serveUdpFlow(app, { insecure: true }) }` | not available | aiocoap, local `workerd` runtime |
@@ -223,10 +225,11 @@ The core has no dependencies (except with the features for encryption), no `unsa
 | `stateless` | feature `oscore` | open requests that need no memory (RFC 8974) |
 | `edhoc` | feature `edhoc` | key exchange for OSCORE (RFC 9528, RFC 9668) |
 | `group` | feature `group` | multicast with Group OSCORE (RFC 10020, RFC 10021) |
-| `dtls` | feature `dtls`, Rust 1.89 | DTLS 1.2 with shared keys, client and server for many devices |
+| `connection` | `alloc` | CoAP over TCP, also inside TLS (RFC 8323). [Example with TLS](examples/tls) |
+| `dtls` | feature `dtls`, Rust 1.89 | DTLS 1.2 and 1.3 with certificates, 1.2 with shared keys, Connection IDs. Client and server for many devices |
 
 [`examples/udp_server.rs`](examples/udp_server.rs) is a full server that uses only the standard library.
-[`examples/client.rs`](examples/client.rs) is a command-line client.
+[`examples/client.rs`](examples/client.rs) is a command-line client, and [`examples/dtls.rs`](examples/dtls.rs) has both with DTLS.
 [`examples/secure_server.rs`](examples/secure_server.rs) adds OSCORE and Observe. There is also a complete
 [proxy](examples/proxy.rs), [directory](examples/directory.rs), [DNS forwarder](examples/dns.rs),
 [door with access tokens](examples/ace.rs) and [device that forgets everything at a restart](examples/renew.rs).
@@ -242,7 +245,7 @@ the test for each, and what is still open. In short:
 
 - **Use `COAPS_LISTEN` (DTLS) for each network that you do not control.** `COAP_LISTEN` is plain text and
   the sender address can be false.
-- The DTLS code is OpenSSL in the gateway, and the `dimpl` crate in the library. The part that connects it to many devices is ours. Nobody outside this
+- The DTLS code is OpenSSL in the gateway, and [our changed copy](dtls/PATCHES.md) of the `dimpl` crate in the library. The part that connects it to many devices is ours. Nobody outside this
   project has reviewed it.
 - The gateway decrypts DTLS, so it is a trusted part of the system. OSCORE encrypts from end to end. All
   three languages have it, for clients and servers. In Rust, save the result of `oscore::Context::reserve` before you send: a sequence number that is used twice breaks the encryption.
@@ -266,7 +269,7 @@ App(token=token, authorize=lambda r: r.method == "GET" or r.identity == "admin")
 
 ## Which RFCs work
 
-[RFC coverage](docs/RFC-COVERAGE.md) lists each CoAP RFC with its status. The largest gaps are DTLS 1.3,
+[RFC coverage](docs/RFC-COVERAGE.md) lists each CoAP RFC with its status. The largest gaps are raw public keys,
 key distribution for groups, and certificates over CoAP (EST). Most new parts exist in Rust only. If you need these today, look at
 [aiocoap](https://github.com/chrysn/aiocoap), [libcoap](https://libcoap.net) and
 [coap-rs](https://github.com/Covertness/coap-rs).

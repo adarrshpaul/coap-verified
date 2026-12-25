@@ -40,8 +40,8 @@ export class RenewApp extends SealedApp {
     }
     if (!keys) return refuse('Security context not found');
     if (!device) {
-      const { masterSecret, masterSalt = new Uint8Array(), serverId = Uint8Array.of(0x53) } = keys;
-      const server = new Handle('renew.server', masterSecret, masterSalt, serverId, kid, random(32));
+      const { masterSecret, masterSalt = new Uint8Array(), serverId = Uint8Array.of(0x53), algorithm } = keys;
+      const server = new Handle('renew.server', masterSecret, masterSalt, serverId, kid, random(32), algorithm);
       this.#devices.set(name, (device = { keys, server }));
     }
     const { server } = device;
@@ -63,12 +63,15 @@ export class RenewApp extends SealedApp {
   }
 }
 
+const DEFAULT = 'AES-CCM-16-64-128';
+
 function sameKeys(a: DeviceKeys, b: DeviceKeys): boolean {
   const none = new Uint8Array();
   const id = Uint8Array.of(0x53);
   return (
     same(a.masterSecret, b.masterSecret) &&
     same(a.masterSalt ?? none, b.masterSalt ?? none) &&
-    same(a.serverId ?? id, b.serverId ?? id)
+    same(a.serverId ?? id, b.serverId ?? id) &&
+    (a.algorithm ?? DEFAULT) === (b.algorithm ?? DEFAULT)
   );
 }

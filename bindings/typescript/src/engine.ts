@@ -10,6 +10,7 @@ type Numbered = RawRequest & { id: number; peer: string };
 
 /** The sender of a datagram, from the text that the server uses for it. */
 export type ToSender = (peer: string) => Sender;
+export type ToIdentity = (peer: string) => string | undefined;
 
 /** The rules of a CoAP server, without a socket. */
 export class Engine {
@@ -18,6 +19,7 @@ export class Engine {
   readonly #endpoint: core.UdpEndpoint;
   #timer: ReturnType<typeof setTimeout> | undefined;
   readonly #from: ToSender | undefined;
+  readonly #identity: ToIdentity;
   readonly #leave: () => void;
   #closed = false;
   readonly #running = new Set<Promise<void>>();
@@ -30,6 +32,8 @@ export class Engine {
     options: { maxBody?: number | undefined; verifyAddresses?: boolean | undefined },
     /** Without it, the app cannot send notifications by itself. */
     from?: ToSender,
+    /** The name of a device that proved who it is. */
+    identity: ToIdentity = () => undefined,
   ) {
     const { maxBody = 1024 * 1024, verifyAddresses = true } = options;
     const secret = crypto.getRandomValues(new Uint8Array(16));
@@ -37,6 +41,7 @@ export class Engine {
     this.#send = send;
     this.#endpoint = new core.UdpEndpoint(secret, app.recognize, maxBody, verifyAddresses);
     this.#from = from;
+    this.#identity = identity;
     this.#leave = app.attach({
       observers: () => this.#observers(),
       send: (to, r) => {
@@ -50,11 +55,29 @@ export class Engine {
   #observers(): Observed[] {
     const from = this.#from;
     if (this.#closed || !from) return [];
-    return (this.#endpoint.observers() as Numbered[]).map((raw) => ({ raw, from: from(raw.peer) }));
+    return (this.#endpoint.observers() as Numbered[]).map((raw) => {
+      const identity = this.#identity(raw.peer);
+      return { raw, from: from(raw.peer), ...(identity !== undefined && { identity }) };
+    });
   }
 
   #notify(id: number, r: CoapResponse): void {
     this.#sendOne(this.#endpoint.notify(id, parseCode(r.code), r.options, r.payload, now()));
+  }
+
+  /** The peer proved its address with a DTLS handshake. */
+  trust(peer: string): void {
+    if (!this.#closed) this.#endpoint.trust(peer, now());
+  }
+
+  /** The peer has a new address. */
+  distrust(peer: string): void {
+    if (!this.#closed) this.#endpoint.distrust(peer);
+  }
+
+  /** The peer is gone. */
+  endPeer(peer: string): void {
+    if (!this.#closed) this.#endpoint.end_peer(peer);
   }
 
   /** One datagram. An empty one is legal in UDP, and has no meaning in CoAP. */
@@ -67,7 +90,7 @@ export class Engine {
     if (event.kind === 'reply') this.#send(peer, event.bytes);
     if (event.kind === 'request') {
       this.requests++;
-      const work = this.#run(event, this.#from?.(peer)).catch((error) => console.error('CoAP reply failed', error));
+      const work = this.#run({ ...event, peer }, this.#from?.(peer)).catch((error) => console.error('CoAP reply failed', error));
       this.#running.add(work);
       work.finally(() => this.#running.delete(work));
     }
@@ -101,7 +124,7 @@ export class Engine {
   }
 
   async #run(raw: Numbered, from?: Sender): Promise<void> {
-    const r = await this.#app.dispatch(raw, undefined, true, undefined, from);
+    const r = await this.#app.dispatch(raw, this.#identity(raw.peer), true, undefined, from);
     if (this.#closed) return;
     this.#sendOne(this.#endpoint.complete(raw.id, parseCode(r.code), r.options, r.payload, now()));
     this.#schedule();

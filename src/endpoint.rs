@@ -1073,6 +1073,16 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
         self.verified.remove(peer);
     }
 
+    /// Ends the observations of a peer that is gone, for example because its DTLS session closed.
+    pub fn end_peer(&mut self, peer: &P) {
+        self.distrust(peer);
+        let its = self.observers().filter(|(_, p, _)| *p == peer);
+        let its: Vec<_> = its.map(|(id, _, _)| id).collect();
+        for id in its {
+            self.cancel(id);
+        }
+    }
+
     /// The peer proved its address earlier, or no proof is necessary.
     pub fn is_trusted(&self, peer: &P, now: u64) -> bool {
         !self.config.verify_addresses || self.verified.get(peer).is_some_and(|until| *until > now)

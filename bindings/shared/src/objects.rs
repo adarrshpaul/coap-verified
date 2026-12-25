@@ -6,7 +6,7 @@ use coap_verified::ace::{Access, Grant, Guard, Login, Settings as GuardSettings,
 use coap_verified::cbor::Value;
 use coap_verified::client::{Client, ClientEvent, RequestId};
 use coap_verified::endpoint::ExchangeId;
-use coap_verified::oscore::{Binding, Context, State};
+use coap_verified::oscore::{Algorithm, Binding, Context, State};
 use coap_verified::proxy::{Action, Proxy, Settings as ProxySettings};
 use coap_verified::rd::{
     Answer, Directory, Registrant, Sender, Settings as DirectorySettings, Simple,
@@ -57,6 +57,8 @@ enum Kind {
     RenewServer(renew::Server, Kept<renew::Binding>),
     Proxy(Box<Proxy<String, String>>, BTreeMap<u64, Request>),
     Tokens(Tokens),
+    #[cfg(feature = "dtls")]
+    Dtls(crate::Dtls),
 }
 
 /// One object.
@@ -64,6 +66,10 @@ pub struct Handle(Kind);
 
 impl Handle {
     pub fn new(kind: &str, args: Value) -> Result<Self> {
+        #[cfg(feature = "dtls")]
+        if kind.starts_with("dtls.") {
+            return Ok(Self(Kind::Dtls(crate::Dtls::new(kind, args)?)));
+        }
         let mut a = Args::new(args)?;
         Ok(Self(match kind {
             "client" => {
@@ -130,21 +136,25 @@ impl Handle {
             "oscore" => {
                 let (secret, salt) = (secret(&mut a)?, a.bytes()?);
                 let (own, other) = (a.bytes()?, a.bytes()?);
-                let mut context = Context::new(&secret, &salt, &own, &other, None)?;
                 // This side is only a client, so the replay window of a server has no meaning.
                 let state = State {
                     sender_sequence: a.number()?,
                     ..State::default()
                 };
+                let chosen = algorithm_of(&mut a)?;
+                let mut context =
+                    Context::with_algorithm(chosen, &secret, &salt, &own, &other, None)?;
                 context.restore(state, [0; 8]);
                 Kind::Login(None, Some(context), Kept::default())
             }
             "renew.client" => {
-                let client = renew::Client::new(keys(&mut a)?, a.exact()?)?;
+                let (keys, random) = (keys(&mut a)?, a.exact()?);
+                let client = renew::Client::new(keys.algorithm(algorithm_of(&mut a)?), random)?;
                 Kind::RenewClient(client, Kept::default())
             }
             "renew.server" => {
-                let server = renew::Server::new(keys(&mut a)?, a.exact()?)?;
+                let (keys, random) = (keys(&mut a)?, a.exact()?);
+                let server = renew::Server::new(keys.algorithm(algorithm_of(&mut a)?), random)?;
                 Kind::RenewServer(server, Kept::default())
             }
             "proxy" => Kind::Proxy(
@@ -171,6 +181,8 @@ impl Handle {
             Kind::RenewServer(s, kept) => renew_server(s, kept, name, a),
             Kind::Proxy(p, open) => proxy(p, open, name, a),
             Kind::Tokens(t) => tokens(t, name, a),
+            #[cfg(feature = "dtls")]
+            Kind::Dtls(d) => d.run(name, a),
         }
     }
 }
@@ -184,6 +196,27 @@ fn secret(a: &mut Args) -> Result<Vec<u8>> {
     match secret.len() {
         0..16 => Err(wrong("the secret needs 16 random bytes")),
         _ => Ok(secret),
+    }
+}
+
+/// The names of the COSE registry. No name is the mandatory one.
+pub fn algorithm(name: Option<&str>) -> Result<Algorithm> {
+    Ok(match name.unwrap_or("AES-CCM-16-64-128") {
+        "AES-CCM-16-64-128" => Algorithm::AesCcm16_64_128,
+        "AES-CCM-16-64-256" => Algorithm::AesCcm16_64_256,
+        "AES-CCM-16-128-128" => Algorithm::AesCcm16_128_128,
+        "AES-CCM-16-128-256" => Algorithm::AesCcm16_128_256,
+        "A128GCM" => Algorithm::A128Gcm,
+        "A256GCM" => Algorithm::A256Gcm,
+        "ChaCha20/Poly1305" => Algorithm::ChaCha20Poly1305,
+        other => return Err(wrong(format!("unknown algorithm {other:?}"))),
+    })
+}
+
+fn algorithm_of(a: &mut Args) -> Result<Algorithm> {
+    match a.value() {
+        Value::Null | Value::Simple(23) => algorithm(None),
+        name => algorithm(Some(&text(&name)?)),
     }
 }
 

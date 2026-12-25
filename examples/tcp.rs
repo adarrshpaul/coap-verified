@@ -5,7 +5,8 @@
 //! `cargo run --example tcp -- 127.0.0.1:5683 put note < file`
 //! `cargo run --example tcp -- 127.0.0.1:5683 observe note`
 //!
-//! TCP is plain text. For a network that you do not control, put the same code on a TLS stream.
+//! TCP is plain text. For a network that you do not control, use `examples/tls`: the same code on a
+//! TLS stream.
 
 use std::error::Error;
 use std::io::{ErrorKind, Read, Write};
@@ -22,7 +23,7 @@ const TICK: Duration = Duration::from_millis(50);
 /// A peer that is silent for this time gets a ping, and is gone after two of them.
 const SILENCE: Duration = Duration::from_secs(60);
 
-type Note = Arc<Mutex<Vec<u8>>>;
+pub type Note = Arc<Mutex<Vec<u8>>>;
 
 fn handle(request: &Request, note: &Note) -> Response {
     let path = request.path();
@@ -41,7 +42,7 @@ fn handle(request: &Request, note: &Note) -> Response {
 }
 
 /// Reads one time. `false`: the peer closed the connection.
-fn read(stream: &mut TcpStream, connection: &mut Connection) -> std::io::Result<bool> {
+fn read(stream: &mut impl Read, connection: &mut Connection) -> std::io::Result<bool> {
     let mut buffer = [0; 4096];
     match stream.read(&mut buffer) {
         Ok(0) => return Ok(false),
@@ -52,11 +53,16 @@ fn read(stream: &mut TcpStream, connection: &mut Connection) -> std::io::Result<
     Ok(true)
 }
 
-fn serve(mut stream: TcpStream, note: &Note) -> std::io::Result<()> {
-    stream.set_nodelay(true)?;
-    stream.set_read_timeout(Some(TICK))?;
+/// For the socket of a server, before [`serve`].
+pub fn set_timeouts(socket: &TcpStream) -> std::io::Result<()> {
+    socket.set_nodelay(true)?;
+    socket.set_read_timeout(Some(TICK))?;
     // A peer that does not read cannot hold this thread.
-    stream.set_write_timeout(Some(SILENCE))?;
+    socket.set_write_timeout(Some(SILENCE))
+}
+
+/// `stream` can be a TCP socket or a TLS stream.
+pub fn serve(mut stream: impl Read + Write, note: &Note) -> std::io::Result<()> {
     let limits = Limits {
         max_observers: 8,
         ..Limits::default()
@@ -90,6 +96,7 @@ fn serve(mut stream: TcpStream, note: &Note) -> std::io::Result<()> {
         }
         if !connection.output().is_empty() {
             stream.write_all(&connection.take_output())?;
+            stream.flush()?;
             // A full output stopped the reading, so look for more messages first.
             continue;
         }
@@ -99,7 +106,7 @@ fn serve(mut stream: TcpStream, note: &Note) -> std::io::Result<()> {
     }
 }
 
-fn ask(address: &str, method: &str, path: &str) -> Result<(), Box<dyn Error>> {
+pub fn ask(mut stream: impl Read + Write, method: &str, path: &str) -> Result<(), Box<dyn Error>> {
     let code = match method {
         "get" | "observe" => Code::GET,
         "put" => Code::PUT,
@@ -116,14 +123,10 @@ fn ask(address: &str, method: &str, path: &str) -> Result<(), Box<dyn Error>> {
     if code != Code::GET {
         std::io::stdin().read_to_end(&mut request.payload)?;
     }
-    let mut stream = TcpStream::connect(address)?;
-    stream.set_nodelay(true)?;
-    if method != "observe" {
-        stream.set_read_timeout(Some(Duration::from_secs(10)))?;
-    }
     let mut connection = Connection::new(Policy::default(), Limits::default());
     // The settings of the server can allow larger messages than the base value.
     stream.write_all(&connection.take_output())?;
+    stream.flush()?;
     read(&mut stream, &mut connection)?;
     let mut early = connection.event();
     connection.request(request)?;
@@ -150,10 +153,21 @@ fn ask(address: &str, method: &str, path: &str) -> Result<(), Box<dyn Error>> {
             }
         }
         stream.write_all(&connection.take_output())?;
+        stream.flush()?;
         if !read(&mut stream, &mut connection)? {
             return Err("the server closed the connection".into());
         }
     }
+}
+
+/// For the socket of a client, before [`ask`].
+pub fn connect(address: &str, method: &str) -> std::io::Result<TcpStream> {
+    let socket = TcpStream::connect(address)?;
+    socket.set_nodelay(true)?;
+    if method != "observe" {
+        socket.set_read_timeout(Some(Duration::from_secs(10)))?;
+    }
+    Ok(socket)
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -166,14 +180,14 @@ fn main() -> Result<(), Box<dyn Error>> {
             for stream in listener.incoming() {
                 let (stream, note) = (stream?, note.clone());
                 std::thread::spawn(move || {
-                    if let Err(e) = serve(stream, &note) {
+                    if let Err(e) = set_timeouts(&stream).and_then(|()| serve(stream, &note)) {
                         eprintln!("{e}");
                     }
                 });
             }
             Ok(())
         }
-        [address, method, path] => ask(address, method, path),
+        [address, method, path] => ask(connect(address, method)?, method, path),
         _ => Err("use: tcp serve ADDRESS, or tcp ADDRESS get|put|post|observe PATH".into()),
     }
 }

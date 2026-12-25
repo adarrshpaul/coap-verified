@@ -1,7 +1,8 @@
 //! Object Security for Constrained RESTful Environments (RFC 8613).
 //!
 //! Encrypts a request or response from end to end, also through proxies and gateways.
-//! Algorithms: AES-CCM-16-64-128 and HKDF SHA-256, the mandatory ones.
+//! Algorithms: AES-CCM-16-64-128 and HKDF SHA-256, the mandatory ones. With the feature
+//! `algorithms` also six more for [`Context::with_algorithm`]. Both sides must use the same one.
 //!
 //! A server works on top of [`crate::endpoint`]. Put option 9 in
 //! [`Policy::recognize`](crate::server::Policy), give each request with an OSCORE option to
@@ -16,16 +17,18 @@
 //! the encryption breaks. Before you send, save the result of [`Context::reserve`] in permanent
 //! memory. After a restart, also after a crash, give it to [`Context::restore`] (Appendix B.1).
 //!
-//! Block1 inside OSCORE: see [`Context::accept_blocks`]. Not included: `Proxy-Uri`. A
-//! device that cannot save uses [`renew`](crate::renew). No independent expert has reviewed this
-//! module.
+//! Block1 inside OSCORE: see [`Context::accept_blocks`]. A device that cannot save
+//! uses [`renew`](crate::renew). No independent expert has reviewed this module.
 
+use alloc::string::ToString;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::ops::Range;
 
 use aes::Aes128;
 use ccm::aead::{Aead, KeyInit, Payload};
+#[cfg(feature = "algorithms")]
+use ccm::consts::U16;
 use ccm::consts::{U13, U8};
 use ccm::Ccm;
 use hkdf::Hkdf;
@@ -41,6 +44,7 @@ use crate::owned::{collect, sorted, understands, Message, OwnedOption};
 use crate::server::{
     check_request, without_state, Checked, Policy, ReplyContext, Request, Response,
 };
+use crate::uri::Uri;
 
 /// A derived key. It is overwritten when it goes out of scope.
 pub(crate) type Secret<const L: usize> = Zeroizing<[u8; L]>;
@@ -51,32 +55,153 @@ pub(crate) fn secret<const L: usize>() -> Secret<L> {
 
 pub(crate) type Aead128 = Ccm<Aes128, U8, U13>;
 
-/// AES-CCM-16-64-128 (AES-128 in CCM mode, 13-byte nonce, 8-byte tag). Implement it to use the
-/// AES hardware of your chip, or a certified library, with [`Context::with_cipher`].
-pub trait Cipher: Sized {
-    fn new(key: &[u8; 16]) -> Self;
-    /// Returns the encrypted text with the tag at the end. `None` if the hardware fails.
-    fn encrypt(&self, nonce: &[u8; 13], aad: &[u8], text: &[u8]) -> Option<Vec<u8>>;
-    /// Must return `None` if the tag is wrong. Compare the tag in constant time.
-    fn decrypt(&self, nonce: &[u8; 13], aad: &[u8], data: &[u8]) -> Option<Vec<u8>>;
+/// The encryption algorithm of a [`Context`]. The numbers are from the COSE registry of IANA.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[non_exhaustive]
+pub enum Algorithm {
+    /// AES-CCM-16-64-128. Each implementation of OSCORE has it.
+    #[default]
+    AesCcm16_64_128 = 10,
+    /// AES-CCM-16-64-256.
+    AesCcm16_64_256 = 11,
+    /// AES-CCM-16-128-128: a tag of 16 bytes.
+    AesCcm16_128_128 = 30,
+    /// AES-CCM-16-128-256: a tag of 16 bytes.
+    AesCcm16_128_256 = 31,
+    /// A128GCM.
+    A128Gcm = 1,
+    /// A256GCM.
+    A256Gcm = 3,
+    /// ChaCha20/Poly1305. Fast on a chip without AES hardware.
+    ChaCha20Poly1305 = 24,
 }
 
-/// The default: the `aes` and `ccm` crates.
-pub struct SoftwareAes(Aead128);
+impl Algorithm {
+    /// All algorithms that this module knows.
+    pub const ALL: [Self; 7] = [
+        Self::AesCcm16_64_128,
+        Self::AesCcm16_64_256,
+        Self::AesCcm16_128_128,
+        Self::AesCcm16_128_256,
+        Self::A128Gcm,
+        Self::A256Gcm,
+        Self::ChaCha20Poly1305,
+    ];
+
+    /// The number in the COSE registry.
+    pub const fn id(self) -> u8 {
+        self as u8
+    }
+
+    pub fn from_id(id: i64) -> Option<Self> {
+        Self::ALL.into_iter().find(|a| i64::from(a.id()) == id)
+    }
+
+    /// The length of the keys in bytes: 16 or 32.
+    pub const fn key_len(self) -> usize {
+        match self {
+            Self::AesCcm16_64_128 | Self::AesCcm16_128_128 | Self::A128Gcm => 16,
+            _ => 32,
+        }
+    }
+
+    /// The length of the nonces in bytes: 13 or 12.
+    pub const fn nonce_len(self) -> usize {
+        match self {
+            Self::A128Gcm | Self::A256Gcm | Self::ChaCha20Poly1305 => 12,
+            _ => 13,
+        }
+    }
+}
+
+/// The encryption. Implement it to use the AES hardware of your chip, or a certified library, with
+/// [`Context::with_cipher`].
+pub trait Cipher: Sized {
+    /// `key` has [`Algorithm::key_len`] bytes. `None`: this algorithm is not available.
+    fn new(algorithm: Algorithm, key: &[u8]) -> Option<Self>;
+    /// `nonce` has [`Algorithm::nonce_len`] bytes. Returns the encrypted text with the tag at the
+    /// end. `None` if the hardware fails.
+    fn encrypt(&self, nonce: &[u8], aad: &[u8], text: &[u8]) -> Option<Vec<u8>>;
+    /// Must return `None` if the tag is wrong. Compare the tag in constant time.
+    fn decrypt(&self, nonce: &[u8], aad: &[u8], data: &[u8]) -> Option<Vec<u8>>;
+}
+
+/// The default: crates of the RustCrypto project.
+pub struct SoftwareAes(Software);
+
+enum Software {
+    Ccm(Aead128),
+    #[cfg(feature = "algorithms")]
+    Ccm256(Ccm<aes::Aes256, U8, U13>),
+    #[cfg(feature = "algorithms")]
+    Ccm128Long(Ccm<Aes128, U16, U13>),
+    #[cfg(feature = "algorithms")]
+    Ccm256Long(Ccm<aes::Aes256, U16, U13>),
+    #[cfg(feature = "algorithms")]
+    Gcm128(aes_gcm::Aes128Gcm),
+    #[cfg(feature = "algorithms")]
+    Gcm256(aes_gcm::Aes256Gcm),
+    #[cfg(feature = "algorithms")]
+    ChaCha(chacha20poly1305::ChaCha20Poly1305),
+}
+
+/// Runs `$run` with the cipher `$c`.
+macro_rules! each {
+    ($self:expr, $c:ident => $run:expr) => {
+        match &$self.0 {
+            Software::Ccm($c) => $run,
+            #[cfg(feature = "algorithms")]
+            Software::Ccm256($c) => $run,
+            #[cfg(feature = "algorithms")]
+            Software::Ccm128Long($c) => $run,
+            #[cfg(feature = "algorithms")]
+            Software::Ccm256Long($c) => $run,
+            #[cfg(feature = "algorithms")]
+            Software::Gcm128($c) => $run,
+            #[cfg(feature = "algorithms")]
+            Software::Gcm256($c) => $run,
+            #[cfg(feature = "algorithms")]
+            Software::ChaCha($c) => $run,
+        }
+    };
+}
+
+impl SoftwareAes {
+    /// AES-CCM-16-64-128.
+    pub fn ccm(key: &[u8; 16]) -> Self {
+        Self(Software::Ccm(Aead128::new(key.into())))
+    }
+}
 
 impl Cipher for SoftwareAes {
-    fn new(key: &[u8; 16]) -> Self {
-        Self(Aead128::new(key.into()))
+    fn new(algorithm: Algorithm, key: &[u8]) -> Option<Self> {
+        Some(Self(match algorithm {
+            Algorithm::AesCcm16_64_128 => Software::Ccm(Aead128::new_from_slice(key).ok()?),
+            #[cfg(feature = "algorithms")]
+            Algorithm::AesCcm16_64_256 => Software::Ccm256(Ccm::new_from_slice(key).ok()?),
+            #[cfg(feature = "algorithms")]
+            Algorithm::AesCcm16_128_128 => Software::Ccm128Long(Ccm::new_from_slice(key).ok()?),
+            #[cfg(feature = "algorithms")]
+            Algorithm::AesCcm16_128_256 => Software::Ccm256Long(Ccm::new_from_slice(key).ok()?),
+            #[cfg(feature = "algorithms")]
+            Algorithm::A128Gcm => Software::Gcm128(KeyInit::new_from_slice(key).ok()?),
+            #[cfg(feature = "algorithms")]
+            Algorithm::A256Gcm => Software::Gcm256(KeyInit::new_from_slice(key).ok()?),
+            #[cfg(feature = "algorithms")]
+            Algorithm::ChaCha20Poly1305 => Software::ChaCha(KeyInit::new_from_slice(key).ok()?),
+            #[cfg(not(feature = "algorithms"))]
+            _ => return None,
+        }))
     }
 
-    fn encrypt(&self, nonce: &[u8; 13], aad: &[u8], text: &[u8]) -> Option<Vec<u8>> {
+    fn encrypt(&self, nonce: &[u8], aad: &[u8], text: &[u8]) -> Option<Vec<u8>> {
         let payload = Payload { msg: text, aad };
-        self.0.encrypt(nonce.into(), payload).ok()
+        each!(self, c => c.encrypt(nonce.try_into().ok()?, payload).ok())
     }
 
-    fn decrypt(&self, nonce: &[u8; 13], aad: &[u8], data: &[u8]) -> Option<Vec<u8>> {
+    fn decrypt(&self, nonce: &[u8], aad: &[u8], data: &[u8]) -> Option<Vec<u8>> {
         let payload = Payload { msg: data, aad };
-        self.0.decrypt(nonce.into(), payload).ok()
+        each!(self, c => c.decrypt(nonce.try_into().ok()?, payload).ok())
     }
 }
 
@@ -88,7 +213,7 @@ const INNER_SZX: u8 = 5;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum OscoreError {
-    /// An ID is longer than 7 bytes, or both IDs are equal.
+    /// An ID is longer than 7 bytes (6 for GCM and ChaCha20), or both IDs are equal.
     InvalidId,
     /// The OSCORE option is missing or malformed.
     InvalidOption,
@@ -104,14 +229,18 @@ pub enum OscoreError {
     SequenceExhausted,
     /// All reserved numbers are used. Call [`Context::reserve`] and save its result.
     NotReserved,
-    /// `Proxy-Uri` must first be split into other options.
+    /// `Proxy-Uri` is not a valid address.
     ProxyUri,
+    /// This cipher does not have the algorithm. [`SoftwareAes`] needs the feature `algorithms`.
+    UnknownAlgorithm,
 }
 
 impl core::fmt::Display for OscoreError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(match self {
-            Self::InvalidId => "OSCORE IDs must be different and at most 7 bytes",
+            Self::InvalidId => {
+                "OSCORE IDs must be different and at most 7 bytes (6 for GCM and ChaCha20)"
+            }
             Self::InvalidOption => "OSCORE option is missing or malformed",
             Self::UnknownContext => "security context not found",
             Self::Replay => "replay detected",
@@ -119,7 +248,8 @@ impl core::fmt::Display for OscoreError {
             Self::InvalidContent => "decrypted content is not valid CoAP",
             Self::SequenceExhausted => "sequence numbers are used up",
             Self::NotReserved => "reserve more sequence numbers",
-            Self::ProxyUri => "Proxy-Uri is not supported",
+            Self::ProxyUri => "Proxy-Uri is not a valid address",
+            Self::UnknownAlgorithm => "the encryption algorithm is not available",
         })
     }
 }
@@ -217,16 +347,26 @@ pub struct StoreCipher<C = SoftwareAes>(C);
 impl StoreCipher {
     /// Give it the secret, the salt and the ID of the device, as for [`Context::new`].
     pub fn new(master_secret: &[u8], master_salt: &[u8], device_id: &[u8]) -> Self {
-        Self::with_cipher(master_secret, master_salt, device_id)
+        Self(SoftwareAes::ccm(&store_key(
+            master_secret,
+            master_salt,
+            device_id,
+        )))
     }
 }
 
+fn store_key(master_secret: &[u8], master_salt: &[u8], device_id: &[u8]) -> Secret<16> {
+    let kdf = Hkdf::<Sha256>::new(Some(master_salt), master_secret);
+    let mut key = secret();
+    derive(&kdf, device_id, None, "coap-verified store", &mut *key);
+    key
+}
+
 impl<C: Cipher> StoreCipher<C> {
-    pub fn with_cipher(master_secret: &[u8], master_salt: &[u8], device_id: &[u8]) -> Self {
-        let kdf = Hkdf::<Sha256>::new(Some(master_salt), master_secret);
-        let mut key = secret();
-        derive(&kdf, device_id, None, "coap-verified store", &mut *key);
-        Self(C::new(&key))
+    /// `None`: the cipher does not have AES-CCM-16-64-128.
+    pub fn with_cipher(master_secret: &[u8], master_salt: &[u8], device_id: &[u8]) -> Option<Self> {
+        let key = store_key(master_secret, master_salt, device_id);
+        C::new(Algorithm::default(), &*key).map(Self)
     }
 
     /// `nonce` must be random and new for each call. `place` says where the data belongs: the
@@ -244,8 +384,6 @@ impl<C: Cipher> StoreCipher<C> {
 }
 
 /// The secret for a pair of devices, as RFC 9203 section 3.2.1 sends it.
-///
-/// Only the mandatory algorithms are possible.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Material {
     /// A name for this secret, not an OSCORE ID.
@@ -253,6 +391,7 @@ pub struct Material {
     pub secret: Zeroizing<Vec<u8>>,
     pub salt: Vec<u8>,
     pub id_context: Option<Vec<u8>>,
+    pub algorithm: Algorithm,
 }
 
 impl core::fmt::Debug for Material {
@@ -272,6 +411,7 @@ impl Material {
             secret: Zeroizing::new(secret.into()),
             salt: Vec::new(),
             id_context: None,
+            algorithm: Algorithm::default(),
         }
     }
 
@@ -280,6 +420,9 @@ impl Material {
             (0.into(), self.id[..].into()),
             (2.into(), self.secret[..].into()),
         ];
+        if self.algorithm != Algorithm::default() {
+            map.push((4.into(), i128::from(self.algorithm.id()).into()));
+        }
         if !self.salt.is_empty() {
             map.push((5.into(), self.salt[..].into()));
         }
@@ -287,12 +430,15 @@ impl Material {
         Value::Map(map)
     }
 
-    /// `None` for a different algorithm or version, an unknown field, or a secret below 16 bytes.
+    /// `None` for an unknown algorithm or version, an unknown field, or a secret below 16 bytes.
     pub fn from_value(value: &Value) -> Option<Self> {
         let mut material = Self::new(value.get(0)?.as_bytes()?, value.get(2)?.as_bytes()?);
         for (key, value) in value.as_map()? {
             match (key.as_int()?, value) {
-                (0 | 2, _) | (1, Value::Int(1)) | (3, Value::Int(5)) | (4, Value::Int(10)) => {}
+                (0 | 2, _) | (1, Value::Int(1)) | (3, Value::Int(5)) => {}
+                (4, Value::Int(id)) => {
+                    material.algorithm = Algorithm::from_id(i64::try_from(*id).ok()?)?
+                }
                 (5, Value::Bytes(salt)) => material.salt.clone_from(salt),
                 (6, Value::Bytes(c)) => material.id_context = Some(c.clone()),
                 _ => return None,
@@ -315,7 +461,14 @@ impl Material {
             bytes(&mut salt, part);
         }
         let id_context = self.id_context.as_deref();
-        Context::new(&self.secret, &salt, sender_id, recipient_id, id_context)
+        Context::with_algorithm(
+            self.algorithm,
+            &self.secret,
+            &salt,
+            sender_id,
+            recipient_id,
+            id_context,
+        )
     }
 }
 
@@ -369,11 +522,13 @@ pub struct Claim {
 
 /// Keys and counters for one pair of devices.
 pub struct Context<C = SoftwareAes> {
+    algorithm: Algorithm,
     sender_id: Vec<u8>,
     recipient_id: Vec<u8>,
     id_context: Option<Vec<u8>>,
     sender: C,
     recipient: C,
+    /// Only the first [`Algorithm::nonce_len`] bytes are in use.
     common_iv: [u8; 13],
     state: State,
     /// The first number that is not in permanent memory yet.
@@ -416,7 +571,19 @@ pub(crate) fn bytes(out: &mut Vec<u8>, value: &[u8]) {
     out.extend(value);
 }
 
+/// For the mandatory algorithm.
 pub(crate) fn derive(
+    kdf: &Hkdf<Sha256>,
+    id: &[u8],
+    id_context: Option<&[u8]>,
+    kind: &str,
+    out: &mut [u8],
+) {
+    derive_for(Algorithm::default(), kdf, id, id_context, kind, out);
+}
+
+fn derive_for(
+    algorithm: Algorithm,
     kdf: &Hkdf<Sha256>,
     id: &[u8],
     id_context: Option<&[u8]>,
@@ -430,11 +597,11 @@ pub(crate) fn derive(
         Some(c) => bytes(&mut info, c),
         None => info.push(0xf6),
     }
-    info.push(10);
+    head(&mut info, 0, algorithm.id().into());
     head(&mut info, 3, kind.len());
     info.extend(kind.as_bytes());
-    info.push(out.len() as u8);
-    // 13 and 16 bytes are always below the HKDF limit of 8160.
+    head(&mut info, 0, out.len());
+    // At most 32 bytes. That is always below the HKDF limit of 8160.
     let done = kdf.expand(&info, out);
     debug_assert!(done.is_ok());
 }
@@ -527,7 +694,7 @@ pub(crate) fn piv_value(piv: &[u8]) -> u64 {
 fn is_outer(number: u16) -> bool {
     matches!(
         number,
-        N::URI_HOST | N::URI_PORT | N::PROXY_SCHEME | N::HOP_LIMIT | N::OSCORE
+        N::URI_HOST | N::URI_PORT | N::PROXY_URI | N::PROXY_SCHEME | N::HOP_LIMIT | N::OSCORE
     )
 }
 
@@ -546,15 +713,22 @@ fn observe_of(options: &[OwnedOption]) -> Option<&Vec<u8>> {
         .map(|(_, v)| v)
 }
 
+#[cfg(feature = "group")]
 pub(crate) fn nonce(common_iv: &[u8; 13], id: &[u8], piv: &[u8]) -> [u8; 13] {
     let mut n = [0; 13];
+    write_nonce(&mut n, common_iv, id, piv);
+    n
+}
+
+/// Section 5.2. `id` must have at least 6 bytes less than `n`.
+fn write_nonce(n: &mut [u8], common_iv: &[u8], id: &[u8], piv: &[u8]) {
+    let len = n.len();
     n[0] = id.len() as u8;
-    n[8 - id.len()..8].copy_from_slice(id);
-    n[13 - piv.len()..].copy_from_slice(piv);
+    n[len - 5 - id.len()..len - 5].copy_from_slice(id);
+    n[len - piv.len()..].copy_from_slice(piv);
     for (a, b) in n.iter_mut().zip(common_iv) {
         *a ^= b;
     }
-    n
 }
 
 /// The data that the encryption protects but does not hide.
@@ -576,15 +750,30 @@ pub(crate) struct Split {
 
 impl Split {
     pub fn new(request: &Message) -> Result<Self, OscoreError> {
-        if request.options.iter().any(|(n, _)| *n == N::PROXY_URI) {
-            return Err(OscoreError::ProxyUri);
-        }
-        let (outer, inner): (Vec<_>, Vec<_>) = request
+        let (mut outer, mut inner): (Vec<_>, Vec<_>) = request
             .options
             .iter()
             .filter(|(n, _)| *n != N::OSCORE)
             .cloned()
             .partition(|(n, _)| is_outer(*n));
+        // The proxy sees only the server, not the path or the query (section 4.1.3.3).
+        if let Some((_, uri)) = outer.iter_mut().find(|(n, _)| *n == N::PROXY_URI) {
+            let text = core::str::from_utf8(uri).map_err(|_| OscoreError::ProxyUri)?;
+            let mut address = Uri::parse(text).map_err(|_| OscoreError::ProxyUri)?;
+            // Proxy-Uri has priority over these (RFC 7252 section 5.10.2).
+            inner.retain(|(n, _)| !matches!(*n, N::URI_PATH | N::URI_QUERY));
+            let hidden = address.options().into_iter();
+            inner.extend(hidden.filter(|(n, _)| *n != N::URI_HOST));
+            address.path.clear();
+            address.query.clear();
+            // Without the last `/`, as in the example of that section.
+            *uri = address
+                .to_string()
+                .trim_end_matches('/')
+                .as_bytes()
+                .to_vec();
+            outer.retain(|(n, _)| !matches!(*n, N::URI_HOST | N::URI_PORT | N::PROXY_SCHEME));
+        }
         Ok(Self {
             text: plaintext(request.code, &inner, &request.payload)
                 .ok_or(OscoreError::InvalidContent)?,
@@ -736,8 +925,7 @@ pub(crate) fn refusal(e: OscoreError) -> Response {
         _ => Code::BAD_REQUEST,
     };
     // A cache must not keep these.
-    let text = alloc::string::ToString::to_string(&e);
-    Response::error(code, &text).option_uint(N::MAX_AGE, 0)
+    Response::error(code, &e.to_string()).option_uint(N::MAX_AGE, 0)
 }
 
 impl Context {
@@ -753,7 +941,28 @@ impl Context {
         recipient_id: &[u8],
         id_context: Option<&[u8]>,
     ) -> Result<Self, OscoreError> {
+        Self::with_algorithm(
+            Algorithm::default(),
+            master_secret,
+            master_salt,
+            sender_id,
+            recipient_id,
+            id_context,
+        )
+    }
+
+    /// Like [`Context::new`], with a different algorithm. Both sides must agree on it before:
+    /// the messages do not say which one it is. IDs have at most 6 bytes for GCM and ChaCha20.
+    pub fn with_algorithm(
+        algorithm: Algorithm,
+        master_secret: &[u8],
+        master_salt: &[u8],
+        sender_id: &[u8],
+        recipient_id: &[u8],
+        id_context: Option<&[u8]>,
+    ) -> Result<Self, OscoreError> {
         Self::with_cipher(
+            algorithm,
             master_secret,
             master_salt,
             sender_id,
@@ -766,6 +975,7 @@ impl Context {
 impl<C: Cipher> Context<C> {
     /// Like [`Context::new`], with your own AES: `Context::<MyAes>::with_cipher(...)`.
     pub fn with_cipher(
+        algorithm: Algorithm,
         master_secret: &[u8],
         master_salt: &[u8],
         sender_id: &[u8],
@@ -773,7 +983,7 @@ impl<C: Cipher> Context<C> {
         id_context: Option<&[u8]>,
     ) -> Result<Self, OscoreError> {
         let id_context = id_context.map(<[u8]>::to_vec);
-        let long = |id: &[u8]| id.len() > 7;
+        let long = |id: &[u8]| id.len() > algorithm.nonce_len() - 6;
         if long(sender_id)
             || long(recipient_id)
             || sender_id == recipient_id
@@ -783,15 +993,18 @@ impl<C: Cipher> Context<C> {
         }
         let kdf = Hkdf::<Sha256>::new(Some(master_salt), master_secret);
         let key = |id: &[u8]| {
-            let mut key = secret();
-            derive(&kdf, id, id_context.as_deref(), "Key", &mut *key);
-            C::new(&key)
+            let mut key: Secret<32> = secret();
+            let key = &mut key[..algorithm.key_len()];
+            derive_for(algorithm, &kdf, id, id_context.as_deref(), "Key", key);
+            C::new(algorithm, key).ok_or(OscoreError::UnknownAlgorithm)
         };
         let mut common_iv = [0; 13];
-        derive(&kdf, &[], id_context.as_deref(), "IV", &mut common_iv);
+        let iv = &mut common_iv[..algorithm.nonce_len()];
+        derive_for(algorithm, &kdf, &[], id_context.as_deref(), "IV", iv);
         Ok(Self {
-            sender: key(sender_id),
-            recipient: key(recipient_id),
+            algorithm,
+            sender: key(sender_id)?,
+            recipient: key(recipient_id)?,
             sender_id: sender_id.to_vec(),
             recipient_id: recipient_id.to_vec(),
             id_context,
@@ -850,12 +1063,20 @@ impl<C: Cipher> Context<C> {
     }
 
     fn nonce(&self, id: &[u8], piv: &[u8]) -> [u8; 13] {
-        nonce(&self.common_iv, id, piv)
+        let mut n = [0; 13];
+        write_nonce(
+            &mut n[..self.algorithm.nonce_len()],
+            &self.common_iv,
+            id,
+            piv,
+        );
+        n
     }
 
     /// Section 5.4. Both IDs are at most 7 bytes, so all lengths fit in one byte.
-    fn aad(kid: &[u8], piv: &[u8]) -> Vec<u8> {
-        let mut array = vec![0x85, 1, 0x81, 10];
+    fn aad(&self, kid: &[u8], piv: &[u8]) -> Vec<u8> {
+        let mut array = vec![0x85, 1, 0x81];
+        head(&mut array, 0, self.algorithm.id().into());
         bytes(&mut array, kid);
         bytes(&mut array, piv);
         bytes(&mut array, &[]);
@@ -876,14 +1097,14 @@ impl<C: Cipher> Context<C> {
 
     fn encrypt(&self, nonce: [u8; 13], aad: &[u8], text: &[u8]) -> Result<Vec<u8>, OscoreError> {
         self.sender
-            .encrypt(&nonce, aad, text)
+            .encrypt(&nonce[..self.algorithm.nonce_len()], aad, text)
             .ok_or(OscoreError::InvalidContent)
     }
 
     fn decrypt(&self, nonce: [u8; 13], aad: &[u8], data: &[u8]) -> Result<Opened, OscoreError> {
         let text = self
             .recipient
-            .decrypt(&nonce, aad, data)
+            .decrypt(&nonce[..self.algorithm.nonce_len()], aad, data)
             .ok_or(OscoreError::DecryptionFailed)?;
         read_text(&text)
     }
@@ -896,7 +1117,7 @@ impl<C: Cipher> Context<C> {
         let split = Split::new(request)?;
         let piv = self.next_piv()?;
         let nonce = self.nonce(&self.sender_id, &piv);
-        let payload = self.encrypt(nonce, &Self::aad(&self.sender_id, &piv), &split.text)?;
+        let payload = self.encrypt(nonce, &self.aad(&self.sender_id, &piv), &split.text)?;
         let option = Header {
             piv: &piv,
             kid: Some(&self.sender_id),
@@ -933,7 +1154,7 @@ impl<C: Cipher> Context<C> {
         } else {
             self.nonce(&self.recipient_id, header.piv)
         };
-        let aad = Self::aad(&binding.kid, &binding.piv);
+        let aad = self.aad(&binding.kid, &binding.piv);
         let opened = self.decrypt(nonce, &aad, &response.payload)?;
         let (message, sequence) = join_response(response, opened, header.piv)?;
         if sequence.is_some() {
@@ -1022,7 +1243,7 @@ impl<C: Cipher> Context<C> {
             return Err(fail(OscoreError::Replay));
         }
         let nonce = self.nonce(&self.recipient_id, header.piv);
-        let aad = Self::aad(&self.recipient_id, header.piv);
+        let aad = self.aad(&self.recipient_id, header.piv);
         let opened = self.decrypt(nonce, &aad, &request.payload).map_err(fail)?;
         if let Some(echo) = self.recovering {
             let given = opened.1.iter().find(|(n, _)| *n == N::ECHO);
@@ -1140,7 +1361,7 @@ impl<C: Cipher> Context<C> {
         } else {
             self.nonce(&self.sender_id, &own)
         };
-        let payload = self.encrypt(nonce, &Self::aad(&binding.kid, &binding.piv), &text)?;
+        let payload = self.encrypt(nonce, &self.aad(&binding.kid, &binding.piv), &text)?;
         let header = Header {
             piv: &own,
             kid: None,

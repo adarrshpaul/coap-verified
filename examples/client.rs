@@ -40,10 +40,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(feature = "oscore")]
     let plain = request.clone();
     #[cfg(feature = "oscore")]
+    use coap_verified::oscore::{Algorithm, Context};
+    #[cfg(feature = "oscore")]
     let mut secure = if std::env::var_os("OSCORE").is_some() {
         let secret: Vec<u8> = (1..=16).collect();
         let salt = 0x9e7c_a922_2378_6340_u64.to_be_bytes();
-        let mut context = coap_verified::oscore::Context::new(&secret, &salt, &[], &[1], None)?;
+        let algorithm = std::env::var("ALGORITHM").map_or(Ok(10), |id| id.parse())?;
+        let algorithm = Algorithm::from_id(algorithm).ok_or("unknown algorithm")?;
+        let mut context = Context::with_algorithm(algorithm, &secret, &salt, &[], &[1], None)?;
         // This example saves no counter. The clock gives a number that was not used before.
         let state = coap_verified::oscore::State {
             sender_sequence: std::time::UNIX_EPOCH.elapsed()?.as_millis() as u64 % (1 << 40),

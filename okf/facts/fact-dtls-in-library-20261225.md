@@ -3,7 +3,8 @@ type: fact
 id: fact-dtls-in-library-20261225
 title: DTLS 1.2 with shared keys in the Rust library
 valid_from: 2026-12-25
-layer: current
+valid_to: 2026-12-25
+layer: history
 author: claude-code
 ---
 

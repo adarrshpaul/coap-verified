@@ -173,6 +173,39 @@ async def test_secure_app_and_a_client_that_keeps_its_numbers(use):
 
 
 @scenario
+async def test_each_algorithm_and_both_sides_must_have_the_same_one(use):
+    app, device = Lamp().app, [None]
+    find = lambda kid, context=None: device[0] if kid == b"\1" else None
+    secure = use(await SecureApp(app, keys=find, store=MemoryStore()).serve_udp(port=0))
+    renew = use(await RenewApp(app, keys=find).serve_udp(port=0))
+
+    class Numbers:
+        next = 0
+
+        def load(self):
+            return self.next
+
+        def save(self, next):
+            self.next = next
+
+    store = Numbers()
+    names = ["AES-CCM-16-64-128", "AES-CCM-16-64-256", "AES-CCM-16-128-128", "AES-CCM-16-128-256"]
+    names += ["A128GCM", "A256GCM", "ChaCha20/Poly1305"]
+    for name, other in zip(names, names[1:] + names[:1]):
+        device[0] = DeviceKeys("client-1", SECRET, algorithm=name)
+        for server, numbers in (secure, store), (renew, "renew"):
+            uri = f"coap://127.0.0.1:{server.port}"
+            client = use(await connect(uri, keys=ClientKeys(SECRET, b"\1", numbers, algorithm=name)))
+            assert (await client.get("/who")).text() == "client-1", name
+            wrong = use(await connect(uri, keys=ClientKeys(SECRET, b"\1", numbers, algorithm=other)))
+            with pytest.raises(RequestError) as e:
+                await wrong.get("/who")
+            assert e.value.reason in ("unprotected", "rejected"), name
+    with pytest.raises(ValueError, match="unknown algorithm"):
+        await connect("coap://127.0.0.1:5", keys=ClientKeys(SECRET, b"\1", "renew", algorithm="AES"))
+
+
+@scenario
 async def test_renew_app(use):
     lamp = Lamp()
     device = [DeviceKeys("client-1", SECRET)]

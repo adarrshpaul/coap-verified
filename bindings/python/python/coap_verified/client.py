@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from typing import Any, AsyncGenerator, Dict, Optional, Protocol, Sequence, Tuple, Union
 
 from ._app import CONTENT_FORMAT, OBSERVE, Option, Response, _now, _uint
+from ._dtls import Certificates, SecureLink, SharedKey
 from ._secure import _call
 from ._values import Handle, call, raw_response
 
@@ -26,6 +27,7 @@ class RequestError(Exception):
     - ``invalid``: the response is not complete, too long, or not valid.
     - ``unprotected``: the response has no correct encryption. ``response`` can say why, but
       anybody in the network can write it.
+    - ``handshake``: the server did not prove its key or its certificate. ``__cause__`` says why.
     - ``closed``: you closed the client.
     """
 
@@ -60,6 +62,8 @@ class ClientKeys:
     numbers: Union[NumberStore, str]
     master_salt: bytes = b""
     server_id: bytes = b"\x53"
+    algorithm: str = "AES-CCM-16-64-128"
+    """The same as in ``DeviceKeys``."""
 
 
 @dataclass(frozen=True)
@@ -103,33 +107,41 @@ async def _channel(keys: ClientKeys) -> _Channel:
     if isinstance(keys.numbers, str):
         if keys.numbers != "renew":
             raise ValueError('numbers must be a store or "renew"')
-        return _Channel(Handle("renew.client", *ids, secrets.token_bytes(8)))
+        return _Channel(Handle("renew.client", *ids, secrets.token_bytes(8), keys.algorithm))
     number = await _call(keys.numbers.load)
     if type(number) is not int or number < 0:
         raise ValueError("the stored number is damaged")
-    return _Channel(Handle("oscore", *ids, number), keys.numbers, number)
+    return _Channel(Handle("oscore", *ids, number, keys.algorithm), keys.numbers, number)
 
 
 async def connect(
-    uri: str, *, keys: Optional[ClientKeys] = None, max_body: int = 1024 * 1024, proxy: bool = False
+    uri: str,
+    *,
+    keys: Optional[ClientKeys] = None,
+    dtls: Union[SharedKey, Certificates, None] = None,
+    max_body: int = 1024 * 1024,
+    proxy: bool = False,
 ) -> Client:
     """A client for one server. ``uri`` is for example ``coap://192.0.2.1`` or
     ``coap://lamp.example:5683``.
 
     It repeats lost messages, joins large bodies from blocks, and answers the address checks of a
-    server. Without ``keys`` or :meth:`Client.login`, there is no encryption.
+    server. Without ``dtls``, ``keys`` or :meth:`Client.login`, there is no encryption.
+    ``coaps://`` needs ``dtls``.
 
     proxy: the server is a proxy. Requests can then have a full address,
         ``coap://other.example/path``.
     """
     target = call("uri.parse", uri)
-    if target["scheme"] != "coap":
-        raise ValueError(f"{target['scheme']} is not possible here, only coap")
+    if target["scheme"] not in ("coap", "coaps"):
+        raise ValueError(f"{target['scheme']} is not possible here, only coap and coaps")
+    if (target["scheme"] == "coaps") != (dtls is not None):
+        raise ValueError("coaps:// and the argument dtls belong together")
     if any(n != 3 for n, _ in target["options"]):
         raise ValueError("give the path to each request")
     channel = await _channel(keys) if keys else None
     options = [(n, v) for n, v in target["options"]]
-    return await _connect(target["host"], target["port"], options, channel, max_body, proxy)
+    return await _connect(target["host"], target["port"], options, channel, max_body, proxy, dtls)
 
 
 async def _connect(
@@ -139,11 +151,12 @@ async def _connect(
     channel: Optional[_Channel] = None,
     max_body: int = 1024 * 1024,
     proxy: bool = False,
+    dtls: Union[SharedKey, Certificates, None] = None,
 ) -> Client:
+    client = Client(base, channel, max_body, proxy)
+    protocol = SecureLink(client, dtls, host) if dtls else client
     # The system then drops datagrams from each other address.
-    _, client = await asyncio.get_running_loop().create_datagram_endpoint(
-        lambda: Client(base, channel, max_body, proxy), remote_addr=(host, port)
-    )
+    await asyncio.get_running_loop().create_datagram_endpoint(lambda: protocol, remote_addr=(host, port))
     return client
 
 
@@ -269,6 +282,10 @@ class Client(asyncio.DatagramProtocol):
     def error_received(self, exc: Exception) -> None:
         """For example a closed port. The server can start later, so the client goes on."""
 
+    def _handshake_failed(self, cause: str) -> None:
+        for listener in self._listeners.values():
+            listener.hear({"kind": "handshake", "cause": cause})
+
     def _message(
         self,
         method: str,
@@ -343,6 +360,8 @@ class Client(asyncio.DatagramProtocol):
                     if kind == "stale":
                         yield None
                         continue
+                    if kind == "handshake":
+                        raise RequestError("handshake") from ConnectionError(event["cause"])
                     if kind != "response":
                         raise RequestError("invalid" if kind == "failed" else kind)
                     outer = event["response"]
@@ -433,6 +452,9 @@ class Client(asyncio.DatagramProtocol):
         for data in step["send"]:
             self._transport.sendto(data)
         for event in step["events"]:
+            # The server can have lost the session, for example after a restart.
+            if event["kind"] == "timeout" and isinstance(self._transport, SecureLink):
+                self._transport.reset()
             listener = self._listeners.get(event["id"])
             if listener:
                 listener.hear(event)

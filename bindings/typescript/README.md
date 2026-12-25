@@ -29,8 +29,24 @@ console.log((await lamp.get('/light')).text());
 for await (const { response } of lamp.observe('/light')) console.log(response.text());
 ```
 
-It repeats lost messages and joins large bodies. `keys` or `login` encrypt each request. The client needs Node and UDP. There
-is no DTLS in it.
+It repeats lost messages and joins large bodies. `keys` or `login` encrypt each request with OSCORE. The client needs Node
+and UDP.
+
+## DTLS
+
+```ts
+import { serveDtls } from 'coap-verified/dtls';
+
+// 16 random bytes for each device. `request.identity` is then 'lamp-7'.
+const server = await serveDtls(app, { host: '0.0.0.0', devices: { 'lamp-7': key } });
+
+const lamp = await connect('coaps://192.0.2.7', { dtls: { identity: 'lamp-7', key } });
+```
+
+With certificates (PEM, ECDSA only), the server has `certificate: { chain, key }`, and `clientCa` if devices must have one
+too. The client has `dtls: { ca, certificate? }`. It uses DTLS 1.3, or 1.2 if the server has nothing newer. A device with a
+Connection ID keeps its session after a new address. This needs Node, not Workers. Lists of withdrawn certificates are not
+read, and nobody outside the project has reviewed this code.
 
 ## More modules
 

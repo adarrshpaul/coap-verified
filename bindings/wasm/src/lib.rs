@@ -7,8 +7,16 @@ use coap_verified::oscore::{self, Context, State};
 use coap_verified::route::{routing_key, RouteKey};
 use coap_verified::server::{self, Incoming, Policy, Request, Response};
 use coap_verified::{Code, Message, MessageId, OptionNumber, Type};
+use coap_verified_shared as shared;
 use js_sys::{Array, Object, Reflect, Uint8Array};
 use wasm_bindgen::prelude::*;
+
+/// See `coap_verified_shared::call`.
+#[wasm_bindgen]
+pub fn call(name: &str, args: &Array) -> Result<JsValue, JsValue> {
+    let result = shared::call(name, values::from_js(args, 0)?);
+    values::to_js(result.map_err(values::failed)?)
+}
 
 fn set(target: &Object, key: &str, value: impl Into<JsValue>) {
     // `Reflect::set` fails only on frozen objects and proxies. This object is new.
@@ -204,6 +212,21 @@ impl UdpEndpoint {
         Ok(Self(Endpoint::new(config, u128::from_be_bytes(secret))))
     }
 
+    /// The peer proved its address with a DTLS handshake.
+    pub fn trust(&mut self, peer: String, now: f64) {
+        self.0.trust(peer, now as u64);
+    }
+
+    /// The peer has a new address.
+    pub fn distrust(&mut self, peer: String) {
+        self.0.distrust(&peer);
+    }
+
+    /// The peer is gone: ends its observations.
+    pub fn end_peer(&mut self, peer: String) {
+        self.0.end_peer(&peer);
+    }
+
     /// A request has an extra `id` for `complete`.
     pub fn receive(&mut self, peer: String, bytes: &[u8], now: f64) -> Object {
         match self.0.receive(peer, bytes, now as u64) {
@@ -338,11 +361,21 @@ impl OscoreKeys {
         server_id: &[u8],
         device_id: &[u8],
         id_context: Option<Vec<u8>>,
+        algorithm: Option<String>,
     ) -> Result<OscoreKeys, JsError> {
         if secret.len() < 16 {
             return Err(JsError::new("the master secret needs 16 random bytes"));
         }
-        let c = Context::new(secret, salt, server_id, device_id, id_context.as_deref())?;
+        let algorithm =
+            shared::algorithm(algorithm.as_deref()).map_err(|e| JsError::new(&e.text))?;
+        let c = Context::with_algorithm(
+            algorithm,
+            secret,
+            salt,
+            server_id,
+            device_id,
+            id_context.as_deref(),
+        )?;
         Ok(Self(c))
     }
 

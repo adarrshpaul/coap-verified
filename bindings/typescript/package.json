@@ -1,6 +1,6 @@
 {
   "name": "coap-verified",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "CoAP server handlers for UDP, AWS Lambda, Cloud Run, Azure Functions and Cloudflare Workers, on a Rust core",
   "license": "MIT OR Apache-2.0",
   "repository": {
@@ -30,6 +30,10 @@
       "types": "./wasm/coap.d.ts",
       "workerd": "./wasm/init.workerd.js",
       "default": "./wasm/init.node.js"
+    },
+    "#wasm-dtls": {
+      "types": "./wasm/dtls.d.ts",
+      "default": "./wasm/dtls.node.js"
     }
   },
   "exports": {
@@ -76,6 +80,10 @@
     "./directory": {
       "types": "./dist/directory.d.ts",
       "default": "./dist/directory.js"
+    },
+    "./dtls": {
+      "types": "./dist/dtls.d.ts",
+      "default": "./dist/dtls.js"
     },
     "./dns": {
       "types": "./dist/dns.d.ts",

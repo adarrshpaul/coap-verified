@@ -16,7 +16,22 @@ export interface DeviceKeys {
   masterSalt?: Uint8Array;
   /** The ID of this server, up to 7 bytes. Must differ from the `kid`. Default: the byte 0x53. */
   serverId?: Uint8Array;
+  algorithm?: Algorithm;
 }
+
+/**
+ * The encryption, with its name in the COSE registry. Both sides must have the same one, because the
+ * messages do not say which it is. The default is AES-CCM-16-64-128: each OSCORE program has it. With
+ * GCM and ChaCha20, an ID has at most 6 bytes.
+ */
+export type Algorithm =
+  | 'AES-CCM-16-64-128'
+  | 'AES-CCM-16-64-256'
+  | 'AES-CCM-16-128-128'
+  | 'AES-CCM-16-128-256'
+  | 'A128GCM'
+  | 'A256GCM'
+  | 'ChaCha20/Poly1305';
 
 /**
  * One record for each device, shared by all servers. A record is less than 20 KB. An upload in blocks
@@ -464,6 +479,7 @@ function keysOf(device: DeviceKeys, sender: { kid: Uint8Array; kidContext?: Uint
     device.serverId ?? Uint8Array.of(0x53),
     sender.kid,
     sender.kidContext,
+    device.algorithm,
   );
 }
 

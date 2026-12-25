@@ -1,8 +1,21 @@
 # Changes
 
+## 0.3.0 (not released)
+
+### Added
+- `dtls`: certificates with DTLS 1.2 and 1.3, Connection IDs, and devices that keep their session after a new address. ECDSA
+  only. The feature now uses [our changed copy](dtls/PATCHES.md) of dimpl.
+- DTLS in TypeScript (`serveDtls`, and `connect('coaps://…')`) and Python (`serve_dtls`, `connect("coaps://…")`).
+- Six more algorithms for OSCORE (feature `algorithms`), also in TypeScript and Python. `Proxy-Uri` with OSCORE.
+- CoAP over TLS: an example with rustls, tested with aiocoap and libcoap.
+- `Endpoint::end_peer`: ends the observations of a peer that is gone.
+
+### Fixed
+- The feature `dtls` stopped the program if it ran in the first second after the clock started, for example in Node.
+
 ## 0.2.0 (2026-12-25)
 
-On npm. Not on crates.io or PyPI yet.
+On npm only.
 
 ### Added
 - Several gateways that work as one, and stores that several functions share (`SecureApp`).

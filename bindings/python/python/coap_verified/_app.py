@@ -12,10 +12,28 @@ import secrets
 import time
 from dataclasses import dataclass, field
 from enum import IntEnum
-from typing import Any, Awaitable, Callable, Dict, List, NamedTuple, Optional, Protocol, Sequence, Set, Tuple, Union
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Awaitable,
+    Callable,
+    Dict,
+    List,
+    Mapping,
+    NamedTuple,
+    Optional,
+    Protocol,
+    Sequence,
+    Set,
+    Tuple,
+    Union,
+)
 
 from . import _core
 from ._values import ContentError
+
+if TYPE_CHECKING:
+    from ._dtls import Certificate, DtlsServer, Session
 
 log = logging.getLogger("coap_verified")
 
@@ -85,8 +103,8 @@ class Request:
     payload: bytes
     params: Dict[str, str] = field(default_factory=dict)
     identity: Optional[str] = None
-    """The device name that coap-gateway verified with DTLS. It is set only if the app has a
-    token, because without a token any caller could send a false name."""
+    """The device name that ``serve_dtls`` or coap-gateway verified. From a gateway it is set only if
+    the app has a token, because without a token any caller could send a false name."""
     id: Optional[str] = None
     """With ``SecureApp``: the same for each repetition of this request, on all servers."""
 
@@ -196,7 +214,7 @@ class App:
         an error, so that a missing secret cannot open the function to everyone.
     authorize: called with each request before its handler, also for /.well-known/core. Return
         True to permit it. Any other result gives 4.03 (Forbidden), and an exception gives 5.00.
-        ``request.identity`` is the device name that coap-gateway verified.
+        ``request.identity`` is the device name that ``serve_dtls`` or coap-gateway verified.
     discovery: False hides the list of resources at /.well-known/core.
     recognize: extra critical option numbers that your handlers process, for example 1
         (If-Match) and 5 (If-None-Match). Requests with other critical options get 4.02.
@@ -455,19 +473,49 @@ class App:
         """Starts a UDP server on the running event loop. Call ``close()`` to stop it.
 
         An address that other computers can reach needs encryption: an app such as ``SecureApp``,
-        ``TokenApp`` or ``RenewApp``, or coap-gateway for DTLS. Without it, use ``insecure=True``.
+        ``TokenApp`` or ``RenewApp``, or ``serve_dtls`` or coap-gateway for DTLS. Without it, use ``insecure=True``.
 
         A new client gets small blocks and cannot observe until it proves its address with an
         Echo option (RFC 9175). ``verify_addresses=False`` permits clients that do not have this
         option, such as aiocoap, but then a false sender address can direct data at a victim.
         """
         if not insecure and not self._encrypted and not _is_loopback(host):
-            raise ValueError(f"{host} is open to the network without encryption: use insecure=True or coap-gateway")
+            raise ValueError(f"{host} is open to the network without encryption: use serve_dtls, insecure=True or coap-gateway")
         loop = asyncio.get_running_loop()
         _, server = await loop.create_datagram_endpoint(
             lambda: UdpServer(self, max_body, verify_addresses), local_addr=(host, port)
         )
         return server
+
+    async def serve_dtls(
+        self,
+        host: str = "127.0.0.1",
+        port: int = 5684,
+        *,
+        devices: Mapping[str, bytes] = {},
+        certificate: Optional[Certificate] = None,
+        client_ca: Optional[str] = None,
+        max_body: int = 1024 * 1024,
+        max_sessions: Optional[int] = None,
+        idle: Optional[float] = None,
+        on_connect: Optional[Callable[[Session], Any]] = None,
+    ) -> DtlsServer:
+        """Starts a server on DTLS 1.2 and 1.3 (``coaps``). ``request.identity`` is the name of the
+        device. A device with a Connection ID keeps its session after it gets a new address.
+
+        devices: shared keys by device name, with at least 16 random bytes each.
+        certificate: for clients that check certificates.
+        client_ca: PEM. Then a device without a shared key needs a certificate of this authority, and
+            the name in it is ``request.identity``. Without this, everybody can connect, and has no
+            ``identity``.
+        max_sessions: default 10,000.
+        idle: a session ends after this many seconds without a message. Default 24 hours.
+        """
+        from ._dtls import serve
+
+        return await serve(
+            self, host, port, devices, certificate, client_ca, max_body, max_sessions, idle, on_connect
+        )
 
     def run_udp(self, host: str = "127.0.0.1", port: int = 5683, *, insecure: bool = False) -> None:
         """Runs a UDP server until the process stops."""
@@ -507,18 +555,23 @@ class UdpServer(asyncio.DatagramProtocol):
         self._transport = transport
 
     def datagram_received(self, data: bytes, addr: Any) -> None:
-        peer = _peer(addr)
+        self._receive(_peer(addr), data)
+
+    def _receive(self, peer: Tuple[str, int], data: bytes) -> None:
         kind, reply, raw, id, token = self._endpoint.receive(peer, data, _now())
         if raw is not None:
-            task = asyncio.get_running_loop().create_task(self._run(id, raw, Sender(*peer, token or b"")))
+            task = asyncio.get_running_loop().create_task(self._run(id, raw, *self._who(peer, token or b"")))
             self._tasks.add(task)
             task.add_done_callback(self._tasks.discard)
         elif reply is not None:
-            self._transport.sendto(reply, addr)
+            self._send(peer, reply)
         self._schedule()
 
-    async def _run(self, id: int, raw: _core.RawRequest, sender: Sender) -> None:
-        code, options, payload = await self._app._dispatch(raw, can_observe=True, sender=sender)
+    def _who(self, peer: Tuple[str, int], token: bytes) -> Tuple[Sender, Optional[str]]:
+        return Sender(*peer, token), None
+
+    async def _run(self, id: int, raw: _core.RawRequest, sender: Sender, identity: Optional[str]) -> None:
+        code, options, payload = await self._app._dispatch(raw, identity, True, None, sender)
         sent = self._endpoint.complete(id, code, options, payload, _now())
         if sent:
             self._send(*sent)
@@ -535,7 +588,7 @@ class UdpServer(asyncio.DatagramProtocol):
 
     def observers(self) -> List[Observed]:
         open_ = self._endpoint.observers()
-        return [Observed(raw, Sender(*peer, token), id=id) for id, raw, peer, token in open_]
+        return [Observed(raw, *self._who(peer, token), id) for id, raw, peer, token in open_]
 
     def send(self, to: Observed, response: RawResponse) -> None:
         """Sends a notification. Does nothing if the observation is over."""

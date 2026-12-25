@@ -48,7 +48,7 @@ use crate::cbor::Value;
 use crate::hash::same_secret;
 use crate::message::Code;
 use crate::option::OptionNumber as N;
-use crate::oscore::{refusal, Binding as Inner, Context, Header, OscoreError};
+use crate::oscore::{refusal, Algorithm, Binding as Inner, Context, Header, OscoreError};
 use crate::owned::{Message, OwnedOption};
 use crate::server::{Policy, Request, Response};
 
@@ -59,6 +59,7 @@ const MAX_ID: usize = 64;
 
 /// What both sides have from the start. Each has the IDs in opposite order.
 pub struct Keys {
+    algorithm: Algorithm,
     secret: Zeroizing<Vec<u8>>,
     salt: Vec<u8>,
     sender_id: Vec<u8>,
@@ -69,6 +70,7 @@ impl Keys {
     /// `secret` must be random, 16 bytes or more, and different for each device.
     pub fn new(secret: &[u8], salt: &[u8], sender_id: &[u8], recipient_id: &[u8]) -> Self {
         Self {
+            algorithm: Algorithm::default(),
             secret: Zeroizing::new(secret.to_vec()),
             salt: salt.to_vec(),
             sender_id: sender_id.to_vec(),
@@ -76,9 +78,22 @@ impl Keys {
         }
     }
 
+    /// A different encryption algorithm. The other side must use the same one.
+    pub fn algorithm(mut self, algorithm: Algorithm) -> Self {
+        self.algorithm = algorithm;
+        self
+    }
+
     fn context(&self, id: &[u8]) -> Result<Context, OscoreError> {
         let (sender, recipient) = (&self.sender_id, &self.recipient_id);
-        Context::new(&self.secret, &self.salt, sender, recipient, Some(id))
+        Context::with_algorithm(
+            self.algorithm,
+            &self.secret,
+            &self.salt,
+            sender,
+            recipient,
+            Some(id),
+        )
     }
 }
 

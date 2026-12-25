@@ -165,6 +165,21 @@ impl UdpEndpoint {
         Self(Endpoint::new(config, secret))
     }
 
+    /// The peer proved its address with a DTLS handshake.
+    fn trust(&mut self, peer: Peer, now: u64) {
+        self.0.trust(peer, now);
+    }
+
+    /// The peer has a new address.
+    fn distrust(&mut self, peer: Peer) {
+        self.0.distrust(&peer);
+    }
+
+    /// The peer is gone: ends its observations.
+    fn end_peer(&mut self, peer: Peer) {
+        self.0.end_peer(&peer);
+    }
+
     /// Returns (kind, bytes, request, id, token).
     fn receive<'py>(
         &mut self,
@@ -326,19 +341,24 @@ fn request_from(
 #[pymethods]
 impl OscoreKeys {
     #[new]
+    #[pyo3(signature = (secret, salt, server_id, device_id, id_context, algorithm=None))]
     fn new(
         secret: &[u8],
         salt: &[u8],
         server_id: &[u8],
         device_id: &[u8],
         id_context: Option<Vec<u8>>,
+        algorithm: Option<&str>,
     ) -> PyResult<Self> {
         if secret.len() < 16 {
             return Err(PyValueError::new_err(
                 "the master secret needs 16 random bytes",
             ));
         }
-        Context::new(secret, salt, server_id, device_id, id_context.as_deref())
+        let algorithm = coap_verified_shared::algorithm(algorithm)
+            .map_err(|e| PyValueError::new_err(e.text))?;
+        let context = id_context.as_deref();
+        Context::with_algorithm(algorithm, secret, salt, server_id, device_id, context)
             .map(Self)
             .map_err(oscore_error)
     }

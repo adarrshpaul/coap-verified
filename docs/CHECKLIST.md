@@ -22,7 +22,7 @@
 | 15 | EDHOC with CoAP (RFC 9528, RFC 9668) | Part | The messages of the RFC byte for byte: `the_initiator_makes_the_messages_of_the_rfc`. A session with lakers and aiocoap: [`edhoc.py`](../tests/interop/edhoc.py). **Missing:** all methods except 3, and all cipher suites except 2 |
 | 16 | Block1, Block2 and Q-Block with limits | Yes | `an_upload_is_joined_and_bounded`, `transfer_limits_are_exact`. Q-Block with libcoap: [`qblock.py`](../tests/interop/qblock.py) |
 | 17 | Groups and Group OSCORE (RFC 10020, RFC 10021) | Part | With aiocoap, over real multicast: [`group.py`](../tests/interop/group.py). **Missing:** key distribution (you give each member the keys; the profile for it is not an RFC yet), other algorithms |
-| 18 | DTLS Connection ID (RFC 9146) and Hop-Limit (RFC 8768) | Part | DTLS 1.2 with Mbed TLS: [`cid.py`](../tests/interop/cid.py). Hop-Limit: `hop_limit`. **Missing:** DTLS 1.3 |
+| 18 | DTLS Connection ID (RFC 9146) and Hop-Limit (RFC 8768) | Part | DTLS 1.2 with Mbed TLS: [`cid.py`](../tests/interop/cid.py). Hop-Limit: `hop_limit`. **Missing:** a test of DTLS 1.3 Connection IDs with a program that is not ours |
 | 19 | Fuzzing with a second parser | Yes | libcoap reads the same bytes: [`fuzz`](../fuzz). CI fuzzes each pull request, and for longer each night |
 | 20 | ETSI plugtests and Wireshark in CI | Part | 46 of 46 tests of the Eclipse Californium checker pass: [`etsi.py`](../tests/interop/etsi.py). They cover our server, not our client. The Wireshark step passes in CI: [`check_tshark.sh`](../scripts/check_tshark.sh) |
 | 21 | Bad networks and flat memory | Yes | `memory_limits`; `chaos.py` with our own simulated network, and with Linux `tc netem` in CI ([`netem.sh`](../scripts/netem.sh)) |

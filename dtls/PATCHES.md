@@ -1,0 +1,26 @@
+# coap-verified-dtls
+
+A copy of [dimpl](https://github.com/algesten/dimpl) 0.10.0 by Martin Algesten and contributors, with the changes that
+CoAP needs. The licenses are the same: [MIT](LICENSE-MIT.txt) or [Apache-2.0](LICENSE-APACHE.txt). The original
+[README](UPSTREAM-README.md) and [list of changes](CHANGELOG.md) are here too. Errors in this copy are ours: please
+report them to coap-verified, not to dimpl.
+
+Use the `dtls` module of [coap-verified](https://github.com/adarrshpaul/coap-verified), not this crate. If you want DTLS
+for WebRTC, use the original.
+
+## What is different
+
+| Change | Reason |
+|---|---|
+| Connection IDs for DTLS 1.2 (RFC 9146) and 1.3 (RFC 9147). `Config::with_connection_id`, `own_connection_id`, `peer_connection_id`, `newest_record` | A device behind a router gets a new address, and its session must go on |
+| `CertificateVerifier`, `certificate_verifier`, `certificate_chain` | The original gives the certificate of the other side to the program after the handshake. CoAP needs an authority, and a refusal with an alert |
+| The suite `TLS_ECDHE_ECDSA_WITH_AES_128_CCM_8` | RFC 7252 section 9.1.3.3 requires it |
+| A client without a certificate sends an empty list. A server without a certificate refuses clients that need one | The original stops the program with a panic |
+| The clock is `web_time`, and it also works in the first second of a program | WebAssembly has no `std::time::Instant` |
+| No `aws-lc-rs` provider, and no tests with wolfSSL | Rust only, so that it also runs as WebAssembly |
+
+The tests of the original run in our CI, with the changes that these points need. The new ones are in
+[`tests/connection_id.rs`](tests/connection_id.rs). DTLS 1.3 with Connection IDs is tested only between two copies of
+this code, because the OpenSSL and libcoap versions that we use do not have it.
+
+No independent person has reviewed these changes.

@@ -1,9 +1,11 @@
 """The same programs as in examples/*.rs, with the Python package. See programs.py."""
 
 import asyncio
+import pathlib
 import sys
+import time
 
-from coap_verified import App, ClientKeys, DeviceKeys, connect
+from coap_verified import App, Certificate, Certificates, ClientKeys, DeviceKeys, SharedKey, connect
 from coap_verified.ace import TokenApp, read_revoked
 from coap_verified.directory import Registration, ResourceDirectory
 from coap_verified.dns import handler, udp_resolver
@@ -101,5 +103,38 @@ async def renew(role, address, path="", count="1"):
             print(f"{r.code}: {r.text()}", flush=True)
 
 
-programs = {"directory": directory, "proxy": proxy, "ace": ace, "dns": dns, "renew": renew}
+async def dtls(role, address, *more):
+    def own(chain, key):
+        return Certificate(pathlib.Path(chain).read_text(), pathlib.Path(key).read_text())
+
+    key = SharedKey("lamp-7", b"public test key!")
+    if role == "serve":
+        start, app = time.monotonic(), App()
+        app.get("/clock", obs=True)(lambda _: str(int(time.monotonic() - start)))
+        app.get("/large")(lambda _: b"\xff" * 3000)
+        app.post("/echo")(lambda r: r.payload)
+        settings = {"devices": {key.identity: key.key}}
+        if more:
+            settings["certificate"] = own(*more[:2])
+        if more[2:]:
+            settings["client_ca"] = pathlib.Path(more[2]).read_text()
+
+        def log(s):
+            print(f'connected: "{s.identity or ""}" with DTLS {s.version.replace(".", "")}', flush=True)
+
+        server = await app.serve_dtls(*split(address), **settings, on_connect=log)
+        print(f"listening on {address}", flush=True)
+        while True:
+            await asyncio.sleep(1)
+            await server.notify("/clock")
+    path, *files = more
+    if files:
+        name, ca, *mine = files
+        key = Certificates(pathlib.Path(ca).read_text(), own(*mine) if mine else None, name)
+    async with await connect(f"coaps://{address}", dtls=key) as client:
+        r = await client.get(f"/{path}")
+        print(r.code, r.text(), flush=True)
+
+
+programs = {"dtls": dtls, "directory": directory, "proxy": proxy, "ace": ace, "dns": dns, "renew": renew}
 asyncio.run(programs[sys.argv[1]](*sys.argv[2:]))

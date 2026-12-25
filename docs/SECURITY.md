@@ -73,9 +73,10 @@ The tokens count up from a random start. Give `Client::new` a random number from
 | An attacker moves a DTLS session to a different address | Holds: only a new and correct record moves it, and large answers wait for a proof of the address | [`cid.py`](../tests/interop/cid.py) |
 | One device ends the DTLS sessions of others, or takes the address of a different device | **Fixed** | `one_device_cannot_end_the_sessions_of_others`, `a_device_cannot_take_the_address_of_another_device` |
 | A device that you removed finishes a handshake that it started before | **Fixed** | `a_removed_device_cannot_finish_its_handshake` |
-| DTLS: wrong keys, false certificates, replay, floods | Holds | [`secure.py`](../tests/interop/secure.py), [`dtls.rs`](../gateway/src/dtls.rs) |
+| DTLS: wrong keys, false certificates, replay, floods | Holds | [`secure.py`](../tests/interop/secure.py), [`dtls.rs`](../gateway/src/dtls.rs), [`dtls_certificates.py`](../tests/interop/dtls_certificates.py) |
 
-Fixed keys stay in use until you change them. EDHOC (`edhoc`) makes new keys for each session. Open: no DTLS 1.3. Your
+Fixed keys stay in use until you change them. EDHOC (`edhoc`) makes new keys for each session. The library does not read lists of withdrawn certificates:
+use certificates that end soon, or refuse the device in `authorize`. Your
 program must really save what `reserve` returns before it sends.
 
 ## 7. Full memory

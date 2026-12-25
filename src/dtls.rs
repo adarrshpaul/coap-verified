@@ -1,4 +1,4 @@
-//! CoAP over DTLS 1.2 with shared keys (`coaps`, RFC 7252 section 9), for clients and servers.
+//! CoAP over DTLS 1.2 and 1.3 (`coaps`, RFC 7252 section 9), for clients and servers.
 //!
 //! The handshake and the encryption are the work of the [`dimpl`] crate. This module keeps the
 //! sessions of many devices, with limits, so that false addresses and one bad device cannot
@@ -6,9 +6,15 @@
 //! datagrams and decrypted messages come out. Use [`crate::endpoint`] or [`crate::client`]
 //! for the messages.
 //!
-//! The suite is `TLS_PSK_WITH_AES_128_CCM_8`, which RFC 7252 requires, or
-//! `TLS_ECDHE_PSK_WITH_CHACHA20_POLY1305_SHA256`. Certificates, DTLS 1.3 and Connection IDs
-//! are not here yet.
+//! - Shared keys, with DTLS 1.2: `TLS_PSK_WITH_AES_128_CCM_8`, which RFC 7252 requires, or
+//!   `TLS_ECDHE_PSK_WITH_CHACHA20_POLY1305_SHA256`.
+//! - Certificates with ECDSA, with DTLS 1.2 and 1.3. The two sides take the newest version that
+//!   both have. RFC 7252 requires `TLS_ECDHE_ECDSA_WITH_AES_128_CCM_8`, which is here too.
+//! - Connection IDs (RFC 9146 and RFC 9147), so a session continues after a device gets a new
+//!   address. Both classes use them if the other side can.
+//!
+//! Not here: shared keys with DTLS 1.3, raw public keys, RSA, and the names of servers in the
+//! handshake (SNI).
 
 use alloc::collections::VecDeque;
 use alloc::string::{String, ToString};
@@ -21,9 +27,14 @@ use core::panic::AssertUnwindSafe;
 use core::time::Duration;
 use std::collections::HashMap;
 use std::sync::{Mutex, PoisonError};
-use std::time::Instant;
 
-use dimpl::{Config, Dtls, Output, PskResolver};
+use dimpl::{Config, Dtls, Output, ProtocolVersion, PskResolver};
+use web_time::Instant;
+
+mod certificates;
+
+use certificates::Checker;
+pub use certificates::{Certificate, Roots};
 
 /// The shortest key that this module accepts. A shorter one can be guessed.
 pub const MIN_KEY: usize = 16;
@@ -38,6 +49,8 @@ const BUFFER: usize = (1 << 14) + 512;
 pub enum DtlsError {
     /// The key has less than [`MIN_KEY`] bytes.
     WeakKey,
+    /// A certificate, a private key or the name of a server is not usable.
+    Certificate(String),
     /// The DTLS crate refused the settings or the message.
     Refused(String),
 }
@@ -46,6 +59,7 @@ impl fmt::Display for DtlsError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::WeakKey => write!(f, "a key needs at least {MIN_KEY} bytes"),
+            Self::Certificate(why) => write!(f, "certificate: {why}"),
             Self::Refused(why) => write!(f, "DTLS: {why}"),
         }
     }
@@ -114,6 +128,13 @@ impl Clock {
         self.base.checked_add(passed).unwrap_or(self.base)
     }
 
+    /// The next timer of a connection. The DTLS crate says "in ten years" for "never".
+    fn timer(&self, link: &Link) -> Option<u64> {
+        const YEAR: u64 = 365 * 24 * 60 * 60 * 1000;
+        let at = self.millis(link.deadline?);
+        Some(at).filter(|at| at.saturating_sub(self.now) < YEAR)
+    }
+
     /// Rounds up, so that the timer has passed at the time that this returns.
     fn millis(&self, at: Instant) -> u64 {
         let passed = at.saturating_duration_since(self.base).as_nanos();
@@ -137,8 +158,13 @@ struct Link {
 }
 
 impl Link {
-    fn new(config: &Arc<Config>, client: bool, now: Instant) -> Self {
-        let mut dtls = Dtls::new_12_psk(config.clone(), now);
+    /// Without a certificate, only shared keys are possible.
+    fn new(config: Config, own: Option<&Certificate>, client: bool, now: Instant) -> Self {
+        let config = Arc::new(config);
+        let mut dtls = match own {
+            Some(own) => Dtls::new_auto(config, own.own.clone(), now),
+            None => Dtls::new_12_psk(config, now),
+        };
         dtls.set_active(client);
         Self {
             dtls,
@@ -190,10 +216,18 @@ fn config() -> dimpl::ConfigBuilder {
     Config::builder().mtu(MTU).srtp_profiles(&[])
 }
 
+fn version(dtls: &Dtls) -> Option<u8> {
+    match dtls.protocol_version()? {
+        ProtocolVersion::DTLS1_2 => Some(12),
+        ProtocolVersion::DTLS1_3 => Some(13),
+        _ => None,
+    }
+}
+
 /// What happened to a [`DtlsClient`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClientEvent {
-    /// The server has the same key. Messages from [`DtlsClient::send`] now go out.
+    /// The server proved its key or its certificate. Messages from [`DtlsClient::send`] now go out.
     Connected,
     /// A decrypted message from the server.
     Message(Vec<u8>),
@@ -207,6 +241,7 @@ pub struct DtlsClient {
     clock: Clock,
     connected: bool,
     closed: bool,
+    failure: Option<String>,
     waiting: Vec<Vec<u8>>,
     datagrams: VecDeque<Vec<u8>>,
     events: VecDeque<ClientEvent>,
@@ -232,20 +267,46 @@ impl DtlsClient {
         }
         let key = key.to_vec();
         let keys = Keys::new(move |_| Some(key.clone()));
-        let config = Arc::new(config().with_psk_client(identity.to_vec(), keys).build()?);
+        let config = config().with_psk_client(identity.to_vec(), keys).build()?;
+        Ok(Self::start(config, None, now))
+    }
+
+    /// Starts a handshake with a server that has a certificate for `server`, from one of `roots`.
+    /// `server` is a DNS name or an IP address. `own` is for servers that ask who we are.
+    ///
+    /// # Errors
+    /// `server` is not a name.
+    pub fn with_certificate(
+        server: &str,
+        roots: &Roots,
+        own: Option<&Certificate>,
+        now: u64,
+    ) -> Result<Self, DtlsError> {
+        let own = own.cloned().map_or_else(Certificate::none, Ok)?;
+        let config = config()
+            .certificate_verifier(Checker::of_server(roots.clone(), server)?)
+            .certificate_chain(own.chain.clone())
+            .build()?;
+        Ok(Self::start(config, Some(&own), now))
+    }
+
+    fn start(config: Config, own: Option<&Certificate>, now: u64) -> Self {
+        // Empty: we use the ID of the server, but need none. One socket has one session.
+        let config = config.with_connection_id(Some(&[]));
         let mut clock = Clock::new(now);
         let start = clock.set(now);
         let mut client = Self {
-            link: Link::new(&config, true, start),
+            link: Link::new(config, own, true, start),
             clock,
             connected: false,
             closed: false,
+            failure: None,
             waiting: Vec::new(),
             datagrams: VecDeque::new(),
             events: VecDeque::new(),
         };
         client.step(now, |_| Ok(()));
-        Ok(client)
+        client
     }
 
     fn step(&mut self, now: u64, action: impl FnOnce(&mut Dtls) -> Result<(), dimpl::Error>) {
@@ -263,8 +324,19 @@ impl DtlsClient {
             .extend(out.messages.into_iter().map(ClientEvent::Message));
         if out.closed || result.is_err() {
             self.closed = true;
+            self.failure = result.err().map(|e| e.to_string());
             self.events.push_back(ClientEvent::Closed);
         }
+    }
+
+    /// Why the session failed. `None` if it is open or if one side closed it.
+    pub fn failure(&self) -> Option<&str> {
+        self.failure.as_deref()
+    }
+
+    /// The version of DTLS: 12 or 13. `None` before the first answer of the server.
+    pub fn version(&self) -> Option<u8> {
+        version(&self.link.dtls)
     }
 
     /// Sends what waited for the end of the handshake.
@@ -316,8 +388,7 @@ impl DtlsClient {
 
     /// When to call [`DtlsClient::poll`].
     pub fn next_deadline(&self) -> Option<u64> {
-        let at = self.link.deadline.filter(|_| !self.closed)?;
-        Some(self.clock.millis(at))
+        self.clock.timer(&self.link).filter(|_| !self.closed)
     }
 }
 
@@ -352,11 +423,20 @@ pub struct SessionId(pub u64);
 /// What happened at a [`DtlsServer`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ServerEvent {
-    /// A device with this identity proved its key and its address. So
+    /// A device with this identity proved its key or its certificate, and its address. So
     /// [`Endpoint::trust`](crate::endpoint::Endpoint::trust) is correct for this session.
+    ///
+    /// The identity is the one of the shared key, or the name in the certificate: the first DNS
+    /// name or URI, or else the common name. It is empty if the server does not ask for
+    /// certificates.
     Connected(SessionId, Vec<u8>),
     /// A decrypted message.
     Message(SessionId, Vec<u8>),
+    /// The device has a new address, and the server sends to it from now on. The device did not
+    /// prove that it receives there, and somebody can have copied its datagram. So call
+    /// [`Endpoint::distrust`](crate::endpoint::Endpoint::distrust): then no large answer goes to
+    /// the address until the device proves it. See [`DtlsServer::is_proven`].
+    Moved(SessionId),
     /// The session is over.
     Closed(SessionId),
 }
@@ -372,18 +452,27 @@ struct Handshake {
 struct Session<P> {
     link: Link,
     address: P,
+    /// The address of the handshake.
+    proven: P,
+    /// If the device uses it.
+    connection_id: Option<ConnectionId>,
     identity: Vec<u8>,
     last_used: u64,
 }
 
+type ConnectionId = [u8; 8];
+
 /// A server for many devices. `P` is the address of a device.
 pub struct DtlsServer<P> {
-    config: Arc<Config>,
+    config: Config,
     keys: Arc<Keys>,
+    own: Option<Certificate>,
+    checker: Option<Arc<Checker>>,
     limits: Limits,
     clock: Clock,
     handshakes: HashMap<P, Handshake>,
     sessions: HashMap<SessionId, Session<P>>,
+    by_connection_id: HashMap<ConnectionId, SessionId>,
     by_address: HashMap<P, SessionId>,
     next_id: u64,
     datagrams: VecDeque<(P, Vec<u8>)>,
@@ -410,9 +499,33 @@ fn is_hello(datagram: &[u8]) -> bool {
         && datagram.get(13) == Some(&1)
 }
 
-/// A server sends anything except a HelloVerifyRequest only after a correct cookie.
+/// A server sends any handshake message except the request for a cookie only after a correct
+/// cookie. The request is a HelloVerifyRequest, or for DTLS 1.3 a ServerHello with a fixed
+/// "random" value (RFC 8446 section 4.1.3).
 fn shows_cookie(datagram: &[u8]) -> bool {
-    datagram.first() == Some(&22) && datagram.get(13).is_some_and(|kind| *kind != 3)
+    const RETRY: [u8; 32] = [
+        0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11, 0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65, 0xb8,
+        0x91, 0xc2, 0xa2, 0x11, 0x16, 0x7a, 0xbb, 0x8c, 0x5e, 0x07, 0x9e, 0x09, 0xe2, 0xc8, 0xa8,
+        0x33, 0x9c,
+    ];
+    datagram.first() == Some(&22)
+        && datagram.get(13).is_some_and(|kind| *kind != 3)
+        && datagram.get(27..59) != Some(&RETRY)
+}
+
+/// The Connection ID of an encrypted record. It is only a number until the record is decrypted.
+fn connection_id(datagram: &[u8]) -> Option<ConnectionId> {
+    let start = match *datagram.first()? {
+        25 => 11,
+        first if first & 0xf0 == 0x30 => 1,
+        _ => return None,
+    };
+    datagram.get(start..)?.first_chunk().copied()
+}
+
+/// A record of DTLS 1.3 with its short header, or one of an epoch with keys.
+fn is_encrypted(datagram: &[u8]) -> bool {
+    datagram.first().is_some_and(|b| b & 0xe0 == 0x20) || datagram.get(3..5) != Some(&[0, 0])
 }
 
 impl<P: Clone + Eq + Hash> DtlsServer<P> {
@@ -429,17 +542,47 @@ impl<P: Clone + Eq + Hash> DtlsServer<P> {
         let keys = Keys::new(key);
         let config = config().with_psk_server(None, keys.clone()).build()?;
         Ok(Self {
-            config: Arc::new(config),
+            config,
             keys,
+            own: None,
+            checker: None,
             limits,
             clock: Clock::new(now),
             handshakes: HashMap::new(),
             sessions: HashMap::new(),
+            by_connection_id: HashMap::new(),
             by_address: HashMap::new(),
             next_id: 0,
             datagrams: VecDeque::new(),
             events: VecDeque::new(),
         })
+    }
+
+    /// Also accepts devices that use certificates, with DTLS 1.2 and 1.3. With `clients`, each of
+    /// them needs a certificate from one of these authorities, with a name in it. Without
+    /// `clients`, the server does not ask, and everybody can connect.
+    ///
+    /// The names in certificates and the identities of shared keys are in one list. So do not
+    /// give the same name to two devices.
+    ///
+    /// # Errors
+    /// The DTLS crate refused the settings.
+    pub fn with_certificate(
+        mut self,
+        own: &Certificate,
+        clients: Option<&Roots>,
+    ) -> Result<Self, DtlsError> {
+        let mut settings = config()
+            .with_psk_server(None, self.keys.clone())
+            .certificate_chain(own.chain.clone())
+            .require_client_certificate(clients.is_some());
+        self.checker = clients.cloned().map(Checker::of_clients);
+        if let Some(checker) = &self.checker {
+            settings = settings.certificate_verifier(checker.clone());
+        }
+        self.config = settings.build()?;
+        self.own = Some(own.clone());
+        Ok(self)
     }
 
     /// Open sessions.
@@ -457,11 +600,34 @@ impl<P: Clone + Eq + Hash> DtlsServer<P> {
         self.sessions.get(&id).map(|s| &s.identity[..])
     }
 
+    /// The address where this session sends.
+    pub fn address(&self, id: SessionId) -> Option<&P> {
+        self.sessions.get(&id).map(|s| &s.address)
+    }
+
+    /// The device proved that it receives at its present address. This is `false` after
+    /// [`ServerEvent::Moved`], until the device has its first address again.
+    pub fn is_proven(&self, id: SessionId) -> bool {
+        self.sessions
+            .get(&id)
+            .is_some_and(|s| s.address == s.proven)
+    }
+
+    /// The version of DTLS of a session: 12 or 13.
+    pub fn version(&self, id: SessionId) -> Option<u8> {
+        version(&self.sessions.get(&id)?.link.dtls)
+    }
+
     /// A datagram from a device.
     pub fn receive(&mut self, from: P, datagram: &[u8], now: u64) {
-        let Some(epoch) = datagram.get(3..5) else {
+        if datagram.len() < 5 {
             return;
-        };
+        }
+        let known = connection_id(datagram).and_then(|id| self.by_connection_id.get(&id));
+        if let Some(id) = known.copied() {
+            self.step(id, Some(from), now, |d| d.handle_packet(datagram));
+            return;
+        }
         let pending = self.handshakes.contains_key(&from);
         if is_hello(datagram) || pending {
             // A device that restarts can use its old port. Its old session stays until the new
@@ -470,9 +636,9 @@ impl<P: Clone + Eq + Hash> DtlsServer<P> {
             self.handshake(from.clone(), datagram, now);
         }
         // An encrypted record can also belong to the old session.
-        if !is_hello(datagram) && (!pending || epoch != [0, 0]) {
+        if !is_hello(datagram) && (!pending || is_encrypted(datagram)) {
             if let Some(id) = self.by_address.get(&from).copied() {
-                self.step(id, now, |d| d.handle_packet(datagram));
+                self.step(id, None, now, |d| d.handle_packet(datagram));
             }
         }
     }
@@ -494,8 +660,12 @@ impl<P: Clone + Eq + Hash> DtlsServer<P> {
                     self.handshakes.remove(&address);
                 }
             }
+            let mut id = ConnectionId::default();
+            let random = self.config.crypto_provider().secure_random;
+            let id = random.fill(&mut id).is_ok().then_some(id);
+            let config = self.config.with_connection_id(id.as_ref().map(|i| &i[..]));
             let new = Handshake {
-                link: Link::new(&self.config, false, at),
+                link: Link::new(config, self.own.as_ref(), false, at),
                 started: now,
                 verified: false,
                 identity: None,
@@ -506,8 +676,13 @@ impl<P: Clone + Eq + Hash> DtlsServer<P> {
             return;
         };
         self.keys.take_asked();
+        if let Some(checker) = &self.checker {
+            checker.take_found();
+        }
         let (out, result) = h.link.step(at, |d| d.handle_packet(datagram));
-        h.identity = self.keys.take_asked().or(h.identity.take());
+        let name = self.checker.as_ref().and_then(|c| c.take_found());
+        let found = self.keys.take_asked().or(name.map(String::into_bytes));
+        h.identity = found.or(h.identity.take());
         h.verified |= out.datagrams.iter().any(|d| shows_cookie(d));
         for d in out.datagrams {
             self.datagrams.push_back((from.clone(), d));
@@ -522,11 +697,18 @@ impl<P: Clone + Eq + Hash> DtlsServer<P> {
         let Some(h) = self.handshakes.remove(&from) else {
             return;
         };
-        let Some(identity) = h.identity else {
-            return;
+        let identity = match h.identity {
+            Some(identity) => identity,
+            // Nobody asked the device for a certificate.
+            None if self.own.is_some() && self.checker.is_none() => Vec::new(),
+            None => return,
         };
         if let Some(old) = self.by_address.get(&from).copied() {
-            self.remove(old);
+            // A device with a Connection ID can have a new address now, that we do not know yet.
+            let same = |s: &Session<P>| s.identity == identity || s.connection_id.is_none();
+            if self.sessions.get(&old).is_some_and(same) {
+                self.remove(old);
+            }
         }
         self.make_room();
         let id = SessionId(self.next_id);
@@ -534,9 +716,16 @@ impl<P: Clone + Eq + Hash> DtlsServer<P> {
         self.by_address.insert(from.clone(), id);
         self.events
             .push_back(ServerEvent::Connected(id, identity.clone()));
+        let own = h.link.dtls.own_connection_id();
+        let connection_id = own.and_then(|id| id.first_chunk().copied());
+        if let Some(own) = connection_id {
+            self.by_connection_id.insert(own, id);
+        }
         let session = Session {
             link: h.link,
-            address: from,
+            address: from.clone(),
+            proven: from,
+            connection_id,
             identity,
             last_used: now,
         };
@@ -571,13 +760,18 @@ impl<P: Clone + Eq + Hash> DtlsServer<P> {
             if self.by_address.get(&s.address) == Some(&id) {
                 self.by_address.remove(&s.address);
             }
+            if let Some(own) = s.connection_id {
+                self.by_connection_id.remove(&own);
+            }
             self.events.push_back(ServerEvent::Closed(id));
         }
     }
 
+    /// `from` is the sender of a datagram with the Connection ID of this session.
     fn step(
         &mut self,
         id: SessionId,
+        from: Option<P>,
         now: u64,
         action: impl FnOnce(&mut Dtls) -> Result<(), dimpl::Error>,
     ) -> bool {
@@ -585,7 +779,18 @@ impl<P: Clone + Eq + Hash> DtlsServer<P> {
         let Some(s) = self.sessions.get_mut(&id) else {
             return false;
         };
+        let newest = s.link.dtls.newest_record();
         let (out, result) = s.link.step(at, action);
+        // Only a new record that passed the integrity check can change the address (RFC 9146
+        // section 6). The new address is not in `by_address`: a different device can be there.
+        let is_newer = s.link.dtls.newest_record() > newest;
+        if let Some(from) = from.filter(|from| is_newer && *from != s.address) {
+            if self.by_address.get(&s.address) == Some(&id) {
+                self.by_address.remove(&s.address);
+            }
+            s.address = from;
+            self.events.push_back(ServerEvent::Moved(id));
+        }
         // Only a message that passed the integrity check keeps a session alive.
         if !out.messages.is_empty() {
             s.last_used = now;
@@ -605,13 +810,15 @@ impl<P: Clone + Eq + Hash> DtlsServer<P> {
 
     /// Encrypts a message for the device. Returns `false` if the session is over.
     pub fn send(&mut self, id: SessionId, message: &[u8], now: u64) -> bool {
-        self.step(id, now, |d| d.send_application_data(message).map(|_| ()))
+        self.step(id, None, now, |d| {
+            d.send_application_data(message).map(|_| ())
+        })
     }
 
     /// Ends a session and tells the device.
     pub fn close(&mut self, id: SessionId) {
         let now = self.clock.now;
-        self.step(id, now, Dtls::close);
+        self.step(id, None, now, Dtls::close);
         self.remove(id);
     }
 
@@ -661,7 +868,7 @@ impl<P: Clone + Eq + Hash> DtlsServer<P> {
             if is_old {
                 self.close(id);
             } else {
-                self.step(id, now, |_| Ok(()));
+                self.step(id, None, now, |_| Ok(()));
             }
         }
     }
@@ -678,15 +885,14 @@ impl<P: Clone + Eq + Hash> DtlsServer<P> {
 
     /// When to call [`DtlsServer::poll`].
     pub fn next_deadline(&self) -> Option<u64> {
-        let timer = |l: &Link| l.deadline.map(|at| self.clock.millis(at));
         let handshakes = self.handshakes.values().map(|h| {
             let end = h.started.saturating_add(HANDSHAKE_TIME);
-            let timer = timer(&h.link).filter(|_| h.verified);
+            let timer = self.clock.timer(&h.link).filter(|_| h.verified);
             timer.map_or(end, |at| at.min(end))
         });
         let sessions = self.sessions.values().map(|s| {
             let end = s.last_used.saturating_add(self.limits.idle);
-            timer(&s.link).map_or(end, |at| at.min(end))
+            self.clock.timer(&s.link).map_or(end, |at| at.min(end))
         });
         handshakes.chain(sessions).min()
     }
@@ -706,5 +912,29 @@ mod tests {
         assert_eq!(keys.take_asked(), None);
         assert_eq!(keys.resolve(&[0; MIN_KEY]), Some(alloc::vec![7; MIN_KEY]));
         assert_eq!(keys.take_asked(), Some(alloc::vec![0; MIN_KEY]));
+    }
+
+    /// Otherwise the lists grow with each device that comes and goes.
+    #[test]
+    fn a_closed_session_leaves_nothing_behind() {
+        let key = |_: &[u8]| Some(alloc::vec![7; MIN_KEY]);
+        let mut server = DtlsServer::new(Limits::default(), key, 0).unwrap();
+        for port in 0..3 {
+            let mut client = DtlsClient::new(b"lamp", &[7; MIN_KEY], 0).unwrap();
+            for _ in 0..10 {
+                client.poll(0);
+                while let Some(d) = client.transmit() {
+                    server.receive(port, &d, 0);
+                }
+                while let Some((_, d)) = server.transmit() {
+                    client.receive(&d, 0);
+                }
+            }
+            assert_eq!((server.len(), server.by_connection_id.len()), (1, 1));
+            let id = *server.sessions.keys().next().unwrap();
+            server.close(id);
+            assert!(server.is_empty() && server.handshakes.is_empty());
+            assert!(server.by_address.is_empty() && server.by_connection_id.is_empty());
+        }
     }
 }
