@@ -172,6 +172,7 @@ jobs:
           mkdir /tmp/page
           python demo/tests/page.py /tmp/page
       - uses: opentofu/setup-opentofu@9d84900f3238fab8cd84ce47d658d25dd008be2f # v1
+        if: ${{ !cancelled() }}
       - name: Cloud deployments, with mock cloud APIs
         if: ${{ !cancelled() }}
         run: |
