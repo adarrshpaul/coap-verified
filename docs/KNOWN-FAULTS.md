@@ -34,13 +34,14 @@ These are not faults of one project. A program can follow RFC 7252 and still hav
 The authors of the IETF draft say that the block attack is unlikely on any given system, and that a repair in the
 protocol is still sensible. We agree with both.
 
-## Two reports that we left out
+## Two reports that are not in the table
 
 - [CVE-2024-31031](https://github.com/obgm/libcoap/issues/1351): our security page named it as an example of option numbers
   that overflow. That was wrong. It is about a function for tokens, and the maintainer calls the report a false
   positive.
 - [CVE-2025-34468](https://github.com/obgm/libcoap/pull/1737), a long host name in the proxy code of libcoap, repaired in
-  4.3.5a: we have no proxy, so there is nothing to show.
+  4.3.5a. We had no proxy when we made the table. Now we have one, and it refuses names above 255 bytes:
+  `long_host_names_do_no_harm`.
 
 ## What this page does not say
 

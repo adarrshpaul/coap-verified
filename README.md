@@ -191,14 +191,22 @@ The core has no dependencies (except with the features for encryption), no `unsa
 | `client` | `alloc` | client state: retransmission, Block1 and Block2, Observe, Echo |
 | `fixed` | `core` only | a full UDP server without a heap, for microcontrollers |
 | `qblock` | `alloc` | faster block-wise transfer on bad networks (RFC 9177) |
-| `proxy` | `alloc` | loop protection for proxies (RFC 8768) |
+| `proxy` | `alloc` | a forwarding proxy with a cache (RFC 7252), shared observations and loop protection (RFC 8768) |
+| `rd` | `alloc` | a directory where devices register what they have (RFC 9176) |
+| `senml`, `cbor`, `multipart`, `problem` | `alloc` | data formats for readings and errors (RFC 8428, 8790, 8949, 8710, 9290) |
+| `dns` | `alloc` | DNS over CoAP (RFC 9953) |
 | `oscore` | feature `oscore` | end-to-end encryption (RFC 8613), with the RustCrypto crates |
+| `renew` | feature `oscore` | OSCORE for devices that cannot save a counter: new keys after each restart (RFC 8613 Appendix B.2) |
+| `ace` | feature `oscore` | access tokens: who may do what, until when, and how to take it back (RFC 9200, 9203, 9237, 9770) |
+| `stateless` | feature `oscore` | open requests that need no memory (RFC 8974) |
 | `edhoc` | feature `edhoc` | key exchange for OSCORE (RFC 9528, RFC 9668) |
 | `group` | feature `group` | multicast with Group OSCORE (RFC 10020, RFC 10021) |
 
 [`examples/udp_server.rs`](examples/udp_server.rs) is a full server that uses only the standard library.
 [`examples/client.rs`](examples/client.rs) is a command-line client.
-[`examples/secure_server.rs`](examples/secure_server.rs) adds OSCORE and Observe.
+[`examples/secure_server.rs`](examples/secure_server.rs) adds OSCORE and Observe. There is also a complete
+[proxy](examples/proxy.rs), [directory](examples/directory.rs), [DNS forwarder](examples/dns.rs),
+[door with access tokens](examples/ace.rs) and [device that forgets everything at a restart](examples/renew.rs).
 
 ## Security
 
@@ -230,8 +238,8 @@ App(token=token, authorize=lambda r: r.method == "GET" or r.identity == "admin")
 
 ## Which RFCs work
 
-[RFC coverage](docs/RFC-COVERAGE.md) lists each CoAP RFC with its status. The largest gaps are proxying, DTLS 1.3 and
-key distribution for groups. If you need these today, look at
+[RFC coverage](docs/RFC-COVERAGE.md) lists each CoAP RFC with its status. The largest gaps are DTLS 1.3,
+key distribution for groups, and certificates over CoAP (EST). Most new parts exist in Rust only. If you need these today, look at
 [aiocoap](https://github.com/chrysn/aiocoap), [libcoap](https://libcoap.net) and
 [coap-rs](https://github.com/Covertness/coap-rs).
 

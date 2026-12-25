@@ -131,13 +131,16 @@ jobs:
         run: |
           cargo build --examples --features oscore
           python tests/interop/oscore.py
-      - name: EDHOC, Group OSCORE, Q-Block and TCP with aiocoap and libcoap
+          python tests/interop/renew.py
+      - name: EDHOC, groups, Q-Block, TCP, proxy and directory with aiocoap and libcoap
         if: ${{ !cancelled() }}
         run: |
-          pip install "aiocoap[oscore]" lakers-python cbor2
+          pip install "aiocoap[oscore,linkheader]" lakers-python cbor2
           cargo build --examples --features group
           python tests/interop/edhoc.py
           python tests/interop/group.py
+          python tests/interop/ace.py
+          python tests/interop/dns.py
           # The Ubuntu package of libcoap can be without Q-Block.
           git init -q /tmp/libcoap
           git -C /tmp/libcoap fetch -q --depth 1 https://github.com/obgm/libcoap 851533c3cf63d16984d370ce39d586ecb3694971
@@ -146,6 +149,8 @@ jobs:
           cmake --build /tmp/libcoap/build -j 4 > /dev/null
           PATH=/tmp/libcoap/build:$PATH python tests/interop/qblock.py
           PATH=/tmp/libcoap/build:$PATH python tests/interop/tcp.py
+          PATH=/tmp/libcoap/build:$PATH python tests/interop/proxy.py
+          PATH=/tmp/libcoap/build:$PATH python tests/interop/rd.py
       - name: DTLS connection IDs with Mbed TLS
         if: ${{ !cancelled() }}
         run: |

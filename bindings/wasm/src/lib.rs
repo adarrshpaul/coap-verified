@@ -73,6 +73,7 @@ fn policy(mode: u8, recognize: Vec<u16>) -> Policy {
     Policy {
         recognize,
         block_szx: (mode != HTTP).then_some(6),
+        ..Policy::default()
     }
 }
 
@@ -367,6 +368,7 @@ impl OscoreKeys {
         let policy = Policy {
             recognize: vec![OptionNumber::OSCORE],
             block_szx: None,
+            ..Policy::default()
         };
         let Incoming::Request(outer) = server::accept(&outer.to_vec()?, &policy) else {
             return Err(JsError::new("not a request"));

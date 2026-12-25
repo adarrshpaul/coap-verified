@@ -55,26 +55,50 @@ pub mod option;
 pub mod route;
 pub mod stream;
 
+#[cfg(feature = "oscore")]
+pub mod ace;
+#[cfg(feature = "alloc")]
+mod cache;
+#[cfg(feature = "alloc")]
+pub mod cbor;
 #[cfg(feature = "alloc")]
 pub mod client;
 #[cfg(feature = "alloc")]
 pub mod connection;
+#[cfg(feature = "alloc")]
+pub mod dns;
 #[cfg(feature = "edhoc")]
 pub mod edhoc;
 #[cfg(feature = "alloc")]
 pub mod endpoint;
 #[cfg(feature = "group")]
 pub mod group;
+#[cfg(feature = "alloc")]
+mod json;
+#[cfg(feature = "alloc")]
+pub mod multipart;
 #[cfg(feature = "oscore")]
 pub mod oscore;
 #[cfg(feature = "alloc")]
 pub mod owned;
 #[cfg(feature = "alloc")]
+pub mod problem;
+#[cfg(feature = "alloc")]
 pub mod proxy;
 #[cfg(feature = "alloc")]
 pub mod qblock;
 #[cfg(feature = "alloc")]
+pub mod rd;
+#[cfg(feature = "oscore")]
+pub mod renew;
+#[cfg(feature = "alloc")]
+pub mod senml;
+#[cfg(feature = "alloc")]
 pub mod server;
+#[cfg(feature = "oscore")]
+pub mod stateless;
+#[cfg(feature = "alloc")]
+pub mod uri;
 
 #[cfg(kani)]
 mod proofs;

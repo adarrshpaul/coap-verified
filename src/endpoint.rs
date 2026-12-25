@@ -486,6 +486,12 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
 
     fn admit(&mut self, peer: P, mid: u16, mut request: Request, now: u64) -> Event {
         let unverified = !self.is_verified(&peer, &request, now);
+        if self.config.policy.forward {
+            // RFC 9175 section 2.3: a proxy removes its own value and forwards that of the server.
+            request
+                .options
+                .retain(|(n, v)| *n != N::ECHO || !self.is_own_echo(&peer, v, now));
+        }
         // The response has an Echo option, so the client can register again with the proof.
         let wants_proof = unverified && request.context.observe == Some(0);
         if wants_proof {
@@ -902,7 +908,10 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
         if exchange.unverified {
             // With this value the client can continue without the limits.
             let mut proof = response.clone();
-            proof.options.extend(challenge.options);
+            // A response through a proxy can have the question of the server.
+            if !proof.options.iter().any(|(n, _)| *n == N::ECHO) {
+                proof.options.extend(challenge.options);
+            }
             let large = context.reply(&response, &policy, fresh).len() > UNVERIFIED_LIMIT;
             if large || exchange.wants_proof {
                 response = proof;
@@ -982,6 +991,18 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
         self.observers
             .iter()
             .map(|(id, o)| (ObserverId(*id), &o.peer, &o.request))
+    }
+
+    pub(crate) fn observer_count(&self) -> usize {
+        self.observers.len()
+    }
+
+    pub(crate) fn newest_observer(&self) -> Option<u64> {
+        self.observers.last_key_value().map(|(id, _)| *id)
+    }
+
+    pub(crate) fn observes(&self, id: ObserverId) -> bool {
+        self.observers.contains_key(&id.0)
     }
 
     /// Ends an observation without a message to the client.
@@ -1080,17 +1101,19 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
         if self.is_trusted(peer, now) {
             return true;
         }
-        // The value changes each 65 seconds. The value before it is also valid.
-        let period = now >> 16;
         let given = request.option(N::ECHO);
-        let valid = |period: u64| {
-            given.is_some_and(|v| same_secret(v, &echo_value(&self.secret, peer, period)))
-        };
-        let proof = valid(period) || period > 0 && valid(period - 1);
+        let proof = given.is_some_and(|v| self.is_own_echo(peer, v, now));
         if proof {
             self.trust(peer.clone(), now);
         }
         proof
+    }
+
+    fn is_own_echo(&self, peer: &P, value: &[u8], now: u64) -> bool {
+        // The value changes each 65 seconds. The value before it is also valid.
+        let period = now >> 16;
+        let valid = |period| same_secret(value, &echo_value(&self.secret, peer, period));
+        valid(period) || period > 0 && valid(period - 1)
     }
 
     /// 4.01 with a value that only the owner of the address can repeat.

@@ -23,8 +23,8 @@ current table with all five.
 - **A different answer is not a security fault.** Most differences are a library that accepts a damaged packet, which can be
   a decision: be liberal in what you accept. Nobody reported a harm from these.
 - **For the random packets, nobody decides who is right.** The number shows only how often two libraries disagree.
-- This compares parsers. It says nothing about speed, features or age. libcoap and aiocoap support things that we do
-  not have, such as a forwarding proxy, and many people use them in production.
+- This compares parsers. It says nothing about speed, features or age. The others support things that we do not
+  have. libcoap, for example, has DTLS inside the library, and many people use it in production.
 
 ## The differences
 

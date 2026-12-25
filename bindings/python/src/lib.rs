@@ -55,6 +55,7 @@ fn policy(http: bool, recognize: Vec<u16>) -> Policy {
     Policy {
         recognize,
         block_szx: (!http).then_some(6),
+        ..Policy::default()
     }
 }
 

@@ -104,7 +104,8 @@ fuzz_target!(|data: &[u8]| {
         assert!(number < sequence.received);
         assert!(accepted.insert(number), "a message ran two times");
         assert!(
-            inner.path().iter().all(|p| p != "outside") || m.payload.windows(7).any(|w| w == b"outside"),
+            inner.path().iter().all(|p| p != "outside")
+                || m.payload.windows(7).any(|w| w == b"outside"),
             "an option from outside got in"
         );
         // Two answers, for example a response and a notification.
