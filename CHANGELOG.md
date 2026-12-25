@@ -24,6 +24,7 @@ No version is on crates.io, npm or PyPI yet.
 - Servers send only small answers until a client proves its address. `verify_addresses` changes that.
 
 ### Security
+- `aes` 0.9, `ccm` 0.6, `hkdf` 0.13 and `sha2` 0.11: the generation that fits `p256` 0.14.
 - `p256` 0.14 instead of 0.13, because of
   [RUSTSEC-2026-0387](https://rustsec.org/advisories/RUSTSEC-2026-0387): operations that should always take the same time
   could depend on secret values. EDHOC and Group OSCORE use this crate.
