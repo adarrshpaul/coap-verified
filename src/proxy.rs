@@ -127,9 +127,13 @@ impl Default for Settings {
 
 /// What your program must do next. `P` is the address of a client, and `T` of a server.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[expect(
-    clippy::large_enum_variant,
-    reason = "an action lives only for a moment"
+// With 32-bit pointers, the variants are small enough, and an unused `expect` is an error.
+#[cfg_attr(
+    target_pointer_width = "64",
+    expect(
+        clippy::large_enum_variant,
+        reason = "an action lives only for a moment"
+    )
 )]
 pub enum Action<P, T> {
     /// Send this datagram to a client.
