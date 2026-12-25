@@ -39,7 +39,8 @@
 | Floods, limits, bad uploads, expiry | [`network_scenarios`](../tests/network_scenarios.rs), [`server_rules`](../tests/server_rules.rs) |
 | The independent aiocoap client against seven server setups | [`tests/interop`](../tests/interop) |
 | The independent libcoap client with DTLS: wrong keys, false certificates, removed devices, loss, floods, shutdown | [`secure.py`](../tests/interop/secure.py) |
-| DTLS attacks: false addresses, replay, damaged records, handshake floods | [`dtls.rs`](../gateway/src/dtls.rs) |
+| DTLS attacks: false addresses, replay, damaged records, handshake floods | gateway: [`dtls.rs`](../gateway/src/dtls.rs), library: [`dtls`](../tests/dtls.rs) |
+| DTLS of the library with libcoap, as client and as server | [`dtls.py`](../tests/interop/dtls.py) |
 | Cloud modules with mock APIs, and each function package as its platform calls it | [`deploy`](../deploy) |
 | Exact limits and rare paths that mutation testing showed were unguarded, and a recount of all memory counters after each random step | [`precise_rules`](../tests/precise_rules.rs), [`endpoint_audit`](../src/endpoint_audit.rs) |
 | OSCORE test vectors of RFC 8613, replay, and every single-bit change of a message | [`oscore`](../tests/oscore.rs) |

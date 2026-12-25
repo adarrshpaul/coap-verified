@@ -20,10 +20,13 @@ oscore = ["alloc", "dep:aes", "dep:ccm", "dep:hkdf", "dep:sha2", "dep:zeroize"]
 edhoc = ["oscore", "dep:p256"]
 # Encryption for groups (RFC 10021).
 group = ["edhoc", "p256/ecdsa"]
+# DTLS 1.2 with shared keys (RFC 7252 section 9). Needs Rust 1.89.
+dtls = ["std", "dep:dimpl"]
 
 [dependencies]
 aes = { version = "0.9.1", default-features = false, features = ["zeroize"], optional = true }
 ccm = { version = "0.6", default-features = false, features = ["alloc"], optional = true }
+dimpl = { version = "0.10", default-features = false, features = ["rust-crypto"], optional = true }
 hkdf = { version = "0.13", default-features = false, optional = true }
 p256 = { version = "0.14", default-features = false, features = ["ecdh"], optional = true }
 sha2 = { version = "0.11", default-features = false, optional = true }
@@ -56,6 +59,10 @@ required-features = ["oscore"]
 [[example]]
 name = "renew"
 required-features = ["oscore"]
+
+[[example]]
+name = "dtls"
+required-features = ["dtls"]
 
 [[example]]
 name = "edhoc"

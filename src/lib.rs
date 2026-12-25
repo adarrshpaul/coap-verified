@@ -67,6 +67,8 @@ pub mod client;
 pub mod connection;
 #[cfg(feature = "alloc")]
 pub mod dns;
+#[cfg(feature = "dtls")]
+pub mod dtls;
 #[cfg(feature = "edhoc")]
 pub mod edhoc;
 #[cfg(feature = "alloc")]

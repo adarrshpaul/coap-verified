@@ -14,7 +14,7 @@ Checked on 2026-12-25 against the [RFC Editor index](https://www.rfc-editor.org/
 
 | RFC | Subject | Status | Notes |
 |---|---|---|---|
-| [7252](https://www.rfc-editor.org/rfc/rfc7252) | CoAP | Part | Client, server and forwarding proxy with a cache. DTLS is in the gateway. [The rules one by one](RFC7252-RULES.md), with the open ones. |
+| [7252](https://www.rfc-editor.org/rfc/rfc7252) | CoAP | Part | Client, server and forwarding proxy with a cache. DTLS 1.2 with shared keys is in `dtls` (Rust), tested with libcoap in both roles. Certificates are only in the gateway. [The rules one by one](RFC7252-RULES.md), with the open ones. |
 | [7641](https://www.rfc-editor.org/rfc/rfc7641) | Observe | Part | Client, server and proxy in all three languages. In cloud functions with OSCORE (`SecureApp`), if you have a way to the device, such as a WebSocket. Not through the gateway. |
 | [7959](https://www.rfc-editor.org/rfc/rfc7959) | Block-wise transfer | Yes | Uploads and downloads, client and server. |
 | [7967](https://www.rfc-editor.org/rfc/rfc7967) | No-Response | Yes | Server. A client can add the option, but still waits for its timeout. |

@@ -16,3 +16,4 @@
 - 2026-12-25T16:10+0530 (claude-code) Branch `claude/rfc-coverage`: proxy with cache, directory, access tokens, DNS over CoAP, new OSCORE keys after a restart, data formats. See `facts/fact-rfc-modules-20261225.md`. Its pull request is open.
 - 2026-12-25T16:55+0530 (claude-code) Demo live on Cloudflare Pages. First real cloud run of the Worker. New comparison page. See `facts/fact-first-cloud-run-20261225.md`.
 - 2026-12-25T18:00+0530 (claude-code) Branch `claude/modules-ts-python`: client and new modules in TypeScript and Python, tested with aiocoap and libcoap. Its pull request is open. See `facts/fact-language-modules-20261225.md`.
+- 2026-12-25T20:00+0530 (claude-code) PR 30 is merged. Branch `claude/dtls-in-library`: DTLS 1.2 with shared keys in Rust, tested with libcoap. Its pull request is open. See `facts/fact-dtls-in-library-20261225.md`.
