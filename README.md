@@ -7,9 +7,9 @@ CoAP is the small UDP cousin of HTTP that sensors, locks and meters speak. This 
 for TypeScript and Python. A TypeScript handler runs unchanged on a server, AWS Lambda, Google Cloud Run, Azure Functions
 and Cloudflare Workers. For microcontrollers, there is a Rust server that needs no heap.
 
-[![The demo: the same attack on two simulated doors. The one without encryption is open](docs/images/demo.png)](demo)
+[![The demo: the same attack on two simulated doors. The one without encryption is open](docs/images/demo.png)](https://coap-verified.pages.dev)
 
-The [demo](demo) puts you between two phones and two door locks. You attack both at the same moment, and only one of them
+The [**live demo**](https://coap-verified.pages.dev) ([source](demo)) puts you between two phones and two door locks. You attack both at the same moment, and only one of them
 uses encryption.
 
 ## Try it
@@ -60,7 +60,8 @@ our servers. Everything runs on GitHub, where you can read the logs.
 
 It is **not** formally verified as a whole. The proofs cover parsing of short messages, number encoding and the OSCORE
 replay window; [the evidence page](docs/EVIDENCE.md#what-the-proofs-cover) says exactly which inputs. No independent
-expert has reviewed the code, it hasn't run in a real cloud account, and we know of nobody who uses it in production.
+expert has reviewed the code, and we know of nobody who uses it in production. Of the clouds, only Cloudflare Workers has
+seen a [real run](docs/CLOUD.md#results), without direct UDP.
 Version 0.2 isn't on crates.io, npm or PyPI yet, so you build it from source.
 
 **We found and repaired many faults in our own code this way.** [All 35 entries](docs/EVIDENCE.md#what-the-judges-found)
@@ -135,7 +136,8 @@ in a real account, [please send the result](docs/CLOUD.md), good or bad.
 | Azure Functions | `app.azure` | `app.azure_function` | unit tests (TypeScript only) |
 | Google Cloud Run functions | `app.node` | `app.cloud_function` | unit tests with sample requests |
 
-Nothing in this table has run in a real cloud account yet. Complete examples:
+The table says how CI checks each one. In a real cloud account, only Workers has run, behind the gateway and over
+WebSockets: [results](docs/CLOUD.md#results). Complete examples:
 [TypeScript](examples/typescript), [Python](examples/python).
 
 ### UDP on Cloudflare Workers, without the gateway
