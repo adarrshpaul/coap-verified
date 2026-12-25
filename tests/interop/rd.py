@@ -16,6 +16,8 @@ import aiocoap.resource as resource
 from aiocoap import Code
 from aiocoap.resourcedirectory.client.register import Registerer
 
+from udp_only import udp_server
+
 OURS = str(pathlib.Path(__file__).resolve().parents[2] / "target/debug/examples/directory")
 checks = 0
 
@@ -64,7 +66,7 @@ async def main():
     site.add_resource([".well-known", "core"], resource.WKCResource(site.get_resources_as_linkheader))
     site.add_resource(["lamp"], Lamp())
     port, device_port = free_port(), free_port()
-    device = await aiocoap.Context.create_server_context(site, bind=("127.0.0.1", device_port))
+    device = await udp_server(site, device_port)
     # Here one socket is client and server, as in a real device.
     client = await aiocoap.Context.create_client_context()
 

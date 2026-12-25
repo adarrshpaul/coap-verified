@@ -21,6 +21,8 @@ from aiocoap.oscore_sitewrapper import OscoreSiteWrapper
 from cryptography.hazmat.primitives.asymmetric import ec
 import cbor2
 
+from udp_only import udp_server
+
 PROGRAM = pathlib.Path(__file__).resolve().parents[2] / "target/debug/examples/group"
 checks = 0
 
@@ -55,12 +57,9 @@ def group(n, key=None):
 
 
 def free_port():
-    # aiocoap opens other ports above this one, so stay away from 65535.
-    while True:
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-            s.bind(("127.0.0.1", 0))
-            if s.getsockname()[1] < 60000:
-                return s.getsockname()[1]
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
 
 
 async def ask(uri, context, code, payload=b""):
@@ -121,7 +120,7 @@ async def their_server():
     port = free_port()
     site, lamp = resource.Site(), Lamp()
     site.add_resource(["lamp"], lamp)
-    ctx = await aiocoap.Context.create_server_context(None, bind=("127.0.0.1", port))
+    ctx = await udp_server(None, port)
     ctx.serversite = OscoreSiteWrapper(site, ctx.server_credentials)
     ctx.server_credentials[":group"] = group(2)
     try:

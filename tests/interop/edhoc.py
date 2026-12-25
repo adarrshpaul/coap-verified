@@ -15,6 +15,8 @@ import aiocoap.resource as resource
 from aiocoap.edhoc import CoseKeyForEdhoc
 from aiocoap.oscore_sitewrapper import OscoreSiteWrapper
 
+from udp_only import udp_server
+
 PROGRAM = pathlib.Path(__file__).resolve().parents[2] / "target/debug/examples/edhoc"
 checks = 0
 
@@ -37,12 +39,9 @@ LOCK, PHONE, STRANGER = key(5, b"lock", "door 1"), key(6, b"phone", "Anna"), key
 
 
 def free_port():
-    # aiocoap opens other ports above this one, so stay away from 65535.
-    while True:
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-            s.bind(("127.0.0.1", 0))
-            if s.getsockname()[1] < 60000:
-                return s.getsockname()[1]
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
 
 
 def credentials(own, peer, **more):
@@ -116,7 +115,7 @@ async def their_server(known, expect):
     site = resource.Site()
     site.add_resource(["temperature"], Temperature())
     site.add_resource(["echo"], Echo())
-    ctx = await aiocoap.Context.create_server_context(None, bind=("127.0.0.1", port))
+    ctx = await udp_server(None, port)
     ctx.serversite = OscoreSiteWrapper(site, ctx.server_credentials)
     ctx.server_credentials.load_from_dict(
         {

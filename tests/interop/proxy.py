@@ -15,6 +15,8 @@ import aiocoap.resource as resource
 from aiocoap import Code
 from aiocoap.proxy.client import ProxyForwarder
 
+from udp_only import udp_server
+
 OURS = pathlib.Path(__file__).resolve().parents[2] / "target/debug/examples/proxy"
 LARGE = bytes(i * 7 % 251 for i in range(20_000))
 checks = 0
@@ -95,7 +97,7 @@ async def main():
     site.add_resource(["large"], large)
     site.add_resource(["clock"], clock)
     server_port = free_port()
-    server = await aiocoap.Context.create_server_context(site, bind=("127.0.0.1", server_port))
+    server = await udp_server(site, server_port)
     base = f"coap://127.0.0.1:{server_port}"
     proxy, port = await start("--allow-internal")
     strict, strict_port = await start()
