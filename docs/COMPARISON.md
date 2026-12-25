@@ -7,6 +7,9 @@ project. If a cell about your library is wrong, please open an issue.
 - **Part**: only some of it, or the project calls it experimental. The notes say what.
 - **–**: we found nothing in the documentation, and did not find it in the source. That is not proof that it is missing.
 
+This table is about the libraries. [RFC coverage](RFC-COVERAGE.md) is stricter: it also counts our gateway, cloud functions and
+each language, so a row can be **Yes** here and **Part** there.
+
 For our own column, **Yes** also needs a test. We did not test the features of the others, except where a note says it.
 
 | | coap-verified | libcoap | aiocoap | Californium | go-coap | coap-rs, coap-lite | Zephyr |
@@ -18,12 +21,12 @@ For our own column, **Yes** also needs a test. We did not test the features of t
 | **Transport** | | | | | | | |
 | Microcontrollers | Part ¹ | Yes | – | No | – | Part ² | Yes |
 | Block-wise (7959) | Yes | Yes | Yes | Yes | Yes | Yes | Yes |
-| Observe (7641) | Part | Yes | Part | Yes | Yes | Yes | Yes |
-| Q-Block (9177) | Part | Yes | – | – ³ | Part | – | – |
+| Observe (7641) | Yes ⁸ | Yes | Part | Yes | Yes | Yes | Yes |
+| Q-Block (9177) | Yes, in Rust ⁹ | Yes | – | – ³ | Part | – | – |
 | TCP (8323) | Part | Yes | Yes | Part | Yes | – | Part (client) |
 | WebSockets (8323) | Part (server) | Yes | Yes | – | – | – | – |
 | Extended tokens (8974) | Part | Yes | – | – | – | – | – |
-| Echo, Request-Tag (9175) | Part | Yes | Part | Part | Yes | – | Part |
+| Echo, Request-Tag (9175) | Yes ¹⁰ | Yes | Part | Part | Yes | – | Part |
 | Forwarding proxy | Yes | Yes | Yes | Yes | Part | – | – |
 | Proxy between HTTP and CoAP (8075) | Part (tables only) | – | – | Yes | – | – | – |
 | **Security** | | | | | | | |
@@ -52,6 +55,9 @@ For our own column, **Yes** also needs a test. We did not test the features of t
 5. An earlier draft of the RFC. We used it: our tests talk to it.
 6. Tested in the local runtime of Cloudflare, with sample events for the others, and with database emulators.
 7. Tested with three real gateway programs on one computer.
+8. Client, server and proxy, in all three languages. Not through our gateway.
+9. Client and server, tested with libcoap. Not in the TypeScript and Python packages, and not in our gateway.
+10. Client and server. In a cloud function, the gateway or the UDP server in front asks for the Echo value, not the function.
 
 ## Which one to use
 
