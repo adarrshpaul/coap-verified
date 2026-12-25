@@ -19,6 +19,36 @@ export default { fetch: app.fetch };   // Cloudflare Workers
 `SecureApp` adds OSCORE and commands that run at most one time. `coap-verified/workers-devices` keeps one Durable Object for
 each device and can push over WebSockets. `coap-verified/telemetry` sends measurements in batches.
 
+## Client
+
+```ts
+import { connect } from 'coap-verified/client';
+
+const lamp = await connect('coap://192.0.2.7');
+console.log((await lamp.get('/light')).text());
+for await (const { response } of lamp.observe('/light')) console.log(response.text());
+```
+
+It repeats lost messages and joins large bodies. `keys` or `login` encrypt each request. The client needs Node and UDP. There
+is no DTLS in it.
+
+## More modules
+
+| Import | For |
+|---|---|
+| `coap-verified/renew` | `RenewApp`: encryption without a store. Both sides make new keys after a restart |
+| `coap-verified/ace` | `TokenApp`: access tokens with rights and an end. Also makes tokens |
+| `coap-verified/directory` | `ResourceDirectory`: devices register, clients find them. `Registration` keeps a device in one |
+| `coap-verified/proxy` | `serveProxy`: a proxy with a cache |
+| `coap-verified/dns` | DNS over CoAP |
+| `coap-verified/senml`, `multipart`, `problem`, `cbor` | data formats |
+| `coap-verified/stateless` | the state of a request in its token |
+
+`RenewApp`, `TokenApp`, `ResourceDirectory` and the proxy keep their state in the memory of one process. Use them for a server,
+and `SecureApp` for cloud functions.
+
+## Cloud
+
 Lambda, Cloud Run and Azure Functions do not accept UDP. Put `coap-gateway` in front of them. Workers accept UDP in a
 beta, without encryption and with a state that ends with the flow. See the
 [repository README](https://github.com/adarrshpaul/coap-verified) for the full picture and the limits.

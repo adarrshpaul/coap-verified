@@ -5,7 +5,6 @@ Needs aiocoap with linkheader, coap-client (libcoap), and `cargo build --example
 
 import asyncio
 import contextlib
-import pathlib
 import shutil
 import socket
 import subprocess
@@ -16,9 +15,10 @@ import aiocoap.resource as resource
 from aiocoap import Code
 from aiocoap.resourcedirectory.client.register import Registerer
 
+from programs import ours
 from udp_only import udp_server
 
-OURS = str(pathlib.Path(__file__).resolve().parents[2] / "target/debug/examples/directory")
+OURS = ours("directory")
 checks = 0
 
 
@@ -89,8 +89,8 @@ async def main():
 
     rd = f"coap://127.0.0.1:{port}"
     base = f"coap://127.0.0.1:{device_port}"
-    async with program(OURS, f"127.0.0.1:{port}") as ours:
-        await asyncio.wait_for(ours.stdout.readline(), 10)
+    async with program(*OURS, f"127.0.0.1:{port}") as mine:
+        await asyncio.wait_for(mine.stdout.readline(), 10)
         request = client.request(aiocoap.Message(code=Code.GET, uri=rd + "/rd-lookup/res?rt=light", observe=0))
         first = await asyncio.wait_for(request.response, 10)
         check("a lookup without devices is an empty list", first.code == Code.CONTENT and first.payload == b"", first)
@@ -148,8 +148,8 @@ async def main():
         core = await get(rd + "/.well-known/core?rt=core.rd*")
         links = aiocoap.util.linkformat.parse(core.payload.decode()).links
         lookup = next(l.href for l in links if "core.rd-lookup-ep" in str(l))
-        async with program(OURS, "register", f"127.0.0.1:{port}", "ours", "</t>;rt=heat") as ours:
-            lines = [await asyncio.wait_for(ours.stdout.readline(), 10) for _ in range(2)]
+        async with program(*OURS, "register", f"127.0.0.1:{port}", "ours", "</t>;rt=heat") as mine:
+            lines = [await asyncio.wait_for(mine.stdout.readline(), 10) for _ in range(2)]
             check("our device registers with aiocoap", b"registered: true" in lines[1], lines)
             r = await get(rd + lookup)
             check("aiocoap lists our device", b'ep="ours"' in r.payload or b"ep=ours" in r.payload, r.payload)

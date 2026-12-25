@@ -19,11 +19,10 @@ from typing import Any, Awaitable, Callable, Dict, List, Optional, Protocol, Tup
 from urllib.parse import quote
 
 from . import _core
-from ._app import App, Option
+from ._app import App, RawResponse, Sender
 
 log = logging.getLogger("coap_verified")
 
-RawResponse = Tuple[int, List[Option], bytes]
 Record = Dict[str, Any]
 OSCORE, OBSERVE, BLOCK1, SIZE1 = 9, 6, 27, 60
 KEEP = 4
@@ -130,6 +129,8 @@ class SecureApp(App):
         is gone. Without it, nobody can observe.
     """
 
+    _encrypted = True
+
     def __init__(
         self,
         app: App,
@@ -155,6 +156,7 @@ class SecureApp(App):
         identity: Optional[str] = None,
         can_observe: bool = False,
         id: Optional[str] = None,
+        sender: Optional[Sender] = None,
     ) -> RawResponse:
         return await self.answer(raw)
 

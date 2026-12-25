@@ -230,6 +230,10 @@ The core has no dependencies (except with the features for encryption), no `unsa
 [proxy](examples/proxy.rs), [directory](examples/directory.rs), [DNS forwarder](examples/dns.rs),
 [door with access tokens](examples/ace.rs) and [device that forgets everything at a restart](examples/renew.rs).
 
+In TypeScript and Python there is also a client, and a proxy, a directory, access tokens, DNS over CoAP and the data formats:
+see the guide of the [TypeScript](bindings/typescript/README.md#client) and the [Python](bindings/python/README.md#client)
+package. TCP, Q-Block, EDHOC and groups are only in Rust.
+
 ## Security
 
 [**The security page**](docs/SECURITY.md) lists ten areas: which attacks fail, which ones worked until we fixed them,
@@ -239,15 +243,16 @@ the test for each, and what is still open. In short:
   the sender address can be false.
 - The DTLS code is OpenSSL. The part that connects it to many devices is ours. Nobody outside this
   project has reviewed it.
-- The gateway decrypts DTLS, so it is a trusted part of the system. OSCORE encrypts from end to end. The Rust
-  library has it, and TypeScript and Python have it for servers (`SecureApp`). In Rust, save the result of `oscore::Context::reserve` before you send: a sequence number that is used twice breaks the encryption.
+- The gateway decrypts DTLS, so it is a trusted part of the system. OSCORE encrypts from end to end. All
+  three languages have it, for clients and servers. In Rust, save the result of `oscore::Context::reserve` before you send: a sequence number that is used twice breaks the encryption.
 - `request.identity` is empty if the app has no token, because anyone could then send a false name.
 - Give the gateway and the function the same `COAP_TOKEN`. Without it, anyone can call the function.
 - With DTLS, a false sender address gets one answer that is smaller than its request. Without DTLS it gets at most
   about 136 bytes, until the client proves its address with an Echo option (RFC 9175). Clients without this option, such
   as aiocoap, still work, but with small blocks and without Observe. To change that, see `verify_addresses`
   (`COAP_VERIFY_ADDRESSES` in the gateway).
-- `serveUdp` and `serve_udp` have no encryption. They need `insecure` to listen on the network.
+- `serveUdp` and `serve_udp` need `insecure` to listen on the network, or an app that encrypts: `SecureApp`, `RenewApp` or
+  `TokenApp`. `serveProxy` and `serve_proxy` always need it.
 - Use `authorize` to decide which device may use which resource:
 
 ```ts

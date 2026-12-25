@@ -1,0 +1,437 @@
+"""The client, the directory, the proxy and access tokens over real UDP sockets on this computer."""
+
+import asyncio
+import re
+import time
+
+import pytest
+
+from coap_verified import App, ClientKeys, DeviceKeys, RequestError, Response, SecureApp, ace, connect, decode, dns, encode
+from coap_verified.directory import Registration, ResourceDirectory
+from coap_verified.proxy import serve_proxy
+from coap_verified.renew import RenewApp
+from coap_verified.stores import MemoryStore
+
+LARGE = bytes(i * 7 % 251 for i in range(20_000))
+SECRET = b"\1" * 16
+
+
+class Lamp:
+    def __init__(self):
+        self.value, self.calls, self.body = "off", 0, b""
+        self.app = App()
+
+        @self.app.get("/lamp", obs=True, rt="light")
+        async def get(_):
+            self.calls += 1
+            return self.value
+
+        @self.app.put("/lamp")
+        async def put(r):
+            self.value = r.text()
+
+        self.app.get("/who")(lambda r: r.identity or "nobody")
+        self.app.get("/large")(lambda _: LARGE)
+
+        @self.app.put("/large")
+        async def body(r):
+            self.body = r.payload
+
+
+def scenario(test):
+    """Runs an async test. ``use`` closes each thing at the end, also if the test fails."""
+
+    def run():
+        async def main():
+            things = []
+
+            def use(thing):
+                things.append(thing)
+                return thing
+
+            try:
+                await asyncio.wait_for(test(use), 20)
+            finally:
+                for thing in reversed(things):
+                    thing.close()
+
+        asyncio.run(main())
+
+    run.__name__ = test.__name__
+    return run
+
+
+async def until(values, want):
+    async def look():
+        async for n in values:
+            if n.response.text() == want:
+                return n
+        raise AssertionError(f"the end came before {want!r}")
+
+    return await asyncio.wait_for(look(), 5)
+
+
+async def fails(work, reason):
+    with pytest.raises(RequestError) as e:
+        await asyncio.wait_for(work, 6)
+    assert e.value.reason == reason
+
+
+@scenario
+async def test_client(use):
+    lamp = Lamp()
+    server = use(await lamp.app.serve_udp(port=0))
+    uri = f"coap://127.0.0.1:{server.port}"
+    client = use(await connect(uri))
+    r = await client.get("/lamp")
+    assert (r.code, r.text(), r.content_format) == ("2.05", "off", 0)
+    assert (await client.get("/none")).code == "4.04"
+    assert (await client.get("/large")).payload == LARGE
+    assert (await client.put("/large", LARGE)).code == "2.04"
+    assert lamp.body == LARGE
+    many = await asyncio.gather(*(client.get("/lamp") for _ in range(50)))
+    assert all(r.code == "2.05" for r in many)
+
+    values = client.observe("/lamp")
+    await until(values, "off")
+    lamp.value = "on"
+    await server.notify("/lamp")
+    await until(values, "on")
+    await values.aclose()
+    with pytest.raises(ValueError):
+        await client.get("no-slash")
+    with pytest.raises(ValueError):
+        await connect("coaps://127.0.0.1")
+    open_ = asyncio.ensure_future(client.get("/lamp"))
+    await asyncio.sleep(0)
+    client.close()
+    await fails(open_, "closed")
+
+
+@scenario
+async def test_a_datagram_from_another_address_is_not_an_answer(use):
+    loop = asyncio.get_running_loop()
+    got = loop.create_future()
+
+    class Quiet(asyncio.DatagramProtocol):
+        def datagram_received(self, data, addr):
+            if not got.done():
+                got.set_result((data, addr))
+
+    quiet, _ = await loop.create_datagram_endpoint(Quiet, local_addr=("127.0.0.1", 0))
+    other, _ = await loop.create_datagram_endpoint(asyncio.DatagramProtocol, local_addr=("127.0.0.1", 0))
+    use(quiet), use(other)
+    client = use(await connect(f"coap://127.0.0.1:{quiet.get_extra_info('sockname')[1]}"))
+    work = asyncio.ensure_future(client.get("/x"))
+    data, addr = await got
+    _, _, mid, token, _, _ = decode(data)
+    other.sendto(encode(2, 0x45, mid, token, [], b"false"), addr)
+    with pytest.raises(asyncio.TimeoutError):
+        await asyncio.wait_for(work, 0.4)
+    assert not client._listeners, "a cancelled request leaves nothing"
+
+
+class Numbers:
+    def __init__(self):
+        self.kept, self.saves = 0, []
+
+    def load(self):
+        return self.kept
+
+    async def save(self, n):
+        await asyncio.sleep(0.02)
+        self.kept = n
+        self.saves.append(n)
+
+
+@scenario
+async def test_secure_app_and_a_client_that_keeps_its_numbers(use):
+    lamp = Lamp()
+    find = lambda kid, _: DeviceKeys("client-1", SECRET) if kid == b"c1" else None
+    server = use(await SecureApp(lamp.app, keys=find, store=MemoryStore()).serve_udp(port=0))
+    uri = f"coap://127.0.0.1:{server.port}"
+    numbers = Numbers()
+    keys = ClientKeys(SECRET, b"c1", numbers)
+    assert "\\x01" not in repr(keys)
+    first = use(await connect(uri, keys=keys))
+    # The first request stops while the number is on its way to the memory.
+    early = asyncio.ensure_future(first.get("/who"))
+    await asyncio.sleep(0.005)
+    early.cancel()
+    assert (await first.get("/who")).text() == "client-1"
+    await asyncio.gather(*(first.get("/lamp") for _ in range(5)))
+    assert numbers.saves == [100]
+    # The program starts again: it must not use a number two times.
+    second = use(await connect(uri, keys=keys))
+    assert (await second.get("/who")).code == "2.05"
+    assert numbers.saves == [100, 200]
+
+    wrong = use(await connect(uri, keys=ClientKeys(b"\2" * 16, b"c1", Numbers())))
+    await fails(wrong.get("/who"), "unprotected")
+    plain = use(await connect(uri))
+    assert (await plain.get("/who")).code == "4.01"
+
+
+@scenario
+async def test_renew_app(use):
+    lamp = Lamp()
+    device = [DeviceKeys("client-1", SECRET)]
+    make = lambda: RenewApp(lamp.app, keys=lambda kid: device[0] if kid == b"\1" else None)
+    renew = make()
+    server = await renew.serve_udp(port=0)
+    port = server.port
+    keys = ClientKeys(SECRET, b"\1", "renew")
+    client = use(await connect(f"coap://127.0.0.1:{port}", keys=keys))
+    assert (await client.get("/who")).text() == "client-1"
+    again = use(await connect(f"coap://127.0.0.1:{port}", keys=keys))
+    assert (await again.get("/who")).code == "2.05"
+    server.close()
+    await asyncio.sleep(0.01)
+    renew = make()
+    server = use(await renew.serve_udp(port=port))
+    assert (await client.get("/who")).code == "2.05", "the server started again"
+    assert (await client.put("/large", LARGE)).code == "2.04"
+    assert lamp.body == LARGE
+    assert (await client.get("/large")).payload == LARGE
+
+    values = client.observe("/lamp")
+    await until(values, "off")
+    lamp.value = "on"
+    await server.notify("/lamp")
+    await until(values, "on")
+    device[0] = None
+    await renew.forget(b"\1")
+    await fails(until(values, "x"), "unprotected")
+    await fails(client.get("/who"), "unprotected")
+
+
+@scenario
+async def test_access_tokens(use):
+    lamp = Lamp()
+    device_key = b"\x09" * 16
+    app = ace.TokenApp(
+        lamp.app, key=device_key, audience="lamp-7", public={"/who": ["GET"]}, token_address="coaps://as.example/token"
+    )
+    server = use(await app.serve_udp(port=0))
+    uri = f"coap://127.0.0.1:{server.port}"
+    now = int(time.time())
+    key = ace.TokenSecret(b"k1", b"\3" * 16)
+    claims = ace.Claims({"/lamp": ["GET"]}, now + 60, "lamp-7", key)
+    token = ace.issue_token(device_key, claims)
+    assert ace.read_token(device_key, token) == claims
+    with pytest.raises(ValueError, match="not a valid token"):
+        ace.read_token(b"\x08" * 16, token)
+
+    client = use(await connect(uri))
+    assert (await client.get("/lamp")).code == "4.01"
+    await client.login(ace.grant_token(token, seconds=60, key=key).payload)
+    assert (await client.get("/lamp")).text() == "off"
+    assert re.match(r"login-\d+$", (await client.get("/who")).text())
+    assert (await client.put("/lamp", "on")).code == "4.05"
+    assert (await client.get("/large")).code == "4.03"
+    more = ace.Claims({"/lamp": ["GET", "PUT"]}, now + 60, "lamp-7", known=key.id)
+    await client.update(ace.issue_token(device_key, more))
+    assert (await client.put("/lamp", "on")).code == "2.04"
+
+    values = client.observe("/lamp")
+    await until(values, "on")
+    lamp.value = "dim"
+    await server.notify("/lamp")
+    await until(values, "dim")
+
+    other = use(await connect(uri))
+    short = ace.TokenSecret(b"k2", b"\4" * 16)
+    last = ace.issue_token(device_key, ace.Claims({"/lamp": ["GET"]}, now + 2, "lamp-7", short))
+    await other.login(ace.grant_token(last, key=short).payload)
+    ends = other.observe("/lamp")
+    await until(ends, "dim")
+    # The end of the token ends the observation.
+    await fails(until(ends, "x"), "unprotected")
+    assert (await client.get("/lamp")).code == "2.05"
+
+    third = use(await connect(uri))
+    key3 = ace.TokenSecret(b"k3", b"\5" * 16)
+    token3 = ace.issue_token(device_key, ace.Claims({"/lamp": ["GET"]}, now + 60, "lamp-7", key3))
+    grant3 = ace.grant_token(token3, key=key3).payload
+    await third.login(grant3)
+    watched = third.observe("/lamp")
+    await until(watched, "dim")
+    await app.revoke(ace.read_revoked(ace.write_revoked([ace.token_hash(token3)])))
+    await fails(until(watched, "x"), "unprotected")
+    await fails(use(await connect(uri)).login(grant3), "rejected")
+
+    for bad in [("door", now + 60), ("lamp-7", now - 1)]:
+        grant = ace.grant_token(ace.issue_token(device_key, ace.Claims({}, bad[1], bad[0], key)), key=key)
+        await fails(use(await connect(uri)).login(grant.payload), "rejected")
+
+
+def test_messages_with_an_authorization_server():
+    request = ace.TokenRequest("lamp-7", {"/lamp": ["GET", "PUT"], "/door": ["GET"]})
+    read = ace.read_token_request(ace.write_token_request(request))
+    assert read.audience == "lamp-7"
+    assert ace.common_rights(read.rights, {"/lamp": ["GET"], "/x": ["GET"]}) == {"/lamp": ["GET"]}
+    assert ace.refuse_token("invalid_scope").code == "4.00"
+    with pytest.raises(ValueError):
+        ace.refuse_token("nonsense")
+
+
+@scenario
+async def test_directory(use):
+    directory = ResourceDirectory(fresh=False)
+    server = use(await directory.serve_udp(port=0))
+    uri = f"coap://127.0.0.1:{server.port}"
+    device, viewer = use(await connect(uri)), use(await connect(uri))
+    links = viewer.observe("/rd-lookup/res?rt=light")
+    await until(links, "")
+    entry = use(Registration(device, "lamp1", '</light>;rt="light"', lifetime=60, parameters=["base=coap://192.0.2.1"]))
+    await entry.ready()
+    assert directory.size == 1
+    assert "<coap://192.0.2.1/light>" in (await links.__anext__()).response.text()
+    entry.set_links('</light>;rt="heat"')
+    await until(links, "")
+    assert "core.rd" in (await viewer.get("/.well-known/core")).text()
+    assert (await viewer.post("/.well-known/rd?ep=x")).code == "4.04", "closed by default"
+    short = await device.post("/rd?ep=short&lt=1&base=coap://192.0.2.2", '</s>;rt="light"', content_format=40)
+    assert short.code == "2.01"
+    assert (await links.__anext__()).response.payload
+    # The end of a registration reaches the observer.
+    await until(links, "")
+
+
+@scenario
+async def test_directory_behind_keys(use):
+    directory = ResourceDirectory()
+    find = lambda kid: DeviceKeys(f"device-{kid[0]}", kid * 16)
+    server = use(await RenewApp(directory, keys=find).serve_udp(port=0))
+    uri = f"coap://127.0.0.1:{server.port}"
+    one, two = [use(await connect(uri, keys=ClientKeys(n * 16, n, "renew"))) for n in (b"\1", b"\2")]
+    lookup = two.observe("/rd-lookup/ep")
+    await until(lookup, "")
+    await use(Registration(one, "lamp1", "</a>", parameters=["base=coap://192.0.2.1"])).ready()
+    assert "lamp1" in (await asyncio.wait_for(lookup.__anext__(), 5)).response.text()
+    taken = await two.post("/rd?ep=lamp1&base=coap://192.0.2.9", "</b>", content_format=40)
+    assert taken.code.startswith("4.")
+
+
+@scenario
+async def test_simple_registration(use):
+    directory = ResourceDirectory(fresh=False, simple=True)
+    server = use(await directory.serve_udp(port=0))
+    app, loop = Lamp().app, asyncio.get_running_loop()
+    done = loop.create_future()
+
+    # A device has one socket for both roles, so here the request goes out by hand.
+    class Device(asyncio.DatagramProtocol):
+        def connection_made(self, transport):
+            self.transport = transport
+
+        def datagram_received(self, data, addr):
+            code = decode(data)[1]
+            if 0 < code < 32:
+                loop.create_task(self.answer(data, addr))
+            elif code:
+                done.set_result(code)
+
+        async def answer(self, data, addr):
+            self.transport.sendto(await app.handle(data), addr)
+
+    transport, _ = await loop.create_datagram_endpoint(Device, local_addr=("127.0.0.1", 0))
+    use(transport)
+    options = [(11, b".well-known"), (11, b"rd"), (15, b"ep=simple")]
+    transport.sendto(encode(0, 2, 1, b"t", options, b""), ("127.0.0.1", server.port))
+    assert await done == 0x44
+    viewer = use(await connect(f"coap://127.0.0.1:{server.port}"))
+    port = transport.get_extra_info("sockname")[1]
+    assert f"coap://127.0.0.1:{port}/lamp" in (await viewer.get("/rd-lookup/res?ep=simple&rt=light")).text()
+
+
+@scenario
+async def test_proxy(use):
+    lamp = Lamp()
+    server = use(await lamp.app.serve_udp(port=0))
+    origin = f"coap://127.0.0.1:{server.port}"
+    permit = lambda _, address, port: address == "127.0.0.1" and port == server.port
+    open_ = use(await serve_proxy(port=0, allow_internal=True, permit=permit))
+    strict = use(await serve_proxy(port=0))
+    a, b, c = [use(await connect(f"coap://127.0.0.1:{p.port}", proxy=True)) for p in (open_, open_, strict)]
+    assert (await a.get(f"{origin}/lamp")).text() == "off"
+    assert (await b.get(f"{origin}/lamp")).text() == "off"
+    assert lamp.calls == 1, "the second answer is from the cache"
+    assert (await a.get(f"{origin}/large")).payload == LARGE
+    assert (await a.put(f"{origin}/large", LARGE)).code == "2.04"
+    assert lamp.body == LARGE
+    assert (await a.put(f"{origin}/lamp", "on")).code == "2.04"
+    values = [x.observe(f"{origin}/lamp") for x in (a, b)]
+    await asyncio.gather(*(until(v, "on") for v in values))
+    lamp.value = "dim"
+    await server.notify("/lamp")
+    await asyncio.gather(*(until(v, "dim") for v in values))
+    assert (await c.get(f"{origin}/lamp")).code == "4.03"
+    assert (await c.get("coap://localhost/x")).code == "4.03", "also by name"
+    assert (await a.get("coap://127.0.0.1:9/x")).code == "4.03", "permit says no"
+    assert (await a.get("/x")).code == "4.04"
+    assert (await a.get("http://127.0.0.1/x")).code == "5.05"
+    with pytest.raises(ValueError, match="insecure"):
+        await serve_proxy("0.0.0.0", 0)
+
+
+@scenario
+async def test_reverse_proxy(use):
+    server = use(await Lamp().app.serve_udp(port=0))
+    reverse = lambda r: f"coap://127.0.0.1:{server.port}" if r.segments[0] == "lamp" else None
+    proxy = use(await serve_proxy(port=0, reverse=reverse))
+    client = use(await connect(f"coap://127.0.0.1:{proxy.port}"))
+    assert (await client.get("/lamp")).text() == "off"
+    assert (await client.get("/who")).code == "4.04"
+
+
+@scenario
+async def test_dns_server_over_udp_with_false_answers(use):
+    ids = set()
+
+    class Upstream(asyncio.DatagramProtocol):
+        def connection_made(self, transport):
+            self.transport = transport
+
+        def datagram_received(self, q, addr):
+            ids.add(q[:2])
+            record = bytes.fromhex("c00c001c00010000012c0010000102030405060708090a0b0c0d0e0f")
+            answer = q[:2] + b"\x81\x80" + q[4:6] + b"\0\1" + q[8:] + record
+            self.transport.sendto(bytes([answer[0] ^ 1]) + answer[1:-1] + b"\xff", addr)
+            self.transport.sendto(answer, addr)
+
+    upstream, _ = await asyncio.get_running_loop().create_datagram_endpoint(Upstream, local_addr=("127.0.0.1", 0))
+    use(upstream)
+    app = App()
+    app.route("FETCH", "/")(dns.handler(dns.udp_resolver("127.0.0.1", upstream.get_extra_info("sockname")[1], 1)))
+    server = use(await app.serve_udp(port=0))
+    client = use(await connect(f"coap://127.0.0.1:{server.port}"))
+    for name in ("example.org", "example.net"):
+        assert (await dns.ask(client, dns.query(name)))[-1] == 15
+    assert len(ids) == 2, "a new random ID each time"
+
+
+@scenario
+async def test_an_error_of_the_network_does_not_stop_the_client(use):
+    gone = await App().serve_udp(port=0)
+    port = gone.port
+    gone.close()
+    await asyncio.sleep(0.02)
+    client = use(await connect(f"coap://127.0.0.1:{port}"))
+    work = asyncio.ensure_future(client.get("/lamp"))
+    await asyncio.sleep(0.3)
+    use(await Lamp().app.serve_udp(port=port))
+    assert (await work).code == "2.05", "the repetition arrives"
+
+
+@scenario
+async def test_an_address_open_to_the_network_needs_encryption(use):
+    with pytest.raises(ValueError, match="insecure"):
+        await App().serve_udp("0.0.0.0", 0)
+    use(await RenewApp(App(), keys=lambda _: None).serve_udp("0.0.0.0", 0))
+
+
+def test_a_directory_in_a_function_says_that_it_cannot_work():
+    reply = asyncio.run(ResourceDirectory().handle(encode(0, 1, 1, b"", [(11, b"rd-lookup"), (11, b"ep")], b"")))
+    assert decode(reply)[1] == 0xA1
+    assert Response._of((0xA1, [], b"")).code == "5.01"

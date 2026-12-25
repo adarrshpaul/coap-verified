@@ -15,14 +15,14 @@ Checked on 2026-12-25 against the [RFC Editor index](https://www.rfc-editor.org/
 | RFC | Subject | Status | Notes |
 |---|---|---|---|
 | [7252](https://www.rfc-editor.org/rfc/rfc7252) | CoAP | Part | Client, server and forwarding proxy with a cache. DTLS is in the gateway. [The rules one by one](RFC7252-RULES.md), with the open ones. |
-| [7641](https://www.rfc-editor.org/rfc/rfc7641) | Observe | Part | Rust client, server and proxy; UDP servers in TypeScript and Python. In cloud functions with OSCORE (`SecureApp`), if you have a way to the device, such as a WebSocket. Not through the gateway. |
+| [7641](https://www.rfc-editor.org/rfc/rfc7641) | Observe | Part | Client, server and proxy in all three languages. In cloud functions with OSCORE (`SecureApp`), if you have a way to the device, such as a WebSocket. Not through the gateway. |
 | [7959](https://www.rfc-editor.org/rfc/rfc7959) | Block-wise transfer | Yes | Uploads and downloads, client and server. |
 | [7967](https://www.rfc-editor.org/rfc/rfc7967) | No-Response | Yes | Server. A client can add the option, but still waits for its timeout. |
 | [8132](https://www.rfc-editor.org/rfc/rfc8132) | FETCH, PATCH, iPATCH | Yes | Your handler applies the patch. |
 | [8323](https://www.rfc-editor.org/rfc/rfc8323) | TCP, TLS, WebSockets | Part | TCP client and server in Rust, tested with aiocoap and libcoap. For TLS you supply the stream, and we have not tested one. WebSocket: only the server, which also answers a request that arrives before the CSM message. |
 | [8516](https://www.rfc-editor.org/rfc/rfc8516) | 4.29 Too Many Requests | Yes | Until the time of the server is over, the client answers the same request by itself with the 4.29 and sends nothing. |
-| [8768](https://www.rfc-editor.org/rfc/rfc8768) | Hop-Limit | Yes | In `proxy`. |
-| [8974](https://www.rfc-editor.org/rfc/rfc8974) | Extended tokens | Part | Tokens of 0 to 65,804 bytes on all transports. `stateless` keeps the state of a request in its token, encrypted. **Missing:** `client` does not use it. You send those requests yourself. |
+| [8768](https://www.rfc-editor.org/rfc/rfc8768) | Hop-Limit | Yes | In `proxy`, in all three languages. |
+| [8974](https://www.rfc-editor.org/rfc/rfc8974) | Extended tokens | Part | Tokens of 0 to 65,804 bytes on all transports. `stateless` keeps the state of a request in its token, encrypted, in all three languages. **Missing:** `client` does not use it. You send those requests yourself. |
 | [9175](https://www.rfc-editor.org/rfc/rfc9175) | Echo, Request-Tag | Part | Echo and Request-Tag in client and server. A new token for each message. On by default in the UDP servers and the gateway. **Missing:** a cloud function never asks for an Echo value itself. The gateway or the UDP server in front does it. |
 | [9177](https://www.rfc-editor.org/rfc/rfc9177) | Q-Block | Part | Rust client and server, tested with libcoap. Not in TypeScript, Python or the gateway. |
 | [9876](https://www.rfc-editor.org/rfc/rfc9876) | Content-Format registry | Yes | A test compares our table with the IANA registry. |
@@ -34,19 +34,19 @@ Checked on 2026-12-25 against the [RFC Editor index](https://www.rfc-editor.org/
 |---|---|---|---|
 | [6690](https://www.rfc-editor.org/rfc/rfc6690) | Link Format | Yes | `link` reads, writes and filters lists in Rust. TypeScript and Python write `/.well-known/core`, without a filter. |
 | [8075](https://www.rfc-editor.org/rfc/rfc8075) | HTTP to CoAP mapping | Part | `http` translates status codes, methods and media types. It has no HTTP server and no address mapping. The gateway does not use it: it carries CoAP messages in HTTP. |
-| [8428](https://www.rfc-editor.org/rfc/rfc8428) | SenML | Part | `senml` reads and writes JSON and CBOR. No XML and no EXI. |
-| [8710](https://www.rfc-editor.org/rfc/rfc8710) | Multipart | Yes | `multipart` in Rust. |
-| [8790](https://www.rfc-editor.org/rfc/rfc8790) | FETCH and PATCH with SenML | Yes | `senml` in Rust, for JSON and CBOR. |
-| [9176](https://www.rfc-editor.org/rfc/rfc9176) | Resource Directory | Yes | `rd` in Rust: directory and device. Tested with aiocoap in both roles, and with libcoap for lookups. |
+| [8428](https://www.rfc-editor.org/rfc/rfc8428) | SenML | Part | `senml` reads and writes JSON and CBOR, in all three languages. No XML and no EXI. |
+| [8710](https://www.rfc-editor.org/rfc/rfc8710) | Multipart | Yes | `multipart`, in all three languages. |
+| [8790](https://www.rfc-editor.org/rfc/rfc8790) | FETCH and PATCH with SenML | Yes | `senml`, for JSON and CBOR, in all three languages. |
+| [9176](https://www.rfc-editor.org/rfc/rfc9176) | Resource Directory | Yes | Directory and device: `rd` in Rust, `directory` in TypeScript and Python. Each language is tested with aiocoap in both roles, and with libcoap for lookups. |
 | [9254](https://www.rfc-editor.org/rfc/rfc9254) | YANG in CBOR | Names only | |
-| [9290](https://www.rfc-editor.org/rfc/rfc9290) | Problem details | Yes | `problem` in Rust. |
-| [9953](https://www.rfc-editor.org/rfc/rfc9953) | DNS over CoAP | Part | `dns` in Rust: client and forwarder. aiocoap is the client in our test, and the DNS server is a small program of ours. **Missing:** discovery with SVCB records, and Observe. |
+| [9290](https://www.rfc-editor.org/rfc/rfc9290) | Problem details | Yes | `problem`, in all three languages. |
+| [9953](https://www.rfc-editor.org/rfc/rfc9953) | DNS over CoAP | Part | `dns`, client and forwarder, in all three languages. aiocoap is the client in our test, and the DNS server is a small program of ours. **Missing:** discovery with SVCB records, and Observe. |
 
 ## Security
 
 | RFC | Subject | Status | Notes |
 |---|---|---|---|
-| [8613](https://www.rfc-editor.org/rfc/rfc8613) | OSCORE | Part | Rust. Gives the same bytes as vectors 4 to 8 of Appendix C; works with aiocoap and libcoap. Uploads in blocks in TypeScript and Python (`SecureApp`). Safe after power loss (B.1). New keys after each restart (B.2) in `renew`, tested with libcoap in both roles. **Missing:** `Proxy-Uri`, other algorithms. No independent review. |
+| [8613](https://www.rfc-editor.org/rfc/rfc8613) | OSCORE | Part | Rust. Gives the same bytes as vectors 4 to 8 of Appendix C; works with aiocoap and libcoap. Uploads in blocks in TypeScript and Python (`SecureApp`). Safe after power loss (B.1). New keys after each restart (B.2) in `renew`, in all three languages, tested with libcoap in both roles. The clients in TypeScript and Python can encrypt too. **Missing:** `Proxy-Uri`, other algorithms. No independent review. |
 | [9146](https://www.rfc-editor.org/rfc/rfc9146) | DTLS Connection ID | Yes | In the gateway, DTLS 1.2, tested with Mbed TLS. |
 | [9528](https://www.rfc-editor.org/rfc/rfc9528) | EDHOC | Part | Rust. Method 3 with cipher suite 2 only. Gives the messages of the RFC 9529 example; works with lakers. No independent review. |
 | [9668](https://www.rfc-editor.org/rfc/rfc9668) | EDHOC with OSCORE | Part | The combined request (option 21), tested with aiocoap. |
@@ -57,7 +57,7 @@ Checked on 2026-12-25 against the [RFC Editor index](https://www.rfc-editor.org/
 
 | RFC | Subject | Status | Notes |
 |---|---|---|---|
-| [9200](https://www.rfc-editor.org/rfc/rfc9200) | Access tokens (ACE-OAuth) | Part | `ace` in Rust: authorization server, client and device. Tested with a Python authorization server and an aiocoap client. Tokens are encrypted with AES-CCM. **Missing:** introspection, `cnonce`, signed tokens, JSON. |
+| [9200](https://www.rfc-editor.org/rfc/rfc9200) | Access tokens (ACE-OAuth) | Part | `ace`: authorization server, client and device, in all three languages. The device is tested with an authorization server and a client that do not use our code. In TypeScript and Python, the logins are in the memory of one process, so not for cloud functions. Tokens are encrypted with AES-CCM. **Missing:** introspection, `cnonce`, signed tokens, JSON. |
 | [9201](https://www.rfc-editor.org/rfc/rfc9201) | OAuth parameters for ACE | Part | `cnf` in the answer of the authorization server. No `req_cnf` and no `rs_cnf`. |
 | [9203](https://www.rfc-editor.org/rfc/rfc9203) | OSCORE profile of ACE | Yes | In `ace`. New rights for an open login too. |
 | [9237](https://www.rfc-editor.org/rfc/rfc9237) | Format for rights (AIF) | Yes | In `ace`, for REST methods and for resources that a client creates. |
@@ -93,8 +93,8 @@ registries and identifiers.
 
 ## Order of work
 
-1. The new Rust parts in the TypeScript and Python packages, and a client for both.
-2. Observe, TCP and `proxy` in the gateway.
+1. Observe, TCP and `proxy` in the gateway.
+2. TCP, Q-Block, EDHOC and groups in the TypeScript and Python packages.
 3. More EDHOC methods. Keys for groups when the profile for Group OSCORE is an RFC.
 4. DTLS 1.3, then EST. SCHC if somebody needs it.
 

@@ -12,7 +12,9 @@ import subprocess
 import tempfile
 import time
 
-OURS = pathlib.Path(__file__).resolve().parents[2] / "target/debug/examples/renew"
+from programs import LANGUAGE, ours
+
+OURS = ours("renew")
 checks = 0
 
 
@@ -68,23 +70,25 @@ with tempfile.TemporaryDirectory() as tmp:
     tmp = pathlib.Path(tmp)
     at = f"127.0.0.1:{free_port()}"
     client = [tool("coap-client"), "-B", "5", "-E", conf(tmp, "", "01"), f"coap://{at}/time"]
-    with running(OURS, "serve", at):
+    with running(*OURS, "serve", at):
         out = run(*client)
         check("libcoap client, our server", "request 1" in out, out)
         out = run(*client)
         check("the libcoap client starts again", "request 2" in out, out)
-    with running(OURS, "serve", at):
+    with running(*OURS, "serve", at):
         out = run(*client)
         check("our server started again", "request 1" in out, out)
-        out = run(OURS, "get", at, "time", 2).splitlines()
-        check("our client, our server", len(out) == 2 and "after 2" in out[0] and "after 1" in out[1], out)
+        out = run(*OURS, "get", at, "time", 2).splitlines()
+        check("our client, our server", len(out) == 2 and all("request" in line for line in out), out)
+        if LANGUAGE == "rust":
+            check("one more exchange for the first request only", "after 2" in out[0] and "after 1" in out[1], out)
 
     port = free_port()
     at = f"127.0.0.1:{port}"
     server = [tool("coap-server"), "-A", "127.0.0.1", "-p", port, "-E", conf(tmp, "01", "")]
     with running(*server):
-        out = run(OURS, "get", at, "time", 3)
+        out = run(*OURS, "get", at, "time", 3)
         check("our client, libcoap server", out.count("2.05") == 3, out)
-        out = run(OURS, "get", at, "time")
+        out = run(*OURS, "get", at, "time")
         check("our client starts again", "2.05" in out, out)
 print(f"{checks} checks passed")

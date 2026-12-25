@@ -12,13 +12,15 @@ import secrets
 import time
 from dataclasses import dataclass, field
 from enum import IntEnum
-from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Awaitable, Callable, Dict, List, NamedTuple, Optional, Protocol, Sequence, Set, Tuple, Union
 
 from . import _core
+from ._values import ContentError
 
 log = logging.getLogger("coap_verified")
 
 Option = Tuple[int, bytes]
+RawResponse = Tuple[int, List[Option], bytes]
 METHODS = {1: "GET", 2: "POST", 3: "PUT", 4: "DELETE", 5: "FETCH", 6: "PATCH", 7: "IPATCH"}
 OBSERVE = 6
 CONTENT_FORMAT = 12
@@ -36,6 +38,31 @@ class ContentFormat(IntEnum):
     CBOR = 60
     SENML_JSON = 110
     SENML_CBOR = 112
+
+
+class Sender(NamedTuple):
+    """Where a request came from. An IPv6 host can have a scope: ``fe80::1%4``."""
+
+    host: str
+    port: int
+    token: bytes
+
+
+@dataclass(frozen=True)
+class Observed:
+    """An open observation."""
+
+    raw: _core.RawRequest
+    sender: Sender
+    identity: Optional[str] = None
+    id: int = 0
+
+
+class Host(Protocol):
+    """What a server can do for an app that sends notifications by itself."""
+
+    def observers(self) -> List[Observed]: ...
+    def send(self, to: Observed, response: RawResponse) -> None: ...
 
 
 def _uint(value: int) -> bytes:
@@ -89,7 +116,23 @@ class Response:
     content_format: Optional[int] = None
     options: Sequence[Option] = ()
 
-    def _raw(self) -> Tuple[int, List[Option], bytes]:
+    def option(self, number: int) -> Optional[bytes]:
+        return next((v for n, v in self.options if n == number), None)
+
+    def text(self) -> str:
+        return self.payload.decode()
+
+    def json(self) -> Any:
+        return json.loads(self.payload)
+
+    @classmethod
+    def _of(cls, raw: RawResponse) -> Response:
+        code, options, payload = raw
+        found = next((int.from_bytes(v, "big") for n, v in options if n == CONTENT_FORMAT), None)
+        rest = [(n, v) for n, v in options if n != CONTENT_FORMAT]
+        return cls(payload, f"{code >> 5}.{code & 31:02}", found, rest)
+
+    def _raw(self) -> RawResponse:
         options = [(int(n), bytes(v)) for n, v in self.options]
         if any(not 0 <= n <= 65535 for n, _ in options):
             raise ValueError("an option number must be 0 to 65535")
@@ -159,6 +202,8 @@ class App:
         (If-Match) and 5 (If-None-Match). Requests with other critical options get 4.02.
     """
 
+    _encrypted = False
+
     def __init__(
         self,
         *,
@@ -174,6 +219,7 @@ class App:
         self._authorize = authorize
         self._discovery = discovery
         self._routes: List[_Route] = []
+        self._hosts: Set[Host] = set()
 
     # Routes
 
@@ -226,7 +272,8 @@ class App:
         identity: Optional[str] = None,
         can_observe: bool = False,
         id: Optional[str] = None,
-    ) -> Tuple[int, List[Option], bytes]:
+        sender: Optional[Sender] = None,
+    ) -> RawResponse:
         detail, path, query, options, payload = raw
         method = METHODS[detail]
         segments = tuple(path)
@@ -265,12 +312,25 @@ class App:
                     # The core writes the number, and drops the option if nobody asked for it.
                     out.append((OBSERVE, b""))
                 return code, out, body
+            except ContentError as e:
+                return Response(str(e).encode(), e.code)._raw()
             except Exception:
                 log.exception("handler for %s %s failed", method, request.path)
                 return Response(code="5.00")._raw()
         if self._discovery and segments == (".well-known", "core") and not found:
             return (self._links() if method == "GET" else Response(code="4.05"))._raw()
         return Response(code="4.05" if found else "4.04")._raw()
+
+    def _attach(self, host: Host) -> Callable[[], None]:
+        """A server starts to use this app. Returns the function that ends it."""
+        self._hosts.add(host)
+        return lambda: self._hosts.discard(host)
+
+    async def _changed(self, to: Observed, path: List[str]) -> Optional[RawResponse]:
+        """The new state for an observer, if it observes ``path``."""
+        if to.raw[1] != path:
+            return None
+        return await self._dispatch(to.raw, to.identity, True, None, to.sender)
 
     # Transports
 
@@ -394,14 +454,14 @@ class App:
     ) -> "UdpServer":
         """Starts a UDP server on the running event loop. Call ``close()`` to stop it.
 
-        There is no encryption, so an address that other computers can reach needs
-        ``insecure=True``. Use coap-gateway for DTLS.
+        An address that other computers can reach needs encryption: an app such as ``SecureApp``,
+        ``TokenApp`` or ``RenewApp``, or coap-gateway for DTLS. Without it, use ``insecure=True``.
 
         A new client gets small blocks and cannot observe until it proves its address with an
         Echo option (RFC 9175). ``verify_addresses=False`` permits clients that do not have this
         option, such as aiocoap, but then a false sender address can direct data at a victim.
         """
-        if not insecure and not _is_loopback(host):
+        if not insecure and not self._encrypted and not _is_loopback(host):
             raise ValueError(f"{host} is open to the network without encryption: use insecure=True or coap-gateway")
         loop = asyncio.get_running_loop()
         _, server = await loop.create_datagram_endpoint(
@@ -428,6 +488,7 @@ class UdpServer(asyncio.DatagramProtocol):
         self._timer: Optional[asyncio.TimerHandle] = None
         self._tasks: set = set()
         self._transport: Any = None
+        self._leave = app._attach(self)
 
     @property
     def port(self) -> int:
@@ -435,6 +496,7 @@ class UdpServer(asyncio.DatagramProtocol):
 
     def close(self) -> None:
         """Stops the server. A handler can also call this, but then its client gets no answer."""
+        self._leave()
         if self._timer:
             self._timer.cancel()
         for task in self._tasks:
@@ -446,17 +508,17 @@ class UdpServer(asyncio.DatagramProtocol):
 
     def datagram_received(self, data: bytes, addr: Any) -> None:
         peer = _peer(addr)
-        kind, reply, raw, id = self._endpoint.receive(peer, data, _now())
+        kind, reply, raw, id, token = self._endpoint.receive(peer, data, _now())
         if raw is not None:
-            task = asyncio.get_running_loop().create_task(self._run(id, raw))
+            task = asyncio.get_running_loop().create_task(self._run(id, raw, Sender(*peer, token or b"")))
             self._tasks.add(task)
             task.add_done_callback(self._tasks.discard)
         elif reply is not None:
             self._transport.sendto(reply, addr)
         self._schedule()
 
-    async def _run(self, id: int, raw: _core.RawRequest) -> None:
-        code, options, payload = await self._app._dispatch(raw, can_observe=True)
+    async def _run(self, id: int, raw: _core.RawRequest, sender: Sender) -> None:
+        code, options, payload = await self._app._dispatch(raw, can_observe=True, sender=sender)
         sent = self._endpoint.complete(id, code, options, payload, _now())
         if sent:
             self._send(*sent)
@@ -466,12 +528,22 @@ class UdpServer(asyncio.DatagramProtocol):
         """Runs the handler again for each client that observes ``path``, and sends the new
         state. The route must have the attribute ``obs=True``."""
         wanted = [s for s in path.split("/") if s]
-        for id, raw in self._endpoint.observers():
-            if raw[1] == wanted:
-                code, options, payload = await self._app._dispatch(raw, can_observe=True)
-                sent = self._endpoint.notify(id, code, options, payload, _now())
-                if sent:
-                    self._send(*sent)
+        for to in self.observers():
+            r = await self._app._changed(to, wanted)
+            if r:
+                self.send(to, r)
+
+    def observers(self) -> List[Observed]:
+        open_ = self._endpoint.observers()
+        return [Observed(raw, Sender(*peer, token), id=id) for id, raw, peer, token in open_]
+
+    def send(self, to: Observed, response: RawResponse) -> None:
+        """Sends a notification. Does nothing if the observation is over."""
+        if self._transport.is_closing():
+            return
+        sent = self._endpoint.notify(to.id, *response, _now())
+        if sent:
+            self._send(*sent)
         self._schedule()
 
     def _send(self, peer: Tuple[str, int], data: bytes) -> None:

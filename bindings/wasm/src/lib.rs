@@ -1,5 +1,7 @@
 //! Small WebAssembly interface. The TypeScript package gives it a friendly shape.
 
+mod values;
+
 use coap_verified::endpoint::{Config, Endpoint, Event, ExchangeId, ObserverId};
 use coap_verified::oscore::{self, Context, State};
 use coap_verified::route::{routing_key, RouteKey};
@@ -233,8 +235,9 @@ impl UdpEndpoint {
 
     /// Returns the request of each open observation, with an `id` for `notify`.
     pub fn observers(&self) -> Array {
-        let requests = self.0.observers().map(|(id, _, r)| {
+        let requests = self.0.observers().map(|(id, peer, r)| {
             let o = request_to_js(r);
+            set(&o, "peer", peer.as_str());
             set(&o, "id", id.0 as f64);
             JsValue::from(o)
         });

@@ -5,7 +5,6 @@ Needs aiocoap, coap-client (libcoap), and `cargo build --example proxy`.
 
 import asyncio
 import contextlib
-import pathlib
 import shutil
 import socket
 import subprocess
@@ -15,9 +14,10 @@ import aiocoap.resource as resource
 from aiocoap import Code
 from aiocoap.proxy.client import ProxyForwarder
 
+from programs import ours
 from udp_only import udp_server
 
-OURS = pathlib.Path(__file__).resolve().parents[2] / "target/debug/examples/proxy"
+OURS = ours("proxy")
 LARGE = bytes(i * 7 % 251 for i in range(20_000))
 checks = 0
 
@@ -76,7 +76,7 @@ class Clock(resource.ObservableResource):
 async def start(*arguments):
     port = free_port()
     process = await asyncio.create_subprocess_exec(
-        str(OURS), f"127.0.0.1:{port}", *arguments, stdout=subprocess.PIPE
+        *OURS, f"127.0.0.1:{port}", *arguments, stdout=subprocess.PIPE
     )
     await asyncio.wait_for(process.stdout.readline(), 10)
     return process, port

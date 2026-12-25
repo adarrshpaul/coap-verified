@@ -42,7 +42,7 @@ unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
 
 [workspace]
 exclude = ["fuzz"]
-members = ["demo", "gateway", "bindings/wasm", "bindings/python"]
+members = ["demo", "gateway", "bindings/shared", "bindings/wasm", "bindings/python"]
 default-members = ["."]
 
 [[example]]
