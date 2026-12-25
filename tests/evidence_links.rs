@@ -2,9 +2,10 @@
 
 use std::fs;
 
-const DOCS: [&str; 4] = [
+const DOCS: [&str; 5] = [
     include_str!("../docs/EVIDENCE.md"),
     include_str!("../docs/SECURITY.md"),
+    include_str!("../docs/KNOWN-FAULTS.md"),
     include_str!("../docs/RFC7252-RULES.md"),
     include_str!("../docs/CHECKLIST.md"),
 ];

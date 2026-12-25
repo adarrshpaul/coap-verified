@@ -6,7 +6,7 @@ it. "Fixed" means that the attack worked before 2026-12-24. The list of areas fo
 below), RFC 9175 and published faults of other CoAP libraries.
 
 The CVE numbers name published faults of other projects. Their reports taught us what to test; read each report for the
-versions that it affects and that repair it.
+versions that it affects and that repair it. [Eight of them, with links and versions](KNOWN-FAULTS.md).
 
 This page is not a certificate. **No independent expert has reviewed this library.**
 
@@ -20,7 +20,7 @@ This page is not a certificate. **No independent expert has reviewed this librar
 
 | Attack | Result | Evidence |
 |---|---|---|
-| Option numbers or lengths that overflow (as in CVE-2024-31031) | Holds | Kani proof `option_numbers_do_not_wrap`; fuzzing with libcoap as the reference |
+| Option numbers or lengths that overflow | Holds | Kani proof `option_numbers_do_not_wrap`; fuzzing with libcoap as the reference |
 | Reads past the end (as in CVE-2026-18416, CVE-2026-29013) | Holds | `forbid(unsafe_code)`, so Rust checks each access, also in release builds. Kani proof `datagram_parser`. `scripts/fuzz.sh` runs a second time without debug assertions |
 
 ## 2. One bad datagram that hurts others

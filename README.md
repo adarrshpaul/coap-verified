@@ -81,7 +81,8 @@ Published faults in CoAP software told us where to look. If you maintain a CoAP 
 | A restart makes the encryption use a number twice | Numbers are reserved in storage before use | [`simulation.rs`](tests/simulation.rs) |
 | Two servers run the same command | A claim in the shared store before the handler runs | [`cluster.rs`](tests/cluster.rs) |
 
-[The security page](docs/SECURITY.md) has the full list, including the attacks that **still work**.
+[Eight published faults](docs/KNOWN-FAULTS.md) has the sources, the versions that repair them, and which ones worked
+against us. [The security page](docs/SECURITY.md) has the full list, including the attacks that **still work**.
 
 ## How it fits together
 
