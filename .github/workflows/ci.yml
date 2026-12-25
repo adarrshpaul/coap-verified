@@ -108,7 +108,7 @@ jobs:
         run: npm ci && npm run build && npm test
       - name: Python
         run: |
-          pip install pytest uvicorn "aiocoap[ws,oscore]" ./bindings/python
+          pip install pytest uvicorn google-api-core "aiocoap[ws,oscore]" ./bindings/python
           pytest bindings/python/tests
       - name: aiocoap against every server
         if: ${{ !cancelled() }}

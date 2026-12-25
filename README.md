@@ -63,7 +63,7 @@ replay window; [the evidence page](docs/EVIDENCE.md#what-the-proofs-cover) says 
 expert has reviewed the code, it hasn't run in a real cloud account, and we know of nobody who uses it in production.
 Version 0.2 isn't on crates.io, npm or PyPI yet, so you build it from source.
 
-**We found and repaired many faults in our own code this way.** [All 34 entries](docs/EVIDENCE.md#what-the-judges-found)
+**We found and repaired many faults in our own code this way.** [All 35 entries](docs/EVIDENCE.md#what-the-judges-found)
 say what was wrong and what found it. Some were serious: a recorded "unlock" worked again after a power loss, and a flood
 of messages could make a command run twice.
 

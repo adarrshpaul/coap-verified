@@ -26,7 +26,7 @@ No version is on crates.io, npm or PyPI yet.
   [RUSTSEC-2026-0387](https://rustsec.org/advisories/RUSTSEC-2026-0387): operations that should always take the same time
   could depend on secret values. EDHOC and Group OSCORE use this crate.
 - Derived keys are erased from the heap after use.
-- 34 faults in our own code: [the list](docs/EVIDENCE.md#what-the-judges-found).
+- 35 faults in our own code: [the list](docs/EVIDENCE.md#what-the-judges-found).
 
 ## 0.1.0
 

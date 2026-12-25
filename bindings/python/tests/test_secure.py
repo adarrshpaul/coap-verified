@@ -5,11 +5,12 @@ import json
 import pathlib
 import subprocess
 import threading
+from types import SimpleNamespace
 
 import pytest
 
 from coap_verified import App, DeviceKeys, SecureApp, _core, decode, encode
-from coap_verified.stores import AzureTableStore, DynamoStore, MemoryStore
+from coap_verified.stores import AzureTableStore, DynamoStore, FirestoreStore, MemoryStore
 
 SECRET = bytes(range(1, 17))
 KID = b"door"
@@ -73,7 +74,57 @@ class FakeDynamo:
         self.rows[Item["id"]["S"]] = Item
 
 
-@pytest.mark.parametrize("make", [MemoryStore, lambda: DynamoStore(FakeDynamo(), "t")], ids=["memory", "dynamo"])
+class BusyFirestore:
+    """Refuses each second write as "aborted", as Firestore does if several clients write one document."""
+
+    def __init__(self):
+        self.rows, self.writes = {}, 0
+
+    def collection(self, name):
+        return _Doc(self, name)
+
+    def write_option(self, last_update_time):
+        return last_update_time
+
+
+class _Doc:
+    def __init__(self, db, name):
+        self.db, self.name = db, name
+
+    def document(self, key):
+        return _Doc(self.db, key)
+
+    def get(self):
+        data, time = self.db.rows.get(self.name, (None, None))
+        return SimpleNamespace(exists=data is not None, update_time=time, to_dict=lambda: data)
+
+    def _write(self, data, time, error):
+        self.db.writes += 1
+        if self.db.writes % 2:
+            raise exceptions().Aborted("Transaction lock timeout.")
+        if self.db.rows.get(self.name, (None, None))[1] != time:
+            raise error("refused")
+        self.db.rows[self.name] = (data, self.db.writes)
+
+    def create(self, data):
+        self._write(data, None, exceptions().AlreadyExists)
+
+    def update(self, data, option):
+        self._write(data, option, exceptions().FailedPrecondition)
+
+
+def exceptions():
+    return pytest.importorskip("google.api_core.exceptions")
+
+
+STORES = {
+    "memory": MemoryStore,
+    "dynamo": lambda: DynamoStore(FakeDynamo(), "t"),
+    "firestore": lambda: exceptions() and FirestoreStore(BusyFirestore(), "t"),
+}
+
+
+@pytest.mark.parametrize("make", STORES.values(), ids=STORES)
 def test_one_command_at_three_instances_runs_one_time(make):
     runs = []
 

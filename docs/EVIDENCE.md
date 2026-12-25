@@ -94,6 +94,7 @@ except where the table says something else. The faults in the cluster and the st
 | Fault | Found by |
 |---|---|
 | **A block of an old upload could enter the next upload** of the same device, in the new code for uploads across functions. An attacker had to hold the block back. Never released. | reading |
+| With Firestore, a command could get an error instead of its answer if several functions wrote at the same moment: the database says "aborted", and our stores did not try again. The command did not run two times. Never released. | the Firestore emulator in CI |
 
 The big-endian test also found a difference in `coap-lite` 0.13.3, which we use only for comparison: it reads large
 option numbers in the wrong byte order there. We skip that comparison on such processors.

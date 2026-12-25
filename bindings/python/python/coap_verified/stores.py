@@ -109,7 +109,7 @@ class FirestoreStore:
         return (doc.to_dict()["data"], doc.update_time) if doc.exists else None
 
     def save(self, key: str, data: str, version: Any) -> bool:
-        from google.api_core.exceptions import AlreadyExists, FailedPrecondition, NotFound
+        from google.api_core.exceptions import Aborted, AlreadyExists, FailedPrecondition, NotFound
 
         doc = self._collection.document(key)
         try:
@@ -118,5 +118,6 @@ class FirestoreStore:
             else:
                 doc.update({"data": data}, option=self._client.write_option(last_update_time=version))
             return True
-        except (AlreadyExists, FailedPrecondition, NotFound):
+        except (Aborted, AlreadyExists, FailedPrecondition, NotFound):
+            # Aborted: several clients wrote this document at the same time, and this write is not in it.
             return False
