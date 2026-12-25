@@ -32,8 +32,8 @@ Checked on 2026-12-24 against the [RFC Editor index](https://www.rfc-editor.org/
 
 | RFC | Subject | Status | Notes |
 |---|---|---|---|
-| [6690](https://www.rfc-editor.org/rfc/rfc6690) | Link Format | Part | TypeScript and Python write `/.well-known/core`. No parser and no filter. |
-| [8075](https://www.rfc-editor.org/rfc/rfc8075) | HTTP to CoAP mapping | No | The gateway carries CoAP messages in HTTP. It does not translate them. |
+| [6690](https://www.rfc-editor.org/rfc/rfc6690) | Link Format | Yes | `link` reads, writes and filters lists in Rust. TypeScript and Python write `/.well-known/core`, without a filter. |
+| [8075](https://www.rfc-editor.org/rfc/rfc8075) | HTTP to CoAP mapping | Part | `http` translates status codes, methods and media types. It has no HTTP server and no address mapping. The gateway does not use it: it carries CoAP messages in HTTP. |
 | [8710](https://www.rfc-editor.org/rfc/rfc8710) | Multipart | Names only | |
 | [8790](https://www.rfc-editor.org/rfc/rfc8790) | FETCH and PATCH with SenML | Names only | |
 | [9176](https://www.rfc-editor.org/rfc/rfc9176) | Resource Directory | No | |

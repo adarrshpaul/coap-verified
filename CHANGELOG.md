@@ -8,6 +8,7 @@ No version is on crates.io, npm or PyPI yet.
 - Several gateways that work as one, and stores that several functions share (`SecureApp`).
 - UDP on Cloudflare Workers, with one Durable Object for each device.
 - Q-Block, EDHOC, Group OSCORE, and a server that needs no heap.
+- `link` (RFC 6690) and `http` (RFC 8075).
 - Fuzzing against libcoap, Kani proofs, ETSI tests, simulations and weekly mutation testing.
 - Test packets for other CoAP libraries in `vectors`.
 
