@@ -12,7 +12,7 @@ import subprocess
 import tempfile
 import time
 
-from programs import ours
+from programs import ours, wait_for
 
 OURS = ours("dtls")
 KEY = "public test key!"
@@ -49,7 +49,10 @@ def free_ports():
 @contextlib.contextmanager
 def running(*command):
     p = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    time.sleep(1)
+    if list(command[: len(OURS)]) == OURS:
+        wait_for(int(command[len(OURS) + 1].rsplit(":", 1)[1]), p)
+    else:
+        time.sleep(1)
     try:
         yield p
     finally:

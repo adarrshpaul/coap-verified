@@ -9,9 +9,8 @@ import re
 import socket
 import subprocess
 import sys
-import time
 
-from programs import ours
+from programs import ours, wait_for
 
 KEY = b"public test key!".hex()
 SUITES = "TLS-PSK-WITH-AES-128-CCM-8", "TLS-ECDHE-PSK-WITH-CHACHA20-POLY1305-SHA256"
@@ -33,7 +32,7 @@ def check(name, ok, detail):
 
 
 try:
-    time.sleep(1)
+    wait_for(int(port), server)
     good = re.compile(r"2\.05 cid=1 small \d+")
     for suite in SUITES:
         for cid in "", "aa", "0102030405060708090a0b0c0d0e0f10":

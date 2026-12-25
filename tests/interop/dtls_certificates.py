@@ -15,7 +15,7 @@ import subprocess
 import tempfile
 import time
 
-from programs import LANGUAGE, ours
+from programs import LANGUAGE, ours, wait_for
 
 OURS = ours("dtls")
 TMP = pathlib.Path(tempfile.mkdtemp())
@@ -77,7 +77,10 @@ def running(*command):
     with open(TMP / "out", "wb") as out:
         p = subprocess.Popen([*map(str, command)], stdin=subprocess.PIPE, stdout=out, stderr=out)
     p.text = lambda: (TMP / "out").read_text(errors="replace")
-    time.sleep(0.7)
+    if list(command[: len(OURS)]) == OURS:
+        wait_for(int(command[len(OURS) + 1].rsplit(":", 1)[1]), p)
+    else:
+        time.sleep(0.7)
     try:
         yield p
     finally:

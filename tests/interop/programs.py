@@ -7,7 +7,9 @@
 import os
 import pathlib
 import shutil
+import socket
 import sys
+import time
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 LANGUAGE = os.environ.get("OURS", "rust")
@@ -23,3 +25,20 @@ def ours(name):
         # A different interpreter, if the package is not in the one that runs the test.
         return [os.environ.get("OURS_PYTHON", sys.executable), str(ROOT / "tests/interop/ours.py"), name]
     raise SystemExit(f"OURS must be rust, typescript or python, and not {LANGUAGE}")
+
+
+def wait_for(port, process, seconds=30):
+    """Returns when `process` listens on this UDP port. Before that, the system refuses datagrams."""
+    end = time.time() + seconds
+    while time.time() < end and process.poll() is None:
+        with socket.socket(type=socket.SOCK_DGRAM) as s:
+            s.settimeout(0.2)
+            s.connect(("127.0.0.1", port))
+            try:
+                s.send(b"?")
+                s.recv(1)
+            except socket.timeout:
+                return
+            except ConnectionRefusedError:
+                time.sleep(0.05)
+    raise SystemExit("our server did not start")
