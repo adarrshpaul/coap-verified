@@ -19,7 +19,7 @@ Checked on 2026-12-24 against the [RFC Editor index](https://www.rfc-editor.org/
 | [7959](https://www.rfc-editor.org/rfc/rfc7959) | Block-wise transfer | Yes | Uploads and downloads, client and server. |
 | [7967](https://www.rfc-editor.org/rfc/rfc7967) | No-Response | Yes | Server. A client can add the option, but still waits for its timeout. |
 | [8132](https://www.rfc-editor.org/rfc/rfc8132) | FETCH, PATCH, iPATCH | Yes | Your handler applies the patch. |
-| [8323](https://www.rfc-editor.org/rfc/rfc8323) | TCP, TLS, WebSockets | Part | WebSocket server, and framing for TCP. No TCP connections and no client. The WebSocket server also answers a request that arrives before the CSM message. |
+| [8323](https://www.rfc-editor.org/rfc/rfc8323) | TCP, TLS, WebSockets | Part | TCP client and server in Rust, tested with aiocoap and libcoap. For TLS you supply the stream, and we have not tested one. WebSocket: only the server, which also answers a request that arrives before the CSM message. |
 | [8516](https://www.rfc-editor.org/rfc/rfc8516) | 4.29 Too Many Requests | Names only | The client does not wait and try again. |
 | [8768](https://www.rfc-editor.org/rfc/rfc8768) | Hop-Limit | Part | `proxy` applies the rules to a request that you forward. The library has no proxy. |
 | [8974](https://www.rfc-editor.org/rfc/rfc8974) | Extended tokens | Part | Tokens of 0 to 65,804 bytes on all transports. No stateless client. |
@@ -32,8 +32,8 @@ Checked on 2026-12-24 against the [RFC Editor index](https://www.rfc-editor.org/
 
 | RFC | Subject | Status | Notes |
 |---|---|---|---|
-| [6690](https://www.rfc-editor.org/rfc/rfc6690) | Link Format | Part | TypeScript and Python write `/.well-known/core`. No parser and no filter. |
-| [8075](https://www.rfc-editor.org/rfc/rfc8075) | HTTP to CoAP mapping | No | The gateway carries CoAP messages in HTTP. It does not translate them. |
+| [6690](https://www.rfc-editor.org/rfc/rfc6690) | Link Format | Yes | `link` reads, writes and filters lists in Rust. TypeScript and Python write `/.well-known/core`, without a filter. |
+| [8075](https://www.rfc-editor.org/rfc/rfc8075) | HTTP to CoAP mapping | Part | `http` translates status codes, methods and media types. It has no HTTP server and no address mapping. The gateway does not use it: it carries CoAP messages in HTTP. |
 | [8710](https://www.rfc-editor.org/rfc/rfc8710) | Multipart | Names only | |
 | [8790](https://www.rfc-editor.org/rfc/rfc8790) | FETCH and PATCH with SenML | Names only | |
 | [9176](https://www.rfc-editor.org/rfc/rfc9176) | Resource Directory | No | |
@@ -72,6 +72,6 @@ registries and identifiers.
 1. OSCORE in the TypeScript and Python packages, and a client for both.
 2. Observe in the gateway.
 3. EDHOC and Group OSCORE in the TypeScript and Python packages, and key distribution for groups.
-4. CoAP over TCP, Resource Directory, DTLS 1.3.
+4. Resource Directory, DTLS 1.3, CoAP over TCP in the gateway.
 
 Internet drafts, such as publish-subscribe, wait until they are RFCs.

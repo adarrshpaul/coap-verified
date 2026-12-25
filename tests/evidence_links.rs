@@ -2,9 +2,10 @@
 
 use std::fs;
 
-const DOCS: [&str; 4] = [
+const DOCS: [&str; 5] = [
     include_str!("../docs/EVIDENCE.md"),
     include_str!("../docs/SECURITY.md"),
+    include_str!("../docs/KNOWN-FAULTS.md"),
     include_str!("../docs/RFC7252-RULES.md"),
     include_str!("../docs/CHECKLIST.md"),
 ];
@@ -12,7 +13,13 @@ const DOCS: [&str; 4] = [
 #[test]
 fn each_test_that_the_documents_name_exists() {
     let mut code = String::new();
-    for folder in ["tests", "src", "gateway/src", "tests/common"] {
+    for folder in [
+        "tests",
+        "src",
+        "gateway/src",
+        "tests/common",
+        "tests/cve_class_regressions",
+    ] {
         for file in fs::read_dir(folder).unwrap() {
             let path = file.unwrap().path();
             if path.extension().is_some_and(|e| e == "rs") {

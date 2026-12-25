@@ -1,0 +1,29 @@
+packet,parse,endpoint,fixed,source,what
+empty-datagram,error,silence,silence,"CVE-2026-107924 (Zephyr, repaired in 4.3.2 and 4.5.0)",No bytes at all
+header-cut,error,silence,silence,"CVE-2026-107924 (Zephyr, repaired in 4.3.2 and 4.5.0)",3 of the 4 header bytes
+token-length-15,error,Reset,Reset,"CVE-2026-107924 (Zephyr, repaired in 4.3.2 and 4.5.0)",Reserved token length
+token-cut,error,Reset,Reset,RFC 7252 section 3,"8 token bytes announced, 2 sent"
+marker-without-payload,error,Reset,Reset,RFC 7252 section 3,0xff is the last byte
+empty-message-with-token,error,Reset,Reset,RFC 7252 section 4.1,A ping must have 4 bytes
+option-sum-65536,error,Reset,Reset,RFC 7252 section 3.1,Option 65535 plus 1: a 16-bit sum becomes 0
+option-sum-large,error,Reset,Reset,RFC 7252 section 3.1,Three times the largest step
+option-longer-than-packet,error,Reset,Reset,RFC 7252 section 3,"65804 bytes announced, none sent"
+option-delta-15,error,Reset,Reset,RFC 7252 section 3.1,Reserved delta that is not the payload marker
+option-length-15,error,Reset,Reset,RFC 7252 section 3.1,Reserved length
+proxy-uri-long-host,ok,5.05,5.05,"CVE-2025-34468 (libcoap, repaired in 4.3.5a)",A host name of 300 bytes in Proxy-Uri
+uri-host-too-long,ok,4.02,4.02,"CVE-2025-34468 (libcoap, repaired in 4.3.5a)",Uri-Host permits 255 bytes
+resource-filter-cut,ok,4.04,4.04,"CVE-2026-18416 (Zephyr, repaired in 4.3.2 and 4.4.2)",The start of a resource path as a filter
+oscore-option-cut,ok,4.04,4.02,"CVE-2026-29013 (libcoap, repaired in 4.3.5b)","3 bytes of Partial IV announced, 1 sent"
+oscore-context-cut,ok,4.04,4.02,"CVE-2026-29013 (libcoap, repaired in 4.3.5b)","A key ID context of 64 bytes announced, none sent"
+oscore-context-cbor-cut,ok,4.04,4.02,"CVE-2026-29013 (libcoap, repaired in 4.3.5b)",The context is a CBOR string that is longer than the packet
+oscore-no-ciphertext,ok,4.04,4.02,"CVE-2026-29013 (libcoap, repaired in 4.3.5b)",An encrypted message without a payload
+block1-largest-number,ok,4.08,4.08,"CVE-2024-46304 (libcoap, 4.3.5-rc2 and earlier)",Block 1048575 without the blocks before it
+block1-size-7,ok,4.00,4.00,"CVE-2024-46304 (libcoap, 4.3.5-rc2 and earlier)",Reserved block size
+block1-short-block,ok,4.00,4.00,"CVE-2024-46304 (libcoap, 4.3.5-rc2 and earlier)","1024 bytes announced, 1 sent, more to come"
+block1-empty-block,ok,4.00,4.00,"CVE-2024-46304 (libcoap, 4.3.5-rc2 and earlier)",A first block without a payload
+block2-largest-number,ok,4.00,4.04,RFC 7959 section 2.4,The last possible block of a body of 3000 bytes
+observe-too-long,ok,2.05,2.05,RFC 7641 section 2,Observe has 3 bytes at most
+mixed-uploads-1,ok,2.31,2.31,draft-ietf-core-attacks-on-coap-07 section 2.5,First block of upload A
+mixed-uploads-2,ok,2.31,2.31,draft-ietf-core-attacks-on-coap-07 section 2.5,First block of upload B
+mixed-uploads-3,ok,4.08,4.08,draft-ietf-core-attacks-on-coap-07 section 2.5,Last block of upload A
+mixed-uploads-4,ok,4.08,4.08,draft-ietf-core-attacks-on-coap-07 section 2.5,Last block of upload B

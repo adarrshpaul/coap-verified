@@ -4,13 +4,13 @@
 [![Mutation testing](https://github.com/adarrshpaul/coap-verified/actions/workflows/mutation.yml/badge.svg)](https://github.com/adarrshpaul/coap-verified/actions/workflows/mutation.yml)
 
 CoAP is the small UDP cousin of HTTP that sensors, locks and meters speak. This is a Rust implementation with packages
-for TypeScript and Python, so you can write a handler once and run it on a microcontroller, a server, AWS Lambda, Google
-Cloud Run, Azure Functions or Cloudflare Workers.
+for TypeScript and Python. A TypeScript handler runs unchanged on a server, AWS Lambda, Google Cloud Run, Azure Functions
+and Cloudflare Workers. For microcontrollers, there is a Rust server that needs no heap.
 
-[![The demo: a recorded "unlock" is replayed against a simulated door lock](docs/images/demo.png)](demo)
+[![The demo: the same attack on two simulated doors. The one without encryption is open](docs/images/demo.png)](demo)
 
-The [demo](demo) puts you between a phone and a door lock. Record an "unlock", replay it, then switch on encryption and
-watch the same attack fail.
+The [demo](demo) puts you between two phones and two door locks. You attack both at the same moment, and only one of them
+uses encryption.
 
 ## Try it
 
@@ -81,7 +81,10 @@ Published faults in CoAP software told us where to look. If you maintain a CoAP 
 | A restart makes the encryption use a number twice | Numbers are reserved in storage before use | [`simulation.rs`](tests/simulation.rs) |
 | Two servers run the same command | A claim in the shared store before the handler runs | [`cluster.rs`](tests/cluster.rs) |
 
-[The security page](docs/SECURITY.md) has the full list, including the attacks that **still work**.
+[Eight published faults](docs/KNOWN-FAULTS.md) has the sources, the versions that repair them, and which ones worked
+against us. The packets are in [`cve_class_regressions`](tests/cve_class_regressions): run
+`cargo test --release --features oscore --test cve_class_regressions`. We also compare how
+[five CoAP libraries](docs/LIBRARIES.md) read the same packets. [The security page](docs/SECURITY.md) has the full list, including the attacks that **still work**.
 
 ## How it fits together
 
@@ -181,6 +184,8 @@ The core has no dependencies (except with the features for encryption), no `unsa
 | Layer | Needs | Contents |
 |---|---|---|
 | `CoapPacket`, `CoapEncoder`, `stream`, `BlockValue` | `core` only | zero-copy codec for UDP, TCP and WebSockets |
+| `link` | `core` only | lists of resources: read, write and filter them (RFC 6690) |
+| `http` | `core` only | status codes, methods and media types for a proxy between HTTP and CoAP (RFC 8075) |
 | `server` | `alloc` | stateless rules: critical options, Reset, Accept, Block2 |
 | `endpoint` | `alloc` | UDP server state: deduplication, separate responses, retransmission, Block1 and Block2, Observe, address check with Echo, memory limits |
 | `client` | `alloc` | client state: retransmission, Block1 and Block2, Observe, Echo |
@@ -225,8 +230,8 @@ App(token=token, authorize=lambda r: r.method == "GET" or r.identity == "admin")
 
 ## Which RFCs work
 
-[RFC coverage](docs/RFC-COVERAGE.md) lists each CoAP RFC with its status. The largest gaps are proxying, CoAP over TCP
-connections, DTLS 1.3 and key distribution for groups. If you need these today, look at
+[RFC coverage](docs/RFC-COVERAGE.md) lists each CoAP RFC with its status. The largest gaps are proxying, DTLS 1.3 and
+key distribution for groups. If you need these today, look at
 [aiocoap](https://github.com/chrysn/aiocoap), [libcoap](https://libcoap.net) and
 [coap-rs](https://github.com/Covertness/coap-rs).
 

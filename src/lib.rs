@@ -7,9 +7,12 @@
 //! | [`CoapPacket`], [`CoapEncoder`], [`stream`], [`BlockValue`] | `core` only | microcontrollers, custom stacks |
 //! | [`fixed`] | `core` only | a complete UDP server without a heap, for microcontrollers |
 //! | [`route`] | `core` only | load balancers: find the server that has the state of a device |
+//! | [`link`] | `core` only | lists of resources: read, write and filter them (RFC 6690) |
+//! | [`http`] | `core` only | proxies between HTTP and CoAP: status codes, methods, media types (RFC 8075) |
 //! | [`Message`], [`server`] | `alloc` | stateless handlers (HTTP functions, WebSockets) |
 //! | [`endpoint`] | `alloc` | UDP servers: deduplication, retransmission, block-wise bodies, Observe |
 //! | [`client`] | `alloc` | clients: retransmission, block-wise bodies, Observe |
+//! | [`connection`] | `alloc` | CoAP over TCP and TLS, client and server (RFC 8323) |
 //! | [`qblock`] | `alloc` | fast block-wise transfers for networks that lose packets (RFC 9177) |
 //! | [`proxy`] | `alloc` | loop protection for proxies (RFC 8768) |
 //! | `oscore` | feature `oscore` | end-to-end encryption (RFC 8613) |
@@ -45,6 +48,8 @@ pub mod content_format;
 pub mod error;
 pub mod fixed;
 mod hash;
+pub mod http;
+pub mod link;
 pub mod message;
 pub mod option;
 pub mod route;
@@ -52,6 +57,8 @@ pub mod stream;
 
 #[cfg(feature = "alloc")]
 pub mod client;
+#[cfg(feature = "alloc")]
+pub mod connection;
 #[cfg(feature = "edhoc")]
 pub mod edhoc;
 #[cfg(feature = "alloc")]

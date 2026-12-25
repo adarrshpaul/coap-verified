@@ -52,6 +52,8 @@ jobs:
           MODEL_RUNS: 20000
           SCENARIO_RUNS: 20000
           CLUSTER_RUNS: 2000
+      - name: Packets of published faults, as in a release
+        run: cargo test --release --features oscore --test cve_class_regressions
       - name: Heap under attack
         run: cargo test --release --test memory_limits -- --nocapture
       - name: Bare metal, no allocator
@@ -94,7 +96,7 @@ jobs:
           toolchain: stable
           components: clippy
           targets: wasm32-unknown-unknown
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -129,7 +131,7 @@ jobs:
         run: |
           cargo build --examples --features oscore
           python tests/interop/oscore.py
-      - name: EDHOC, Group OSCORE and Q-Block with aiocoap and libcoap
+      - name: EDHOC, Group OSCORE, Q-Block and TCP with aiocoap and libcoap
         if: ${{ !cancelled() }}
         run: |
           pip install "aiocoap[oscore]" lakers-python cbor2
@@ -143,6 +145,7 @@ jobs:
           cmake -S /tmp/libcoap -B /tmp/libcoap/build -DENABLE_DTLS=OFF -DENABLE_DOCS=OFF > /dev/null
           cmake --build /tmp/libcoap/build -j 4 > /dev/null
           PATH=/tmp/libcoap/build:$PATH python tests/interop/qblock.py
+          PATH=/tmp/libcoap/build:$PATH python tests/interop/tcp.py
       - name: DTLS connection IDs with Mbed TLS
         if: ${{ !cancelled() }}
         run: |
@@ -165,7 +168,11 @@ jobs:
           cargo clippy -p coap-demo --all-targets -- -D warnings
           cargo test -p coap-demo
           node demo/build.mjs
+          pip install playwright==1.60.0
+          mkdir /tmp/page
+          python demo/tests/page.py /tmp/page
       - uses: opentofu/setup-opentofu@9d84900f3238fab8cd84ce47d658d25dd008be2f # v1
+        if: ${{ !cancelled() }}
       - name: Cloud deployments, with mock cloud APIs
         if: ${{ !cancelled() }}
         run: |
@@ -263,6 +270,19 @@ jobs:
         with:
           name: fuzz-artifacts
           path: fuzz/artifacts
+
+  libraries:
+    name: five CoAP parsers, the same packets
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - run: python3 -m venv /tmp/v && /tmp/v/bin/pip install -q aiocoap==0.4.18
+      - run: PATH=/tmp/v/bin:$PATH tests/libraries/build.sh 200000 /tmp/result.md
+      - run: cat /tmp/result.md >> "$GITHUB_STEP_SUMMARY"
 
   processors:
     name: big-endian and 32-bit processors, emulated

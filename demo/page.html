@@ -3,160 +3,126 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Break this lock: a CoAP demo</title>
-<meta name="description" content="You own the network between a phone and a door lock. Lose packets, replay them, change them. The protocol code is the real coap-verified library in WebAssembly.">
+<title>Two doors, one attacker: coap-verified</title>
+<meta name="description" content="Attack two smart locks at the same moment. Both run a real CoAP library in your browser. Only one of them uses encryption.">
 <style>
-:root {
-  color-scheme: light dark;
-  --bg: light-dark(#f4f6f8, #101316); --surface: light-dark(#fff, #191d21);
-  --text: light-dark(#14181c, #eef1f4); --muted: light-dark(#525b65, #a2acb7);
-  --line: light-dark(#cfd5db, #333a42); --wire: light-dark(#1f5fae, #7db4f5);
-  --you: light-dark(#a33104, #ff8a5c); --safe: light-dark(#0c6332, #4ade80);
-  --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+:root{color-scheme:light dark;--bg:#f2f5f3;--surface:#fff;--text:#14201b;--muted:#4c5b54;--line:#c5cfca;--paint:#1d5e57;--paint2:#174b46;--inside:#0d1512;--you:#ffc53d;--on-you:#14201b;--danger:#ad2318;--safe:#1a6a42}
+@media (prefers-color-scheme:dark){:root{--bg:#101714;--surface:#19221e;--text:#edf3f0;--muted:#a5b4ad;--line:#35433c;--paint:#34857b;--paint2:#286b63;--inside:#050807;--danger:#ff9185;--safe:#6fd6a0}}
+*{box-sizing:border-box;margin:0}
+body{background:var(--bg);color:var(--text);font:16px/1.5 system-ui,sans-serif}
+main,footer{max-width:1120px;margin:0 auto;padding:0 20px}
+main{padding-top:40px}
+h1{font-size:clamp(32px,5vw,52px);line-height:1.05;letter-spacing:-.02em;font-weight:700;text-wrap:balance}
+h2{font-size:22px;line-height:1.25;text-wrap:balance}
+.lead{max-width:60ch;margin:12px 0 24px;font-size:18px;color:var(--muted)}
+button{font:inherit;color:inherit;background:none;border:1px solid var(--line);border-radius:6px;padding:9px 14px;min-height:44px;cursor:pointer}
+button:hover{border-color:var(--text)}
+button:active{transform:translateY(1px)}
+button:disabled{opacity:.5;cursor:default}
+:focus-visible{outline:3px solid var(--paint);outline-offset:2px}
+.picks{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
+.picks button{text-align:left;padding:12px 14px;background:var(--surface)}
+.picks b{display:block}
+.picks span{color:var(--muted);font-size:14px}
+.picks [aria-pressed=true]{background:var(--you);color:var(--on-you);border-color:var(--you)}
+.picks [aria-pressed=true] span{color:inherit}
+#story{min-height:3em;margin:20px 0 12px;font-size:20px;line-height:1.4;max-width:62ch;text-wrap:pretty}
+.scene{background:var(--surface);border:1px solid var(--line);border-radius:6px;overflow:hidden}
+.lanes{display:grid;grid-template-columns:1fr 1fr}
+.lane{display:grid;grid-template-columns:104px 1fr 150px;align-items:start;padding:18px 20px 14px;min-width:0}
+.lane+.lane{border-left:1px solid var(--line)}
+.lane h2{grid-column:1/-1;font-size:20px;margin-bottom:18px}
+.lane h2 span{display:block;font-size:15px;font-weight:400;color:var(--muted)}
+.phone{padding-top:44px}
+.phone svg{display:block;width:74px;height:134px}
+.phone strong,.house strong{display:block;font-size:20px;line-height:1.2;margin-top:10px}
+.small{font-size:14px;color:var(--muted)}
+.phone .small,.house .small{min-height:3em}
+.house{text-align:center}
+.house .small{font-variant-numeric:tabular-nums}
+[data-state=open]{color:var(--danger)}[data-state=locked]{color:var(--safe)}
+.frame{width:124px;height:178px;margin:0 auto;border:8px solid var(--text);border-bottom:0;background:var(--inside);perspective:520px;position:relative}
+.leaf{position:absolute;inset:0;transform-origin:0 50%;transition:transform .7s cubic-bezier(.3,.7,.3,1);background:var(--paint)}
+.leaf svg{display:block;width:100%;height:100%}
+.open .leaf{transform:rotateY(-72deg)}
+.step{width:150px;height:10px;margin:0 auto;background:var(--text)}
+.wire{position:relative;height:222px}
+.wire::before{content:"";position:absolute;left:0;right:0;top:50%;border-top:3px solid var(--line)}
+.mid{position:absolute;left:50%;top:50%;width:56px;height:56px;margin:-28px;border-radius:50%;background:var(--you);color:var(--on-you);display:grid;place-items:center;font-weight:700;font-size:15px;transition:transform .2s}
+.mid.busy{transform:scale(1.18)}
+.chip{position:absolute;top:50%;left:0;z-index:1;max-width:140px;padding:5px 9px;border-radius:6px;background:var(--text);color:var(--bg);font:13px/1.35 ui-monospace,monospace;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;will-change:transform}
+.chip.mine{background:var(--you);color:var(--on-you)}
+.chip.gone{text-decoration:line-through}
+.controls{display:flex;flex-wrap:wrap;gap:8px 20px;align-items:center;padding:14px 24px;border-top:1px solid var(--line)}
+.controls div{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.attack{border-color:var(--you);background:var(--you);color:var(--on-you)}
+.pair{display:grid;grid-template-columns:1fr 1fr;gap:12px 40px;margin-top:48px}
+.pair>*{min-width:0}
+.pair header{grid-column:1/-1;max-width:62ch}
+.bytes{margin:8px 0;font:15px/1.9 ui-monospace,monospace;overflow-wrap:anywhere}
+.bytes span{border-bottom:2px solid var(--line)}
+.bytes .on{background:var(--you);color:var(--on-you)}
+.fields{list-style:none;padding:0;font-size:14px}
+.fields li{display:grid;grid-template-columns:11em 1fr;gap:8px;padding:5px 0;border-top:1px solid var(--line)}
+.fields li.on{background:var(--you);color:var(--on-you)}
+.fields span+span{overflow-wrap:anywhere}
+.use{display:grid;grid-template-columns:2fr 3fr;gap:20px 40px;margin:64px 0 40px}
+.use>*{min-width:0}
+.use p{margin-top:12px;max-width:52ch}
+a{color:inherit;text-underline-offset:3px}
+.tabs{display:flex;gap:4px;margin-bottom:8px}
+.tabs button{border-color:transparent}
+.tabs [aria-selected=true]{border-color:var(--text)}
+pre{background:var(--surface);border:1px solid var(--line);border-radius:6px;padding:16px;overflow:auto;max-height:400px;font:13px/1.55 ui-monospace,monospace}
+footer{border-top:1px solid var(--line);padding-top:20px;padding-bottom:40px;font-size:14px;color:var(--muted)}
+footer p{max-width:75ch;margin-bottom:8px}
+@media (max-width:760px){
+main{padding-top:24px}
+.lead{margin:8px 0 16px}
+.picks button{padding:8px 10px;font-size:15px;line-height:1.25}
+.picks span{display:none}
+.lanes{grid-template-columns:1fr}
+.lane{grid-template-columns:78px 1fr 96px;padding:10px 12px 4px}
+.lane+.lane{border-left:0;border-top:1px solid var(--line)}
+.lane h2{font-size:17px;margin-bottom:8px}
+.lane h2 span{font-size:14px}
+.phone{padding-top:12px}
+.phone svg{width:46px;height:84px}
+.frame{width:74px;height:98px;border-width:6px}
+.step{width:92px;height:8px}
+.wire{height:108px}
+.mid{width:44px;height:44px;margin:-22px;font-size:14px}
+.phone strong,.house strong{font-size:17px;margin-top:6px}
+.phone .small,.house .small{font-size:13px;line-height:1.35;min-height:2.8em}
+.chip{max-width:104px;padding:3px 6px}
+.controls{padding:12px}
+.pair,.use{grid-template-columns:1fr}
+#story{font-size:17px;min-height:5.6em;margin:14px 0 8px}
 }
-* { box-sizing: border-box; }
-body { margin: 0; background: var(--bg); color: var(--text); font: 15px/1.5 system-ui, sans-serif; }
-main, footer { max-width: 1160px; margin: 0 auto; padding: 0 20px; }
-h1 { font-size: clamp(32px, 5vw, 56px); line-height: 1.05; letter-spacing: -.02em; margin: 40px 0 12px; text-wrap: balance; }
-h2 { font-size: 24px; line-height: 1.2; margin: 0 0 8px; text-wrap: balance; }
-h3 { font-size: 15px; margin: 0; }
-p { margin: 0; max-width: 68ch; }
-a { color: inherit; text-underline-offset: 3px; }
-.lead { font-size: 18px; color: var(--muted); }
-button, input, select { font: inherit; color: inherit; }
-button { min-height: 44px; padding: 8px 16px; border: 1px solid var(--line); border-radius: 6px; background: var(--surface); cursor: pointer; }
-button:hover { border-color: var(--text); }
-button:disabled { opacity: .5; cursor: default; }
-button.primary { background: var(--text); color: var(--bg); border-color: var(--text); }
-button.attack { border-color: var(--you); color: var(--you); }
-:focus-visible { outline: 3px solid var(--wire); outline-offset: 2px; }
-
-.tries { display: flex; flex-wrap: wrap; gap: 8px; margin: 24px 0 0; }
-#story { margin: 12px 0 20px; min-height: 3em; font-size: 18px; }
-.controls { display: flex; flex-wrap: wrap; gap: 8px 32px; align-items: center; margin-bottom: 12px; }
-.controls label { display: flex; align-items: center; gap: 10px; min-height: 44px; }
-input[type=range] { width: 150px; accent-color: var(--you); }
-output { font-variant-numeric: tabular-nums; min-width: 4ch; }
-.switch { appearance: none; width: 44px; height: 24px; margin: 0; border-radius: 12px; border: 1px solid var(--muted); background: var(--surface); position: relative; cursor: pointer; }
-.switch::before { content: ""; position: absolute; width: 16px; height: 16px; left: 3px; top: 3px; border-radius: 50%; background: var(--muted); transition: transform .15s; }
-.switch:checked { background: var(--safe); border-color: var(--safe); }
-.switch:checked::before { transform: translateX(20px); background: var(--bg); }
-
-.stage { display: grid; grid-template-columns: 3fr 2fr; gap: 20px; align-items: start; }
-.panel { background: var(--surface); border: 1px solid var(--line); border-radius: 6px; min-width: 0; }
-.ends { display: grid; grid-template-columns: 1fr 1fr 1fr; padding: 16px; border-bottom: 1px solid var(--line); gap: 12px; }
-.ends > div:nth-child(2) { text-align: center; color: var(--you); }
-.ends > div:nth-child(3) { text-align: right; }
-.state { font-size: 24px; line-height: 1.2; font-weight: 600; }
-.state[data-locked=true] { color: var(--safe); }
-.state[data-locked=false] { color: var(--you); }
-.small { font-size: 13px; color: var(--muted); }
-.actions { display: flex; gap: 8px; margin-top: 8px; }
-.log { list-style: none; margin: 0; padding: 8px 16px 16px; height: clamp(280px, calc(100vh - 560px), 560px); overflow-y: auto; position: relative; }
-.log:empty::before { content: "Loading the library"; color: var(--muted); }
-.packet { display: block; width: 100%; min-height: 48px; padding: 4px 0; border: 0; border-radius: 0; background: none; text-align: left; position: relative; }
-.packet .name { font: 13px/1.4 var(--mono); display: flex; justify-content: space-between; gap: 12px; }
-.packet .note { color: var(--muted); font-family: system-ui, sans-serif; white-space: nowrap; }
-.packet[aria-pressed=true] { background: var(--bg); }
-.track { display: block; height: 14px; position: relative; margin-top: 2px; border-inline: 1px solid var(--line); }
-.track::before { content: ""; position: absolute; left: 50%; top: 0; bottom: 0; border-left: 1px dashed var(--line); }
-.wire { position: absolute; left: 0; width: 100%; top: 6px; height: 2px; background: var(--wire); transform-origin: left; }
-.tip { position: absolute; top: 3px; width: 8px; height: 8px; border-top: 2px solid var(--wire); border-right: 2px solid var(--wire); }
-.left .wire { transform-origin: right; }
-.half .wire { width: 50%; }
-.from-you .wire { left: 50%; }
-.right .tip { right: 1px; transform: rotate(45deg); }
-.left .tip { left: 1px; transform: rotate(-135deg); }
-.half.left.to-you .tip { left: calc(50% + 1px); }
-.lost .wire { width: 50%; background: var(--you); }
-.lost.left .wire { left: 50%; }
-.lost .tip { border: 0; left: calc(50% - 5px); right: auto; top: -5px; width: auto; height: auto; transform: none; font: 700 16px/20px system-ui, sans-serif; color: var(--you); }
-.lost .tip::before { content: "×"; }
-.mine .wire { background: var(--you); }
-.mine .tip { border-color: var(--you); }
-.fly .wire { animation: fly 700ms linear; }
-.fly .tip { visibility: hidden; }
-@keyframes fly { from { transform: scaleX(0); } }
-
-.inspect { padding: 16px; position: sticky; top: 12px; }
-.bytes { font: 15px/1.9 var(--mono); margin: 12px 0; overflow-wrap: anywhere; }
-.bytes span { padding: 2px 3px; border-bottom: 2px solid var(--line); }
-.bytes span.on { background: var(--text); color: var(--bg); border-color: var(--text); }
-.fields { list-style: none; margin: 0 0 12px; padding: 0; font-size: 13px; max-height: 250px; overflow-y: auto; }
-.fields li { display: grid; grid-template-columns: 10.5em 1fr; gap: 8px; padding: 4px; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
-.fields li.on { background: var(--bg); }
-.fields span + span { color: var(--muted); }
-.inside { border-left: 3px solid var(--safe); padding-left: 10px; margin-bottom: 12px; }
-.inside b { font-family: var(--mono); font-weight: 600; }
-
-.use { margin: 64px 0 0; display: grid; grid-template-columns: 2fr 3fr; gap: 32px; }
-.use > * { min-width: 0; }
-.use p + p { margin-top: 12px; }
-.tabs { display: flex; gap: 8px; margin-bottom: 8px; }
-.tabs [aria-selected=true] { background: var(--text); color: var(--bg); }
-pre { margin: 0; padding: 16px; overflow-x: auto; font: 13px/1.6 var(--mono); }
-footer { margin-top: 48px; padding-bottom: 48px; color: var(--muted); font-size: 13px; }
-footer p + p { margin-top: 8px; }
-@media (max-width: 860px) {
-  .stage, .use { grid-template-columns: minmax(0, 1fr); }
-  .log { height: 340px; }
-  .inspect { position: static; }
-  h1 { margin-top: 24px; }
-  .state { font-size: 18px; }
-  .ends { padding: 12px; }
-  .ends button { padding: 8px 10px; }
-  .actions { flex-wrap: wrap; }
-}
-@media (prefers-reduced-motion: reduce) { .fly .wire { animation: none; } .switch::before { transition: none; } }
+@media (prefers-reduced-motion:reduce){.leaf,.mid{transition:none}}
 </style>
 </head>
 <body>
 <main>
-  <h1>Try to break this lock</h1>
-  <p class="lead">A phone controls a door lock over CoAP, and you own the network between them. Lose packets, replay them, change them.</p>
-
-  <div class="tries" role="group" aria-label="Attacks that run by themselves">
-    <button id="try-loss">Lose the lock’s answer</button>
-    <button id="try-replay" class="attack">Record “unlock”, play it later</button>
-    <button id="try-secure" class="attack">Same attack, encryption on</button>
+  <h1>Two doors, one attacker</h1>
+  <p class="lead">Two owners control their locks over the radio. You sit in the middle and do the same thing to both. Only one of them turned encryption on.</p>
+  <div class="picks" id="picks">
+    <button type="button" data-run="replay" aria-pressed="false"><b>Record and repeat</b><span>Send an old “unlock” again</span></button>
+    <button type="button" data-run="flip" aria-pressed="false"><b>Change one bit</b><span>Turn “lock” into “unlock” on the way</span></button>
+    <button type="button" data-run="lose" aria-pressed="false"><b>Swallow the answers</b><span>Make the phones ask twice</span></button>
   </div>
-  <p id="story" role="status">Pick an attack, or use the phone and click any packet.</p>
-
-  <div class="controls">
-    <label>Packets lost <input id="loss" type="range" min="0" max="80" step="10" value="0"><output id="loss-value" for="loss">0%</output></label>
-    <label><input id="secure" class="switch" type="checkbox" role="switch"> Encryption (OSCORE)</label>
-    <button id="reset">Start again</button>
-  </div>
-
-  <div class="stage">
-    <section class="panel" aria-label="Network">
-      <div class="ends">
-        <div>
-          <h3>Phone</h3>
-          <div class="state" id="phone-state">…</div>
-          <div class="small" id="phone-last">&nbsp;</div>
-          <div class="actions"><button id="open" class="primary">Unlock</button><button id="close">Lock</button></div>
-        </div>
-        <div><h3>You</h3><div class="small">the network</div></div>
-        <div>
-          <h3>Door lock</h3>
-          <div class="state" id="lock-state">…</div>
-          <div class="small" id="lock-count">&nbsp;</div>
-        </div>
-      </div>
-      <ol class="log" id="log" aria-label="Packets, oldest first" tabindex="0"></ol>
-    </section>
-    <section class="panel inspect" aria-label="Packet inspector">
-      <h2 id="title">Click a packet</h2>
-      <div id="detail"><p class="small">You see its bytes and what each one means. Then you can send it again or change it.</p></div>
-    </section>
-  </div>
-
+  <p id="story" aria-live="polite">Both doors are locked. Pick an attack.</p>
+  <div class="scene" id="scene"><div class="lanes" id="lanes"></div></div>
+  <section class="pair" aria-label="The last command on the radio">
+    <header><h2>What you can read</h2><p class="small">The last command that an owner or you sent to each lock, byte by byte. Point at a part to find it.</p></header>
+    <div id="bytes-plain"></div>
+    <div id="bytes-secure"></div>
+  </section>
   <section class="use">
     <div>
       <h2>You write the handler</h2>
       <p>The library does what you just watched: repeats, duplicates, large bodies, notifications and encryption.</p>
-      <p>Request handlers also run on AWS Lambda, Cloud Run and Azure Functions, and in TypeScript on Cloudflare Workers. Cloud functions cannot receive UDP, so a small gateway goes in front. Notifications need the UDP server.</p>
+      <p>Handlers in TypeScript and Python also run in cloud functions on AWS, Azure and Google Cloud, and in TypeScript on Cloudflare Workers. Most cloud functions cannot receive UDP, so a small gateway goes in front.</p>
       <p><a href="https://github.com/adarrshpaul/coap-verified">Code, setup and the list of supported RFCs on GitHub</a></p>
     </div>
     <div>
@@ -165,14 +131,29 @@ footer p + p { margin-top: 8px; }
         <button role="tab" id="tab-py" aria-controls="code" aria-selected="false" tabindex="-1">Python</button>
         <button role="tab" id="tab-rs" aria-controls="code" aria-selected="false" tabindex="-1">Rust</button>
       </div>
-      <pre class="panel" id="code" role="tabpanel" tabindex="0" aria-labelledby="tab-ts"></pre>
+      <pre id="code" role="tabpanel" tabindex="0" aria-labelledby="tab-ts"></pre>
     </div>
   </section>
 </main>
 <footer>
-  <p>The phone, the lock and the network are simulated in this page, and each packet takes 0.7 seconds so that you can see it. The protocol code on both ends is the real library, compiled to WebAssembly. Nothing is sent to a server.</p>
-  <p>OSCORE is available in the Rust library. The TypeScript and Python packages do not have it yet. No independent expert has reviewed the encryption code.</p>
+  <p>The phones, doors and radio are simulated in this page, and each packet is slowed down so that you can see it. The protocol code on both ends is the real library, compiled to WebAssembly. Nothing is sent to a server.</p>
+  <p>The encryption is OSCORE (RFC 8613). No independent expert has reviewed this implementation.</p>
 </footer>
+<template id="lane">
+  <section class="lane">
+    <h2></h2>
+    <div class="phone">
+      <svg viewBox="0 0 64 116" aria-hidden="true"><rect x="2" y="2" width="60" height="112" rx="9" fill="none" stroke="currentColor" stroke-width="4"/><path d="M25 104h14" stroke="currentColor" stroke-width="4"/><rect x="18" y="48" width="28" height="22" rx="3" fill="currentColor"/><path class="bow" d="M23 48v-8a9 9 0 0 1 18 0v8" fill="none" stroke="currentColor" stroke-width="4"/></svg>
+      <strong class="sees"></strong><p class="small last"></p>
+    </div>
+    <div class="wire"><div class="mid">You</div></div>
+    <div class="house">
+      <div class="frame"><div class="leaf"><svg viewBox="0 0 108 168" preserveAspectRatio="none" aria-hidden="true"><g fill="var(--paint2)"><rect x="14" y="14" width="34" height="58"/><rect x="60" y="14" width="34" height="58"/><rect x="14" y="88" width="34" height="66"/><rect x="60" y="88" width="34" height="66"/></g><circle cx="97" cy="82" r="5" fill="var(--you)"/></svg></div></div>
+      <div class="step"></div>
+      <strong class="door"></strong><p class="small count"></p>
+    </div>
+  </section>
+</template>
 <template id="code-ts">import { CoapApp } from 'coap-verified';
 import { serveUdp } from 'coap-verified/udp';
 
@@ -221,198 +202,233 @@ asyncio.run(main())</template>
 // With a socket and encryption: examples/secure_server.rs</template>
 <script type="module">
 /*LIBRARY*/
-const DELAY = 700;
+// A question and its answer must take less than two seconds: then the phone asks again.
+const LEG = 600;
 const $ = (id) => document.getElementById(id);
-const hex = (b) => b.toString(16).padStart(2, '0');
+const now = () => performance.now();
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const el = (tag, className, text) => Object.assign(document.createElement(tag), { className, textContent: text ?? '' });
+const hex = (b) => b.toString(16).padStart(2, '0');
+const calm = matchMedia('(prefers-reduced-motion: reduce)');
+let run = 0;
 
-let world, timer, packets, selected, dropAnswers = 0, run = 0;
-const now = () => performance.now();
+/** A short name for a packet on the wire. */
+const label = (title) => title.replace(/^ACK empty$/, 'ACK').replace(/^(CON|ACK|NON|RST) /, '');
 
-function start(secure) {
-  run++;
-  clearTimeout(timer);
-  world?.free();
-  world = new World(crypto.getRandomValues(new Uint8Array(40)), secure);
-  $('secure').checked = secure;
-  packets = [];
-  dropAnswers = 0;
-  selected = undefined;
-  $('log').replaceChildren();
-  $('title').textContent = 'Click a packet';
-  $('detail').replaceChildren(el('p', 'small', 'You see its bytes and what each one means. Then you can send it again or change it.'));
-  world.watch(now());
-  pump();
-}
+const isCommand = (to, info) => to === 'lock' && /PUT|POST/.test(info.title);
 
-/** Puts everything on the wire that either side wants to send. */
-function pump() {
-  for (const p of world.outbox()) carry(p);
-  const s = world.status();
-  const show = (id, locked) => {
-    $(id).textContent = locked === null ? 'Unknown' : locked ? 'Locked' : 'Open';
-    $(id).dataset.locked = locked ?? '';
-  };
-  show('lock-state', s.locked);
-  show('phone-state', s.phoneSees);
-  $('phone-last').textContent = s.phoneLast || 'watches the lock';
-  $('lock-count').textContent = `${s.runs} command${s.runs === 1 ? '' : 's'} run` + (s.refused ? `, ${s.refused} refused` : '');
-  clearTimeout(timer);
-  const at = world.nextDeadline();
-  if (at !== undefined) timer = setTimeout(() => { world.poll(now()); pump(); }, Math.max(at - now(), 1));
-}
+/** One phone, one lock and the radio between them. */
+class Lane {
+  constructor(id, title, note, secure) {
+    this.id = id;
+    this.secure = secure;
+    this.root = $('lane').content.cloneNode(true).firstElementChild;
+    const h = this.root.querySelector('h2');
+    h.append(title, el('span', '', note));
+    $('lanes').append(this.root);
+    this.wire = this.part('.wire');
+    this.reset();
+  }
 
-function carry(p, mine = false) {
-  const caught = dropAnswers > 0 && p.to === 'phone';
-  if (caught) dropAnswers--;
-  const lost = caught || (!mine && p.to !== 'you' && Math.random() * 100 < $('loss').value);
-  const key = p.from + p.bytes.join();
-  const again = !mine && packets.some((q) => q.key === key);
-  const packet = { ...p, key, lost, mine: mine || p.to === 'you', info: world.explain(p.bytes) };
-  packets.push(packet);
+  part(name) { return this.root.querySelector(name); }
 
-  const right = p.to === 'lock';
-  const row = el('button', ['packet', right ? 'right' : 'left', lost && 'lost', packet.mine && 'mine half',
-    p.from === 'you' && 'from-you', p.to === 'you' && 'from-you to-you', 'fly'].filter(Boolean).join(' '));
-  row.type = 'button';
-  row.setAttribute('aria-pressed', 'false');
-  const name = el('span', 'name');
-  const note = lost ? 'you lost it' : p.to === 'you' ? 'reply to you' : mine ? 'sent by you' : again ? 'sent again' : '';
-  name.append(el('span', '', packet.info.title), el('span', 'note', note));
-  const track = el('span', 'track');
-  track.append(el('span', 'wire'), el('span', 'tip'));
-  row.append(name, track);
-  row.setAttribute('aria-label', `${p.from} to ${p.to}: ${packet.info.title}${note && `, ${note}`}`);
-  row.addEventListener('click', () => select(packet));
-  packet.row = row;
-  const item = el('li', '');
-  item.append(row);
-  const log = $('log');
-  const atEnd = log.scrollHeight - log.scrollTop - log.clientHeight < 80;
-  log.append(item);
-  if (atEnd) log.scrollTop = log.scrollHeight;
+  reset() {
+    clearTimeout(this.timer);
+    this.world?.free();
+    this.world = new World(crypto.getRandomValues(new Uint8Array(40)), this.secure);
+    this.wire.querySelectorAll('.chip').forEach((c) => c.remove());
+    this.command = undefined;
+    this.dropAnswers = 0;
+    this.queue = {};
+    this.flipNext = false;
+    this.life = (this.life ?? 0) + 1;
+    this.world.watch(now());
+    this.pump();
+    this.explain();
+  }
 
-  const mineRun = run;
-  setTimeout(() => {
-    row.classList.remove('fly');
-    if (lost || p.to === 'you' || mineRun !== run) return;
-    world.deliver(p.from, p.to, p.bytes, now());
-    pump();
-  }, DELAY);
-  return packet;
-}
+  get state() { return this.world.status(); }
 
-const send = (bytes) => { const p = carry({ from: 'you', to: 'lock', bytes }, true); $('log').scrollTop = $('log').scrollHeight; return p; };
+  /** Puts everything on the wire that either side wants to send, and shows the state. */
+  pump() {
+    for (const p of this.world.outbox()) this.carry(p);
+    const s = this.state;
+    const show = (name, locked) => {
+      this.part(name).textContent = locked === null ? 'Unknown' : locked ? 'Locked' : 'Open';
+      this.part(name).dataset.state = locked === null ? '' : locked ? 'locked' : 'open';
+    };
+    show('.sees', s.phoneSees);
+    show('.door', s.locked);
+    this.part('.last').textContent = s.phoneLast || 'watches the lock';
+    this.part('.frame').classList.toggle('open', !s.locked);
+    this.part('.bow').setAttribute('d', s.phoneSees === false ? 'M23 48v-14a9 9 0 0 1 18 0' : 'M23 48v-8a9 9 0 0 1 18 0v8');
+    this.part('.count').textContent = `ran ${s.runs} command${s.runs === 1 ? '' : 's'}${s.refused ? `, refused ${s.refused}` : ''}`;
+    clearTimeout(this.timer);
+    const at = this.world.nextDeadline();
+    if (at !== undefined) this.timer = setTimeout(() => { this.world.poll(now()); this.pump(); }, Math.max(at - now(), 1));
+  }
 
-function select(packet) {
-  selected?.row.setAttribute('aria-pressed', 'false');
-  selected = packet;
-  packet.row.setAttribute('aria-pressed', 'true');
-  const { title, fields, inside } = packet.info;
-  $('title').textContent = title;
-  const bytes = el('div', 'bytes');
-  const list = el('ul', 'fields');
-  for (const f of fields) {
-    const span = el('span', '', [...packet.bytes.slice(f.start, f.end)].map(hex).join(' '));
-    const item = el('li', '');
-    item.append(el('span', '', f.name), el('span', '', f.text));
-    for (const e of [span, item]) {
-      e.addEventListener('pointerenter', () => { span.classList.add('on'); item.classList.add('on'); });
-      e.addEventListener('pointerleave', () => { span.classList.remove('on'); item.classList.remove('on'); });
+  /** One packet at a time in each direction, so that they do not cover each other. */
+  carry(packet) {
+    const life = this.life;
+    const before = this.queue[packet.to];
+    if (packet.from === 'phone' && isCommand(packet.to, this.world.explain(packet.bytes))) {
+      this.command = packet.bytes.slice();
+      this.explain();
     }
-    bytes.append(span, ' ');
-    list.append(item);
+    this.queue[packet.to] = (async () => {
+      await before;
+      if (life === this.life) await this.move(packet, life);
+    })();
   }
-  const parts = [el('p', 'small', `${packet.bytes.length} bytes, from ${packet.from} to ${packet.to}`), bytes];
-  if (inside) {
-    const p = el('p', 'inside', 'You cannot read this. Phone and lock see: ');
-    p.append(el('b', '', inside));
-    parts.push(p);
+
+  async move({ from, to, bytes }, life) {
+    const info = this.world.explain(bytes);
+    const request = isCommand(to, info);
+    const chip = el('span', `chip${from === 'you' ? ' mine' : ''}`, label(info.title));
+    this.wire.append(chip);
+    // The two directions use different heights, so that packets do not cover each other.
+    const y = to === 'lock' ? -62 : 34;
+    const right = this.wire.clientWidth - chip.offsetWidth;
+    const x = { phone: 0, you: right / 2, lock: right };
+    const move = async (a, b, time) => {
+      const at = (v) => `translate(${v}px,${y}px)`;
+      chip.style.transform = at(b);
+      if (!calm.matches) chip.animate([{ transform: at(a) }, { transform: at(b) }], { duration: time, easing: 'linear' });
+      await sleep(time);
+    };
+    if (from === 'you' || to === 'you') await move(x[from], x[to], LEG / 2);
+    else {
+      await move(x[from], x.you, LEG / 2);
+      if (life !== this.life) return;
+      if (to === 'phone' && this.dropAnswers > 0) {
+        this.dropAnswers--;
+        chip.classList.add('gone', 'mine');
+        await this.busy(700);
+        return chip.remove();
+      }
+      if (request && this.flipNext) {
+        this.flipNext = false;
+        bytes = bytes.slice();
+        bytes[bytes.length - 1] ^= 1;
+        this.command = bytes;
+        chip.classList.add('mine');
+        chip.textContent = label(this.world.explain(bytes).title);
+        this.explain();
+        await this.busy(700);
+      }
+      await move(x.you, x[to], LEG / 2);
+    }
+    chip.remove();
+    if (life !== this.life || to === 'you') return;
+    this.world.deliver(from, to, bytes, now());
+    this.pump();
   }
-  parts.push(list);
-  if (packet.to === 'lock') {
-    const actions = el('div', 'actions');
-    const replay = el('button', 'attack', 'Replay it');
-    replay.addEventListener('click', () => send(packet.bytes));
-    const change = el('button', 'attack', 'Change one bit');
-    change.addEventListener('click', () => {
-      const copy = packet.bytes.slice();
-      copy[copy.length - 1] ^= 1;
-      select(send(copy));
-    });
-    actions.append(replay, change);
-    parts.push(actions);
+
+  async busy(ms) {
+    this.part('.mid').classList.add('busy');
+    await sleep(ms);
+    this.part('.mid').classList.remove('busy');
   }
-  $('detail').replaceChildren(...parts);
+
+  owner(locked) { this.world.setLock(locked, now()); this.pump(); }
+
+  /** Sends a packet as the attacker. */
+  send(bytes) { this.command = bytes; this.explain(); this.busy(400); this.carry({ from: 'you', to: 'lock', bytes }); }
+
+  /** Shows the bytes of the last command. */
+  explain() {
+    const box = $(`bytes-${this.id}`);
+    const head = el('h2', '', this.secure ? 'With encryption' : 'Without encryption');
+    if (!this.command) return box.replaceChildren(head, el('p', 'small', 'No command yet.'));
+    const { title, fields } = this.world.explain(this.command);
+    const bytes = el('div', 'bytes');
+    const list = el('ul', 'fields');
+    for (const f of fields) {
+      const span = el('span', '', [...this.command.slice(f.start, f.end)].map(hex).join(' '));
+      const item = el('li');
+      item.append(el('span', '', f.name), el('span', '', f.text));
+      for (const e of [span, item]) for (const [event, on] of [['pointerenter', true], ['pointerleave', false]]) {
+        e.addEventListener(event, () => { span.classList.toggle('on', on); item.classList.toggle('on', on); });
+      }
+      bytes.append(span, ' ');
+      list.append(item);
+    }
+    box.replaceChildren(head, el('p', 'small', `${title}, ${this.command.length} bytes`), bytes, list);
+  }
 }
 
-/** Waits for a real result. Returns false if the visitor started something else. */
-async function until(test, id, limit = 40000) {
-  for (const end = now() + limit; now() < end; await sleep(50)) {
+const plain = new Lane('plain', 'No encryption', 'Everyone on the radio can read and send.', false);
+const secure = new Lane('secure', 'With encryption', 'Phone and lock share a key that you lack.', true);
+const lanes = [plain, secure];
+
+const controls = el('div', 'controls');
+const button = (text, className, act) => {
+  const b = el('button', className, text);
+  b.type = 'button';
+  b.addEventListener('click', act);
+  return b;
+};
+const again = button('Send the last commands again', 'attack', () => lanes.forEach((l) => l.command && l.send(l.command.slice())));
+const owners = el('div'), you = el('div');
+owners.append(el('span', 'small', 'Both owners:'), button('Unlock', '', () => lanes.forEach((l) => l.owner(false))), button('Lock', '', () => lanes.forEach((l) => l.owner(true))));
+you.append(el('span', 'small', 'You:'), again);
+controls.append(owners, you);
+$('scene').append(controls);
+
+const say = (text) => { $('story').textContent = text; };
+/** Waits until both lanes really are in this state. False if the visitor started something else. */
+async function both(test, id, limit = 40000) {
+  for (const end = now() + limit; now() < end; await sleep(40)) {
     if (id !== run) return false;
-    if (test(world.status())) return true;
+    if (lanes.every((l) => test(l.state, l))) return true;
   }
   return false;
 }
-const say = (text) => { $('story').textContent = text; };
-const loss = (value) => { $('loss').value = value; $('loss-value').textContent = `${value}%`; };
-const command = (locked) => {
-  world.setLock(locked, now());
-  const before = packets.length;
-  pump();
-  return packets.slice(before).find((p) => p.from === 'phone');
+const pause = async (ms, id) => { await sleep(ms); return id === run; };
+const confirmed = (locked) => (s) => s.phoneSees === locked && s.phoneLast.includes('confirmed');
+const ready = (id) => both((s) => s.phoneSees !== null, id);
+
+const attacks = {
+  async replay(id) {
+    say('You record everything. Both owners unlock their doors.');
+    lanes.forEach((l) => l.owner(false));
+    const recorded = lanes.map((l) => l.command.slice());
+    if (!(await both(confirmed(false), id)) || !(await pause(700, id))) return;
+    say('They lock up again and leave.');
+    lanes.forEach((l) => l.owner(true));
+    if (!(await both(confirmed(true), id)) || !(await pause(900, id))) return;
+    say('Now you send your two recordings.');
+    lanes.forEach((l, i) => l.send(recorded[i]));
+    if (!(await both((s, l) => (l.secure ? s.refused === 1 : !s.locked), id))) return;
+    say('The first door opens: your copy is as good as the original. The second lock has seen that sequence number before, and refuses.');
+  },
+  async flip(id) {
+    say('Both owners press “lock” once more, to be sure. You change the last bit on the way.');
+    lanes.forEach((l) => { l.flipNext = true; l.owner(true); });
+    if (!(await both((s, l) => (l.secure ? s.refused === 1 : !s.locked), id))) return;
+    say('One bit turns 1 into 0, and “lock” into “unlock”. The first door opens. In the second message, any changed bit breaks the seal.');
+  },
+  async lose(id) {
+    say('Both owners unlock. The commands arrive, but you swallow the answers.');
+    lanes.forEach((l) => { l.dropAnswers = 2; l.owner(false); });
+    if (!(await both((s, l) => l.dropAnswers === 0, id))) return;
+    say('The phones heard nothing. After two to three seconds they send the same command again.');
+    if (!(await both(confirmed(false), id))) return;
+    const runs = lanes.map((l) => l.state.runs);
+    say(runs.every((n) => n === 1)
+      ? 'Each command arrived twice and ran once. The locks recognised the repeat and repeated their answer. This part needs no encryption.'
+      : `The commands ran ${runs.join(' and ')} times.`);
+  },
 };
-
-async function replay(secure) {
-  loss(0);
-  start(secure);
-  const id = run;
-  say('You record everything. The owner unlocks the door.');
-  if (!(await until((s) => s.phoneSees !== null, id))) return;
-  const recorded = command(false);
-  select(recorded);
-  if (!(await until((s) => s.phoneSees === false && s.phoneLast.includes('confirmed'), id))) return;
-  await sleep(600);
-  if (id !== run) return;
-  say('The owner locks it again and leaves.');
-  command(true);
-  if (!(await until((s) => s.phoneSees === true && s.phoneLast.includes('confirmed'), id))) return;
-  await sleep(900);
-  if (id !== run) return;
-  say('Now you send the recorded packet.');
-  send(recorded.bytes);
-  const done = await until((s) => (secure ? s.refused === 1 : !s.locked), id, 5000);
-  if (!done) return;
-  say(secure
-    ? 'Refused. The lock has seen that sequence number, and you cannot make a new one without the key.'
-    : 'The door is open. The lock cannot tell your copy from the owner’s command. Now try it with encryption on.');
-}
-
-$('try-replay').addEventListener('click', () => replay(false));
-$('try-secure').addEventListener('click', () => replay(true));
-$('try-loss').addEventListener('click', async () => {
-  loss(0);
-  start($('secure').checked);
-  const id = run;
-  say('The owner unlocks the door. The command arrives, but you lose the answers.');
-  if (!(await until((s) => s.phoneSees !== null, id))) return;
-  // The confirmation and the notification about the new state.
-  dropAnswers = 2;
-  command(false);
-  if (!(await until((s) => s.runs === 1, id))) return;
-  await sleep(900);
-  if (id !== run) return;
-  say('The phone heard nothing. It waits two to three seconds, then sends the same command again.');
-  if (!(await until((s) => s.phoneLast.includes('confirmed') && s.phoneSees === false, id))) return;
-  const { runs } = world.status();
-  say(`The lock knew the message ID and repeated its answer. The command arrived twice and ran ${runs === 1 ? 'one time' : `${runs} times`}.`);
+for (const b of $('picks').children) b.addEventListener('click', async () => {
+  const id = ++run;
+  for (const other of $('picks').children) other.setAttribute('aria-pressed', other === b);
+  lanes.forEach((l) => l.reset());
+  if ($('lanes').getBoundingClientRect().bottom > innerHeight) $('story').scrollIntoView({ block: 'start', behavior: calm.matches ? 'auto' : 'smooth' });
+  say('Both doors are locked.');
+  if (await ready(id)) await attacks[b.dataset.run](id);
 });
-$('open').addEventListener('click', () => command(false));
-$('close').addEventListener('click', () => command(true));
-$('loss').addEventListener('input', (e) => loss(e.target.value));
-$('secure').addEventListener('change', (e) => { start(e.target.checked); say(e.target.checked ? 'New keys. Every command and answer is now encrypted between phone and lock.' : 'Encryption is off. You can read and forge everything.'); });
-$('reset').addEventListener('click', () => { loss(0); start($('secure').checked); say('Pick an attack, or use the phone and click any packet.'); });
 
 const tabs = [...document.querySelectorAll('[role=tab]')];
 const showTab = (tab) => {
@@ -428,7 +444,6 @@ for (const [i, tab] of tabs.entries()) {
   });
 }
 showTab(tabs[0]);
-start(false);
 </script>
 </body>
 </html>
