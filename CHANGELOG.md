@@ -9,6 +9,7 @@ No version is on crates.io, npm or PyPI yet.
 - UDP on Cloudflare Workers, with one Durable Object for each device.
 - Q-Block, EDHOC, Group OSCORE, and a server that needs no heap.
 - `link` (RFC 6690) and `http` (RFC 8075).
+- `connection`: CoAP over TCP for clients and servers (RFC 8323), also inside a TLS stream that you open.
 - Fuzzing against libcoap, Kani proofs, ETSI tests, simulations and weekly mutation testing.
 - Test packets for other CoAP libraries in `vectors`.
 

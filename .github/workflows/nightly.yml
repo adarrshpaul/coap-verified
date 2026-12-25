@@ -56,7 +56,7 @@ jobs:
           - group: parsers
             targets: parse_vs_libcoap codec fixed
           - group: exchanges
-            targets: endpoint client qblock
+            targets: endpoint client connection qblock
           - group: encryption
             targets: edhoc group oscore
     steps:
