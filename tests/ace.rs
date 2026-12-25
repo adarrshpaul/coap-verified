@@ -3,7 +3,7 @@
 
 use coap_verified::ace::*;
 use coap_verified::cbor::Value;
-use coap_verified::oscore::{Context, Material};
+use coap_verified::oscore::{Algorithm, Context, Material};
 use coap_verified::server::{accept, Incoming, Policy, Request, Response};
 use coap_verified::{Code, Message, OptionNumber as N, Type};
 use hex_literal::hex;
@@ -149,7 +149,7 @@ fn claims_that_the_device_does_not_know() {
     let m = Login::new(&grant(&wrong), b"c", [0; 8]).unwrap().request();
     let r = d.login(&request(&m), [1; 8], NOW);
     assert_eq!(r.code, Code::BAD_REQUEST);
-    for (key, value) in [(7, 0), (3, 4), (4, 1), (1, 2)] {
+    for (key, value) in [(7, 0), (3, 4), (4, 2), (1, 2)] {
         let Value::Map(mut map) = material(1).to_value() else {
             panic!();
         };
@@ -161,6 +161,25 @@ fn claims_that_the_device_does_not_know() {
         Material::from_value(&Material::new(b"", &[0; 15]).to_value()),
         None
     );
+}
+
+#[test]
+fn a_token_can_choose_the_algorithm() {
+    let mut d = guard();
+    let mut claims = claims(1);
+    let material = Material {
+        algorithm: Algorithm::A256Gcm,
+        ..material(1)
+    };
+    claims.key = TokenFor::New(material);
+    if cfg!(feature = "algorithms") {
+        let mut c = login(&mut d, &claims, 1);
+        assert_eq!(get(&mut d, &mut c, "/lamp", NOW), Code::CONTENT);
+    } else {
+        let message = Login::new(&grant(&claims), b"c", [1; 8]).unwrap().request();
+        let r = d.login(&request(&message), [2; 8], NOW);
+        assert_eq!(r.code, Code::BAD_REQUEST);
+    }
 }
 
 #[test]

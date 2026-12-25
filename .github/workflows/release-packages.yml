@@ -28,7 +28,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
-      - run: cargo publish -p coap-verified --all-features --dry-run
+      # Together: the second one needs the first one, which is not in the registry yet.
+      - run: cargo publish -p coap-verified-dtls -p coap-verified --all-features --dry-run
 
   npm:
     needs: versions
@@ -45,7 +46,7 @@ jobs:
         run: |
           mkdir /tmp/use && cd /tmp/use && npm init -y >/dev/null && npm install /tmp/coap-verified-*.tgz
           node --input-type=module -e "
-            for (const part of ['', '/udp', '/workers-devices', '/workers-sockets', '/web-pubsub', '/telemetry'])
+            for (const part of ['', '/udp', '/client', '/dtls', '/workers-devices', '/workers-sockets', '/web-pubsub', '/telemetry'])
               console.log(part, Object.keys(await import('coap-verified' + part)).join(' '));"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -80,7 +81,7 @@ jobs:
           python3 -m venv v || python -m venv v
           p=v/bin/python; [ -x "$p" ] || p=v/Scripts/python.exe
           "$p" -m pip install -q pytest dist/*.whl
-          "$p" -m pytest -q bindings/python/tests/test_secure.py bindings/python/tests/test_telemetry.py
+          "$p" -m pytest -q bindings/python/tests/test_secure.py bindings/python/tests/test_telemetry.py bindings/python/tests/test_dtls.py
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: wheel-${{ matrix.runner }}-${{ matrix.manylinux }}
@@ -117,7 +118,9 @@ jobs:
       - id: crates
         uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1
       - run: |
-          curl -sf -A coap-verified-release "https://crates.io/api/v1/crates/coap-verified/${GITHUB_REF_NAME#v}" >/dev/null \
-            || cargo publish -p coap-verified --all-features
+          for crate in coap-verified-dtls coap-verified; do
+            curl -sf -A coap-verified-release "https://crates.io/api/v1/crates/$crate/${GITHUB_REF_NAME#v}" >/dev/null \
+              || cargo publish -p "$crate" --all-features
+          done
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.crates.outputs.token }}

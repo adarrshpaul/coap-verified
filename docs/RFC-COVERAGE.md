@@ -14,12 +14,12 @@ Checked on 2026-12-25 against the [RFC Editor index](https://www.rfc-editor.org/
 
 | RFC | Subject | Status | Notes |
 |---|---|---|---|
-| [7252](https://www.rfc-editor.org/rfc/rfc7252) | CoAP | Part | Client, server and forwarding proxy with a cache. DTLS 1.2 with shared keys is in `dtls` (Rust), tested with libcoap in both roles. Certificates are only in the gateway. [The rules one by one](RFC7252-RULES.md), with the open ones. |
+| [7252](https://www.rfc-editor.org/rfc/rfc7252) | CoAP | Part | Client, server and forwarding proxy with a cache. `dtls` has DTLS 1.2 and 1.3 with ECDSA certificates, and shared keys with 1.2, in all three languages, tested with libcoap in both roles. **Missing:** raw public keys. [The rules one by one](RFC7252-RULES.md), with the open ones. |
 | [7641](https://www.rfc-editor.org/rfc/rfc7641) | Observe | Part | Client, server and proxy in all three languages. In cloud functions with OSCORE (`SecureApp`), if you have a way to the device, such as a WebSocket. Not through the gateway. |
 | [7959](https://www.rfc-editor.org/rfc/rfc7959) | Block-wise transfer | Yes | Uploads and downloads, client and server. |
 | [7967](https://www.rfc-editor.org/rfc/rfc7967) | No-Response | Yes | Server. A client can add the option, but still waits for its timeout. |
 | [8132](https://www.rfc-editor.org/rfc/rfc8132) | FETCH, PATCH, iPATCH | Yes | Your handler applies the patch. |
-| [8323](https://www.rfc-editor.org/rfc/rfc8323) | TCP, TLS, WebSockets | Part | TCP client and server in Rust, tested with aiocoap and libcoap. For TLS you supply the stream, and we have not tested one. WebSocket: only the server, which also answers a request that arrives before the CSM message. |
+| [8323](https://www.rfc-editor.org/rfc/rfc8323) | TCP, TLS, WebSockets | Part | TCP client and server in Rust, tested with aiocoap and libcoap. For TLS you supply the stream: [the example](../examples/tls) uses rustls, and is tested with aiocoap and libcoap. Not in TypeScript, Python or the gateway. WebSocket: only the server, which also answers a request that arrives before the CSM message. |
 | [8516](https://www.rfc-editor.org/rfc/rfc8516) | 4.29 Too Many Requests | Yes | Until the time of the server is over, the client answers the same request by itself with the 4.29 and sends nothing. |
 | [8768](https://www.rfc-editor.org/rfc/rfc8768) | Hop-Limit | Yes | In `proxy`, in all three languages. |
 | [8974](https://www.rfc-editor.org/rfc/rfc8974) | Extended tokens | Part | Tokens of 0 to 65,804 bytes on all transports. `stateless` keeps the state of a request in its token, encrypted, in all three languages. **Missing:** `client` does not use it. You send those requests yourself. |
@@ -46,8 +46,9 @@ Checked on 2026-12-25 against the [RFC Editor index](https://www.rfc-editor.org/
 
 | RFC | Subject | Status | Notes |
 |---|---|---|---|
-| [8613](https://www.rfc-editor.org/rfc/rfc8613) | OSCORE | Part | Rust. Gives the same bytes as vectors 4 to 8 of Appendix C; works with aiocoap and libcoap. Uploads in blocks in TypeScript and Python (`SecureApp`). Safe after power loss (B.1). New keys after each restart (B.2) in `renew`, in all three languages, tested with libcoap in both roles. The clients in TypeScript and Python can encrypt too. **Missing:** `Proxy-Uri`, other algorithms. No independent review. |
-| [9146](https://www.rfc-editor.org/rfc/rfc9146) | DTLS Connection ID | Yes | In the gateway, DTLS 1.2, tested with Mbed TLS. |
+| [8613](https://www.rfc-editor.org/rfc/rfc8613) | OSCORE | Yes | Gives the same bytes as vectors 4 to 8 of Appendix C; works with aiocoap and libcoap. Uploads in blocks in TypeScript and Python (`SecureApp`). Safe after power loss (B.1). New keys after each restart (B.2) in `renew`, in all three languages, tested with libcoap in both roles. The clients in TypeScript and Python can encrypt too. Seven algorithms, and `Proxy-Uri`. No independent review. |
+| [9146](https://www.rfc-editor.org/rfc/rfc9146) | DTLS Connection ID | Yes | In the library and in the gateway, tested with Mbed TLS. |
+| [9147](https://www.rfc-editor.org/rfc/rfc9147) | DTLS 1.3 | Part | `dtls`, in all three languages, tested with OpenSSL 4.1 in both roles. Connection IDs are tested only between our own client and server. **Missing:** shared keys, raw public keys, 0-RTT. Not in the gateway. No independent review. |
 | [9528](https://www.rfc-editor.org/rfc/rfc9528) | EDHOC | Part | Rust. Method 3 with cipher suite 2 only. Gives the messages of the RFC 9529 example; works with lakers. No independent review. |
 | [9668](https://www.rfc-editor.org/rfc/rfc9668) | EDHOC with OSCORE | Part | The combined request (option 21), tested with aiocoap. |
 | [9952](https://www.rfc-editor.org/rfc/rfc9952) | ALPN for CoAP over DTLS | No | |
@@ -65,7 +66,7 @@ Checked on 2026-12-25 against the [RFC Editor index](https://www.rfc-editor.org/
 | [9202](https://www.rfc-editor.org/rfc/rfc9202) | DTLS profile of ACE | No |  |
 | [9430](https://www.rfc-editor.org/rfc/rfc9430) | TLS for the DTLS profile | No |  |
 | [9594](https://www.rfc-editor.org/rfc/rfc9594) | Keys for groups | No | Its profile for Group OSCORE is not an RFC yet. |
-| [9148](https://www.rfc-editor.org/rfc/rfc9148) | Certificates over CoAP (EST) | No | It needs DTLS in the library. Ours is in the gateway. |
+| [9148](https://www.rfc-editor.org/rfc/rfc9148) | Certificates over CoAP (EST) | No | A client could use `dtls` for it. We have not started. |
 | [9908](https://www.rfc-editor.org/rfc/rfc9908) | EST attributes | No |  |
 | [9482](https://www.rfc-editor.org/rfc/rfc9482) | CMP over CoAP | No | You can carry CMP messages as a payload. We have not tested it. |
 | [9483](https://www.rfc-editor.org/rfc/rfc9483) | Lightweight CMP profile | No |  |
@@ -96,6 +97,6 @@ registries and identifiers.
 1. Observe, TCP and `proxy` in the gateway.
 2. TCP, Q-Block, EDHOC and groups in the TypeScript and Python packages.
 3. More EDHOC methods. Keys for groups when the profile for Group OSCORE is an RFC.
-4. DTLS 1.3, then EST. SCHC if somebody needs it.
+4. Raw public keys, and shared keys with DTLS 1.3. Then EST. SCHC if somebody needs it.
 
 Internet drafts, such as publish-subscribe, wait until they are RFCs.

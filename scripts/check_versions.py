@@ -12,7 +12,7 @@ def toml(path):
     return re.search(r'^version = "(.+)"$', (root / path).read_text(), re.M)[1]
 
 
-versions = {p: toml(p) for p in ("Cargo.toml", "bindings/python/Cargo.toml", "bindings/python/pyproject.toml", "bindings/wasm/Cargo.toml")}
+versions = {p: toml(p) for p in ("Cargo.toml", "dtls/Cargo.toml", "bindings/python/Cargo.toml", "bindings/python/pyproject.toml", "bindings/wasm/Cargo.toml", "bindings/wasm-dtls/Cargo.toml", "bindings/shared/Cargo.toml")}
 versions["bindings/typescript/package.json"] = json.loads((root / "bindings/typescript/package.json").read_text())["version"]
 tag = sys.argv[1].removeprefix("refs/tags/v") if sys.argv[1:] and sys.argv[1].startswith("refs/tags/v") else None
 print(versions, tag or "no tag")

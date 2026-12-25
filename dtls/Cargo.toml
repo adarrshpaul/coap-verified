@@ -1,0 +1,86 @@
+[package]
+name = "coap-verified-dtls"
+authors = ["Martin Algesten (the original, dimpl)", "the coap-verified authors"]
+description = "A copy of dimpl 0.10.0 (DTLS 1.2/1.3, sans-I/O) with the changes that CoAP needs. See PATCHES.md."
+version = "0.3.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/adarrshpaul/coap-verified"
+readme = "PATCHES.md"
+keywords = ["dtls", "coap", "psk", "sans-io"]
+categories = ["network-programming", "cryptography", "security"]
+
+# MSRV
+rust-version = "1.89.0"
+
+# The name in code stays the same, so that a comparison with the original is easy.
+[lib]
+name = "dimpl"
+
+[features]
+default = ["rust-crypto"]
+
+# Pure Rust crypto provider
+rust-crypto = [
+            "dep:aes-gcm", "dep:chacha20poly1305", "dep:chacha20", "dep:p256",
+            "dep:p384", "dep:x25519-dalek", "dep:sha2", "dep:hmac", "dep:hkdf",
+            "dep:ecdsa", "dep:ml-kem",
+            "dep:ccm", "dep:aes",
+            "_crypto-common"
+]
+
+# Internal for all cryptos
+_crypto-common = ["dep:der", "dep:pkcs8", "dep:sec1", "dep:signature", "dep:spki", "dep:x509-cert"]
+
+# Self-signed certificate generation.
+# rcgen only encodes the certificate: the crypto provider generates the key, draws the serial
+# number and signs. Pair it with a provider feature or an installed default provider.
+rcgen = ["dep:rcgen"]
+
+[dependencies]
+log = "0.4.29"
+nom = { version = "8", default-features = false, features = ["std"] }
+once_cell = "1.21.3"
+rand = "0.10"
+time = { version = "0.3", features = ["formatting"] }
+arrayvec = "0.7.6"
+subtle = "2.6"
+zeroize = "1.9"
+# std::time::Instant::now() panics in a browser and in a Worker.
+web-time = "1.1"
+
+der = { version = "0.8", optional = true }
+pkcs8 = { version = "0.11", features = ["pem"], optional = true }
+sec1 = { version = "0.8", optional = true }
+signature = { version = "3", optional = true }
+spki = { version = "0.8", optional = true }
+x509-cert = { version = "0.3", default-features = false, optional = true }
+
+# RustCrypto backend
+aes-gcm = { version = "0.11", optional = true }
+p256 = { version = "0.14", optional = true, features = ["ecdh"] }
+p384 = { version = "0.14", optional = true, features = ["ecdh"] }
+sha2 = { version = "0.11", optional = true }
+hmac = { version = "0.13", optional = true }
+hkdf = { version = "0.13", optional = true }
+ecdsa = { version = "0.17", optional = true, features = ["algorithm", "pkcs8"] }
+chacha20poly1305 = { version = "0.11", optional = true }
+chacha20 = { version = "0.10", optional = true }
+ccm = { version = "0.6", default-features = false, optional = true }
+aes = { version = "0.9", optional = true }
+x25519-dalek = { version = "3", optional = true, features = ["getrandom", "static_secrets"] }
+ml-kem = { version = "0.3.4", optional = true, features = ["getrandom", "zeroize"] }
+
+# certificate generation
+rcgen = { version = "0.14.7", default-features = false, optional = true }
+
+[dev-dependencies]
+openssl = "0.10.80"
+libc = "0.2"
+env_logger = "0.11.9"
+x509-parser = "0.18"
+bytes = "1"
+
+[lints.rust]
+# The provider for aws-lc-rs is not in this copy.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("aws-lc-rs"))'] }

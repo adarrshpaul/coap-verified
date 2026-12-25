@@ -31,7 +31,23 @@ async with await connect("coap://192.0.2.7") as lamp:
         print(news.response.text())
 ```
 
-It repeats lost messages and joins large bodies. `keys` or `login` encrypt each request. There is no DTLS in it.
+It repeats lost messages and joins large bodies. `keys` or `login` encrypt each request with OSCORE.
+
+## DTLS
+
+```python
+from coap_verified import SharedKey
+
+# 16 random bytes for each device. `request.identity` is then "lamp-7".
+server = await app.serve_dtls("0.0.0.0", devices={"lamp-7": key})
+
+lamp = await connect("coaps://192.0.2.7", dtls=SharedKey("lamp-7", key))
+```
+
+With certificates (PEM, ECDSA only), the server has `certificate=Certificate(chain, key)`, and `client_ca` if devices must
+have one too. The client has `dtls=Certificates(ca, certificate)`. It uses DTLS 1.3, or 1.2 if the server has nothing newer.
+A device with a Connection ID keeps its session after a new address. Lists of withdrawn certificates are not read, and nobody
+outside the project has reviewed this code.
 
 ## More modules
 

@@ -35,12 +35,15 @@
 | Both of our servers send the same bytes in random conversations | [`fixed`](../tests/fixed.rs) |
 | Clock jumps, largest block numbers, wrong UTF-8 | [`pockets`](../tests/pockets.rs) |
 | CoAP over TCP: streams cut at any byte, bodies up to 40 kB in both directions, peers that never read | [`connection`](../tests/connection.rs) |
-| CoAP over TCP with aiocoap and libcoap, each as client and as server | [`tcp.py`](../tests/interop/tcp.py) |
+| CoAP over TCP and TLS with aiocoap and libcoap, each as client and as server | [`tcp.py`](../tests/interop/tcp.py), [`tls.py`](../tests/interop/tls.py) |
 | Floods, limits, bad uploads, expiry | [`network_scenarios`](../tests/network_scenarios.rs), [`server_rules`](../tests/server_rules.rs) |
 | The independent aiocoap client against seven server setups | [`tests/interop`](../tests/interop) |
 | The independent libcoap client with DTLS: wrong keys, false certificates, removed devices, loss, floods, shutdown | [`secure.py`](../tests/interop/secure.py) |
 | DTLS attacks: false addresses, replay, damaged records, handshake floods | gateway: [`dtls.rs`](../gateway/src/dtls.rs), library: [`dtls`](../tests/dtls.rs) |
-| DTLS of the library with libcoap, as client and as server | [`dtls.py`](../tests/interop/dtls.py) |
+| DTLS of the library with libcoap, as client and as server, in three languages | [`dtls.py`](../tests/interop/dtls.py) |
+| Certificates: DTLS 1.2 and 1.3 with OpenSSL and libcoap, false servers and false devices, in three languages | [`dtls_certificates.py`](../tests/interop/dtls_certificates.py), [`dtls_certificates`](../tests/dtls_certificates.rs) |
+| DTLS in TypeScript and Python: refused settings, a new address, removed devices, restarts | [`dtls.test.mjs`](../bindings/typescript/test/dtls.test.mjs), [`test_dtls.py`](../bindings/python/tests/test_dtls.py) |
+| The tests of dimpl for our copy of it, and Connection IDs | [`dtls/tests`](../dtls/tests) |
 | Cloud modules with mock APIs, and each function package as its platform calls it | [`deploy`](../deploy) |
 | Exact limits and rare paths that mutation testing showed were unguarded, and a recount of all memory counters after each random step | [`precise_rules`](../tests/precise_rules.rs), [`endpoint_audit`](../src/endpoint_audit.rs) |
 | OSCORE test vectors of RFC 8613, replay, and every single-bit change of a message | [`oscore`](../tests/oscore.rs) |
@@ -59,7 +62,7 @@
 | The same in both packages with aiocoap and libcoap: 57 checks for each language | [`programs.py`](../tests/interop/programs.py) |
 | Link lists and the translation to HTTP | [`links_and_http`](../tests/links_and_http.rs) |
 | EDHOC with lakers and aiocoap, Q-Block with libcoap, groups with aiocoap | [`edhoc.py`](../tests/interop/edhoc.py), [`qblock.py`](../tests/interop/qblock.py), [`group.py`](../tests/interop/group.py) |
-| DTLS Connection IDs with Mbed TLS | [`cid.py`](../tests/interop/cid.py) |
+| DTLS Connection IDs with Mbed TLS: gateway and library | [`cid.py`](../tests/interop/cid.py), [`cid_library.py`](../tests/interop/cid_library.py) |
 | The 46 ETSI tests of the Eclipse Californium checker | [`etsi.py`](../tests/interop/etsi.py) |
 | Wireshark's dissector reads our messages (CI) | [`check_tshark.sh`](../scripts/check_tshark.sh) |
 | Keys in freed memory | [`key_wipe`](../tests/key_wipe.rs) |
@@ -71,7 +74,7 @@
 ## Run them
 
 ```bash
-cargo test --features group
+cargo test --features group,dtls,algorithms
 ```
 
 The packages need Node 20 or later, `wasm-pack` and `maturin`:

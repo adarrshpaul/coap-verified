@@ -40,6 +40,10 @@ class DeviceKeys:
     """16 random bytes or more, different for each device. Not a password."""
     master_salt: bytes = b""
     server_id: bytes = b"\x53"
+    algorithm: str = "AES-CCM-16-64-128"
+    """The name in the COSE registry. Both sides must have the same one. The others are
+    ``AES-CCM-16-64-256``, ``AES-CCM-16-128-128``, ``AES-CCM-16-128-256``, ``A128GCM``, ``A256GCM``
+    and ``ChaCha20/Poly1305``. With the last three, an ID has at most 6 bytes."""
 
     def __repr__(self) -> str:
         return f"DeviceKeys(name={self.name!r})"
@@ -235,7 +239,7 @@ class SecureApp(App):
     @staticmethod
     def _crypto(kid: bytes, context: Optional[bytes], d: DeviceKeys) -> Tuple[_core.OscoreKeys, _core.StoreCipher]:
         return (
-            _core.OscoreKeys(d.master_secret, d.master_salt, d.server_id, kid, context),
+            _core.OscoreKeys(d.master_secret, d.master_salt, d.server_id, kid, context, d.algorithm),
             _core.StoreCipher(d.master_secret, d.master_salt, kid),
         )
 

@@ -109,6 +109,30 @@ test('SecureApp and a client that keeps its numbers', async (t) => {
   assert.equal((await plain.get('/who')).code, '4.01');
 });
 
+test('each algorithm works, and both sides must have the same one', async (t) => {
+  const use = closer(t);
+  const { app } = lamp();
+  let device = { name: 'client-1', masterSecret: secret() };
+  const keys = (kid) => (kid[0] === 1 ? device : undefined);
+  const secure = use(await serveUdp(new SecureApp(app, { keys, store: memoryStore() }), { port: 0 }));
+  const renew = use(await serveUdp(new RenewApp(app, { keys }), { port: 0 }));
+  const own = { masterSecret: secret(), clientId: Uint8Array.of(1) };
+  let number = 0;
+  const store = { load: () => number, save: (n) => void (number = n) };
+  const names = ['AES-CCM-16-64-128', 'AES-CCM-16-64-256', 'AES-CCM-16-128-128', 'AES-CCM-16-128-256', 'A128GCM', 'A256GCM', 'ChaCha20/Poly1305'];
+  for (const [i, algorithm] of names.entries()) {
+    device = { ...device, algorithm };
+    for (const [server, numbers] of [[secure, store], [renew, 'renew']]) {
+      const uri = `coap://127.0.0.1:${server.port}`;
+      const client = use(await connect(uri, { keys: { ...own, numbers, algorithm } }));
+      assert.equal(Buffer.from((await client.get('/who')).payload).toString(), 'client-1', algorithm);
+      const wrong = use(await connect(uri, { keys: { ...own, numbers, algorithm: names[(i + 1) % 7] } }));
+      await assert.rejects(wrong.get('/who'), (e) => ['unprotected', 'rejected'].includes(e.reason), algorithm);
+    }
+  }
+  await assert.rejects(connect('coap://127.0.0.1:5', { keys: { ...own, numbers: 'renew', algorithm: 'AES' } }), /unknown algorithm/);
+});
+
 test('RenewApp: both sides can start again, and a device can lose its keys', async (t) => {
   const use = closer(t);
   const { app, state } = lamp();

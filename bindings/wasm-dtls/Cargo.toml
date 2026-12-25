@@ -1,0 +1,19 @@
+[package]
+name = "coap-verified-wasm-dtls"
+version = "0.3.0"
+edition = "2021"
+description = "DTLS for the npm package of coap-verified, in a WebAssembly file of its own"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/adarrshpaul/coap-verified"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+coap-verified = { path = "../..", default-features = false }
+coap-verified-shared = { path = "../shared", features = ["dtls"] }
+# The DTLS crate gets its random numbers here. The feature takes them from the JavaScript runtime.
+getrandom = { version = "0.4", features = ["wasm_js"] }
+js-sys = "0.3.107"
+wasm-bindgen = "0.2.130"

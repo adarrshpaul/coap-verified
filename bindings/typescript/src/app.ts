@@ -58,8 +58,8 @@ export class CoapRequest {
     raw: RawRequest,
     readonly params: Readonly<Record<string, string>>,
     /**
-     * The device name that coap-gateway verified with DTLS. It is set only if the app has a
-     * `token`, because without a token any caller could send a false name.
+     * The device name that `serveDtls` or coap-gateway verified. From a gateway it is set only if the
+     * app has a `token`, because without a token any caller could send a false name.
      */
     readonly identity?: string,
     /** With `SecureApp`: the same for each repetition of this request, on all servers. */
@@ -148,7 +148,7 @@ export interface CoapAppOptions {
   /**
    * Called with each request before its handler, also for `/.well-known/core`. Return `true` to
    * permit it. Any other result gives 4.03 (Forbidden), and an exception gives 5.00.
-   * `request.identity` is the device name that coap-gateway verified.
+   * `request.identity` is the device name that `serveDtls` or coap-gateway verified.
    */
   authorize?: (request: CoapRequest) => boolean | Promise<boolean>;
   /** `false` hides the list of resources at `/.well-known/core`. */

@@ -1,7 +1,7 @@
 //! RFC 8613 Appendix C test vectors, and attacks on the server side.
 #![cfg(feature = "oscore")]
 
-use coap_verified::oscore::{Binding, Context, OscoreError, State};
+use coap_verified::oscore::{Algorithm, Binding, Context, Material, OscoreError, State};
 use coap_verified::server::{accept, Incoming, Policy, Request, Response};
 use coap_verified::{Code, Message, OptionNumber as N, Type};
 use hex_literal::hex;
@@ -228,12 +228,158 @@ fn limits() {
         last.protect_request(&plain).unwrap_err(),
         OscoreError::SequenceExhausted
     );
-    let proxy = plain.option(N::PROXY_URI, b"coap://a/b");
+    let proxy = plain.option(N::PROXY_URI, b"coap://a/../%2e%2e/b#c");
     assert_eq!(
         client().protect_request(&proxy).unwrap_err(),
         OscoreError::ProxyUri
     );
     assert!(!format!("{:?}", client()).contains("key"));
+}
+
+fn values(options: &[(u16, Vec<u8>)], number: u16) -> Vec<&[u8]> {
+    let found = options.iter().filter(|(n, _)| *n == number);
+    found.map(|(_, v)| &v[..]).collect()
+}
+
+/// The example of section 4.1.3.3, and options that have less priority than Proxy-Uri.
+#[test]
+fn a_proxy_sees_the_server_but_not_the_path() {
+    let request = Message::new(Type::Confirmable, Code::GET, 1)
+        .option(N::URI_HOST, b"other")
+        .option(N::URI_PORT, &[1])
+        .option(N::URI_PATH, b"other")
+        .option(N::URI_QUERY, b"other")
+        .option(N::PROXY_URI, b"coap://example.com/resource?q=1")
+        .option(N::ACCEPT, b"");
+    let (sent, _) = client().protect_request(&request).unwrap();
+    assert_eq!(values(&sent.options, N::PROXY_URI), [b"coap://example.com"]);
+    for hidden in [
+        N::URI_HOST,
+        N::URI_PORT,
+        N::URI_PATH,
+        N::URI_QUERY,
+        N::ACCEPT,
+    ] {
+        assert!(values(&sent.options, hidden).is_empty(), "{hidden}");
+    }
+    let on_the_way = sent.to_vec().unwrap();
+    assert!(!on_the_way.windows(8).any(|w| w == b"resource"));
+
+    // The proxy removes Proxy-Uri.
+    let mut arrived = sent;
+    arrived.options.retain(|(n, _)| *n != N::PROXY_URI);
+    let arrived = outer(&arrived.to_vec().unwrap());
+    let (inner, _) = server().open(&arrived, &policy()).unwrap();
+    assert_eq!(
+        (inner.path(), inner.query()),
+        (vec!["resource".into()], vec!["q=1".into()])
+    );
+    assert!(inner.option(N::ACCEPT).is_some());
+
+    let uri = b"coap://[2001:db8::1]:61616/a?b";
+    let request = Message::new(Type::Confirmable, Code::GET, 1).option(N::PROXY_URI, uri);
+    let (sent, _) = client().protect_request(&request).unwrap();
+    let address = values(&sent.options, N::PROXY_URI);
+    assert_eq!(address, [b"coap://[2001:db8::1]:61616"]);
+}
+
+/// A server that is not a proxy refuses the option, also if it is only outside.
+#[test]
+fn a_server_refuses_proxy_uri_with_oscore() {
+    let request = Message::new(Type::Confirmable, Code::GET, 1).option(N::PROXY_URI, b"coap://a/b");
+    let (sent, _) = client().protect_request(&request).unwrap();
+    assert!(!matches!(
+        accept(&sent.to_vec().unwrap(), &policy()),
+        Incoming::Request(_)
+    ));
+}
+
+#[cfg(feature = "algorithms")]
+#[test]
+fn each_algorithm_protects_both_directions() {
+    let request = Message::new(Type::Confirmable, Code::POST, 1)
+        .option(N::URI_PATH, b"door")
+        .payload(b"open");
+    let mut seen = std::collections::BTreeSet::new();
+    for algorithm in Algorithm::ALL {
+        let make = |a, own: &[u8], other: &[u8]| {
+            Context::with_algorithm(a, &SECRET, &SALT, own, other, None).unwrap()
+        };
+        let (mut client, mut server) = (make(algorithm, &[], &[1]), make(algorithm, &[1], &[]));
+        let (sent, mut binding) = client.protect_request(&request).unwrap();
+        // Tag: 8 or 16 bytes. Code, option, marker and payload: 11 bytes.
+        let long = algorithm.nonce_len() == 12 || matches!(algorithm.id(), 30 | 31);
+        assert_eq!(
+            sent.payload.len(),
+            if long { 27 } else { 19 },
+            "{algorithm:?}"
+        );
+        assert!(seen.insert(sent.payload.clone()));
+
+        for i in 0..sent.payload.len() {
+            let mut changed = sent.clone();
+            changed.payload[i] ^= 1;
+            let changed = outer(&changed.to_vec().unwrap());
+            assert!(
+                server.open(&changed, &policy()).is_err(),
+                "{algorithm:?} {i}"
+            );
+        }
+        let arrived = outer(&sent.to_vec().unwrap());
+        for other in Algorithm::ALL.into_iter().filter(|a| *a != algorithm) {
+            assert!(make(other, &[1], &[]).open(&arrived, &policy()).is_err());
+        }
+        let (inner, mut bound) = server.open(&arrived, &policy()).unwrap();
+        assert_eq!(
+            (inner.path(), &inner.payload[..]),
+            (vec!["door".into()], &b"open"[..])
+        );
+
+        // The first response has the nonce of the request, and the second has its own.
+        for text in [b"one", b"two"] {
+            let sealed = server.seal(&mut bound, &Response::content(0, text));
+            let answer = Message {
+                code: sealed.code,
+                options: sealed.options,
+                payload: sealed.payload,
+                ..request.clone()
+            };
+            let opened = client.unprotect_response(&mut binding, &answer).unwrap();
+            assert_eq!(opened.payload, text);
+        }
+    }
+}
+
+#[test]
+fn an_algorithm_sets_the_length_of_the_ids() {
+    for algorithm in Algorithm::ALL {
+        assert_eq!(Algorithm::from_id(algorithm.id().into()), Some(algorithm));
+        let make = |id: &[u8]| {
+            Context::with_algorithm(algorithm, &SECRET, &SALT, id, &[1], None).map(|_| ())
+        };
+        let longest = algorithm.nonce_len() - 6;
+        let available = cfg!(feature = "algorithms") || algorithm == Algorithm::default();
+        let expected = if available {
+            Ok(())
+        } else {
+            Err(OscoreError::UnknownAlgorithm)
+        };
+        assert_eq!(make(&vec![7; longest]), expected);
+        assert_eq!(make(&vec![7; longest + 1]), Err(OscoreError::InvalidId));
+    }
+    assert_eq!(Algorithm::from_id(2), None);
+}
+
+#[test]
+fn the_material_of_a_token_names_its_algorithm() {
+    let mut material = Material::new(b"1", &SECRET);
+    for algorithm in Algorithm::ALL {
+        material.algorithm = algorithm;
+        assert_eq!(
+            Material::from_value(&material.to_value()),
+            Some(material.clone())
+        );
+    }
 }
 
 /// A program can use the AES hardware of its chip.
@@ -245,19 +391,20 @@ fn the_cipher_can_be_replaced() {
     static CALLS: AtomicU32 = AtomicU32::new(0);
     struct Chip(SoftwareAes);
     impl Cipher for Chip {
-        fn new(key: &[u8; 16]) -> Self {
-            Self(SoftwareAes::new(key))
+        fn new(algorithm: Algorithm, key: &[u8]) -> Option<Self> {
+            SoftwareAes::new(algorithm, key).map(Self)
         }
-        fn encrypt(&self, nonce: &[u8; 13], aad: &[u8], text: &[u8]) -> Option<Vec<u8>> {
+        fn encrypt(&self, nonce: &[u8], aad: &[u8], text: &[u8]) -> Option<Vec<u8>> {
             CALLS.fetch_add(1, Relaxed);
             self.0.encrypt(nonce, aad, text)
         }
-        fn decrypt(&self, _: &[u8; 13], _: &[u8], _: &[u8]) -> Option<Vec<u8>> {
+        fn decrypt(&self, _: &[u8], _: &[u8], _: &[u8]) -> Option<Vec<u8>> {
             None
         }
     }
     let request = Message::new(Type::Confirmable, Code::GET, 1).option(11, b"a");
-    let mut chip = Context::<Chip>::with_cipher(&SECRET, &[], &[1], &[2], None).unwrap();
+    let mut chip =
+        Context::<Chip>::with_cipher(Algorithm::default(), &SECRET, &[], &[1], &[2], None).unwrap();
     let mut software = Context::new(&SECRET, &[], &[1], &[2], None).unwrap();
     let (a, mut binding) = chip.protect_request(&request).unwrap();
     assert_eq!(a, software.protect_request(&request).unwrap().0);

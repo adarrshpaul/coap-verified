@@ -1,7 +1,7 @@
 """OSCORE, Observe and Echo with independent implementations: aiocoap and libcoap.
 
 Needs `aiocoap[oscore]`, coap-client and coap-server (libcoap with OSCORE), and
-`cargo build --examples --features oscore`. The keys are those of RFC 8613 Appendix C.
+`cargo build --examples --features algorithms`. The keys are those of RFC 8613 Appendix C.
 """
 
 import asyncio
@@ -21,6 +21,11 @@ from aiocoap import oscore
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 BIN = ROOT / "target/debug/examples"
 SECRET, SALT = "0102030405060708090a0b0c0d0e0f10", "9e7ca92223786340"
+# The COSE numbers.
+ALGORITHMS = {
+    "AES-CCM-16-64-256": 11, "AES-CCM-16-128-128": 30, "AES-CCM-16-128-256": 31,
+    "A128GCM": 1, "A256GCM": 3, "ChaCha20/Poly1305": 24,
+}
 checks = 0
 
 
@@ -67,9 +72,10 @@ def run(*cmd, stdin=b"", **env):
     return p.stdout, p.stderr.decode(errors="replace")
 
 
-def aiocoap_context(folder, secret=SECRET):
+def aiocoap_context(folder, secret=SECRET, algorithm="AES-CCM-16-64-128"):
     folder.mkdir()
-    settings = {"sender-id_hex": "", "recipient-id_hex": "01", "secret_hex": secret, "salt_hex": SALT}
+    settings = {"sender-id_hex": "", "recipient-id_hex": "01", "secret_hex": secret, "salt_hex": SALT,
+                "algorithm": algorithm}
     (folder / "settings.json").write_text(json.dumps(settings))
     return oscore.FilesystemSecurityContext(str(folder))
 
@@ -107,6 +113,15 @@ async def with_aiocoap(uri, tmp):
         check("aiocoap, wrong key is refused", not r.code.is_successful(), r)
     except (oscore.ProtectionInvalid, aiocoap.error.Error) as e:
         check(f"aiocoap, wrong key is refused ({type(e).__name__})", True)
+    await ctx.shutdown()
+
+
+async def algorithm_with_aiocoap(uri, tmp, algorithm):
+    ctx = await aiocoap.Context.create_client_context()
+    ctx.client_credentials[uri + "/*"] = aiocoap_context(tmp / str(ALGORITHMS[algorithm]), algorithm=algorithm)
+    for path, code, payload in (("/echo", aiocoap.POST, b"secret \xff text"), ("/large", aiocoap.GET, b"")):
+        r = await asyncio.wait_for(ctx.request(aiocoap.Message(code=code, uri=uri + path, payload=payload)).response, 10)
+        check(f"aiocoap, {algorithm} {path}", r.payload == (payload or b"\xff" * 3000), r)
     await ctx.shutdown()
 
 
@@ -164,6 +179,13 @@ def main():
     with running(server, "-A", "127.0.0.1", "-p", port, "-E", conf):
         out, err = run(BIN / "client", f"127.0.0.1:{port}", "get", "/time", OSCORE="1")
         check("our client, OSCORE to libcoap", "2.05" in err and out, (out, err))
+
+    for algorithm, number in ALGORITHMS.items():
+        port = free_port()
+        with running(BIN / "secure_server", f"127.0.0.1:{port}", NO_ADDRESS_CHECK="1", ALGORITHM=str(number)):
+            asyncio.run(algorithm_with_aiocoap(f"coap://127.0.0.1:{port}", tmp, algorithm))
+    # Not with libcoap 4.3.5: it makes keys of 16 bytes for each algorithm (CONTEXT_KEY_LEN), so its
+    # AES-256 does not work with ours or with aiocoap.
     print(f"{checks} checks passed")
 
 

@@ -15,6 +15,6 @@ openssl = "0.10.83"
 quinn-udp = { version = "0.6.3", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-coap-verified = { path = "..", version = "0.2.0" }
+coap-verified = { path = "..", version = "0.3.0" }
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls"] }
 tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal"] }

@@ -246,7 +246,7 @@ impl core::fmt::Debug for TokenKey {
 
 impl TokenKey {
     pub fn new(key: &[u8; 16]) -> Self {
-        Self(SoftwareAes::new(key))
+        Self(SoftwareAes::ccm(key))
     }
 
     /// Makes a token. `nonce` must be random and new each time.
@@ -284,7 +284,7 @@ impl TokenKey {
     ) -> Result<Vec<u8>, TokenError> {
         let fields = Value::parse(header).map_err(|_| TokenError::NotAToken)?;
         let iv = iv.or_else(|| fields.get(5)?.as_bytes());
-        let nonce = iv.and_then(|iv| iv.try_into().ok());
+        let nonce = iv;
         // 2 is a list of fields that the reader must know.
         let known = fields.get(1) == Some(&10.into()) && fields.get(2).is_none();
         let nonce = nonce.filter(|_| known).ok_or(TokenError::NotAToken)?;

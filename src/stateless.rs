@@ -21,7 +21,7 @@
 
 use alloc::vec::Vec;
 
-use crate::oscore::{Cipher, SoftwareAes};
+use crate::oscore::{Algorithm, Cipher, SoftwareAes};
 
 /// A response is accepted for this number of newest requests.
 pub const WINDOW: u64 = 1024;
@@ -39,14 +39,19 @@ pub struct Tokens<C = SoftwareAes> {
 impl Tokens {
     /// Refuses responses that come more than `max_age` milliseconds after the request.
     pub fn new(key: &[u8; 16], max_age: u64) -> Self {
-        Self::with_cipher(key, max_age)
+        Self::from_cipher(SoftwareAes::ccm(key), max_age)
     }
 }
 
 impl<C: Cipher> Tokens<C> {
-    pub fn with_cipher(key: &[u8; 16], max_age: u64) -> Self {
+    /// `None`: the cipher does not have AES-CCM-16-64-128.
+    pub fn with_cipher(key: &[u8; 16], max_age: u64) -> Option<Self> {
+        C::new(Algorithm::default(), key).map(|cipher| Self::from_cipher(cipher, max_age))
+    }
+
+    fn from_cipher(cipher: C, max_age: u64) -> Self {
         Self {
-            cipher: C::new(key),
+            cipher,
             next: 0,
             max_age,
             answered: [0; WORDS],

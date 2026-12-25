@@ -45,7 +45,13 @@ class RenewApp(SealedApp):
             return None, _refusal(0x81, "Security context not found")
         if device is None:
             device = keys, Handle(
-                "renew.server", keys.master_secret, keys.master_salt, keys.server_id, kid, secrets.token_bytes(32)
+                "renew.server",
+                keys.master_secret,
+                keys.master_salt,
+                keys.server_id,
+                kid,
+                secrets.token_bytes(32),
+                keys.algorithm,
             )
             self._devices[kid] = device
         server = device[1]

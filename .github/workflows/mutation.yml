@@ -12,13 +12,14 @@ permissions:
 
 jobs:
   mutants:
-    name: part ${{ matrix.part }} of 12
+    name: part ${{ matrix.part }} of 20
     runs-on: ubuntu-latest
     timeout-minutes: 350
     strategy:
       fail-fast: false
+      max-parallel: 10 # The checks of pull requests need machines too.
       matrix:
-        part: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+        part: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
@@ -34,9 +35,9 @@ jobs:
           set +e
           # Some changes make a loop that takes all the memory, and GitHub then stops the whole part.
           ulimit -v 7000000
-          cargo mutants -p coap-verified --features group --jobs 2 --timeout 120 \
+          cargo mutants -p coap-verified --features group,dtls,algorithms --jobs 2 --timeout 240 \
             --exclude 'src/proofs.rs' --exclude 'src/*_audit.rs' --exclude 'src/edhoc_vectors.rs' \
-            --shard ${{ matrix.part }}/12 -o /tmp/result -- --lib --tests
+            --shard ${{ matrix.part }}/20 -o /tmp/result -- --lib --tests
           code=$?
           cd /tmp/result/mutants.out 2> /dev/null || exit $code
           {

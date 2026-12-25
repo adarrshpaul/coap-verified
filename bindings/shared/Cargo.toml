@@ -1,10 +1,14 @@
 [package]
 name = "coap-verified-shared"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "What the TypeScript and Python packages of coap-verified have in common"
 license = "MIT OR Apache-2.0"
 publish = false
 
+[features]
+# In the npm package, this is a separate WebAssembly file.
+dtls = ["coap-verified/dtls"]
+
 [dependencies]
-coap-verified = { path = "../..", default-features = false, features = ["oscore"] }
+coap-verified = { path = "../..", default-features = false, features = ["algorithms"] }

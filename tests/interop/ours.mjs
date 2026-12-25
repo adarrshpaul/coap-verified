@@ -1,4 +1,5 @@
 // The same programs as in examples/*.rs, with the TypeScript package. See programs.py.
+import { readFileSync } from 'node:fs';
 import { setTimeout as sleep } from 'node:timers/promises';
 
 const dist = new URL('../../bindings/typescript/dist/', import.meta.url);
@@ -20,6 +21,38 @@ const serve = async (app, address) => {
 };
 
 const programs = {
+  async dtls(role, address, ...more) {
+    const read = (name) => readFileSync(name, 'utf8');
+    const own = ([chain, key]) => ({ chain: read(chain), key: read(key) });
+    const [identity, key] = ['lamp-7', Buffer.from('public test key!')];
+    if (role === 'serve') {
+      const { serveDtls } = await load('dtls');
+      const app = new CoapApp();
+      app.get('/clock', () => String(Math.floor(process.uptime())), { obs: true });
+      app.get('/large', () => new Uint8Array(3000).fill(0xff));
+      app.post('/echo', (r) => r.payload);
+      const server = await serveDtls(app, {
+        ...split(address),
+        devices: { [identity]: key },
+        ...(more[0] && { certificate: own(more) }),
+        ...(more[2] && { clientCa: read(more[2]) }),
+        onConnect: (s) => console.log(`connected: "${s.identity ?? ''}" with DTLS ${s.version.replace('.', '')}`),
+      });
+      console.log(`listening on ${address}`);
+      setInterval(() => server.notify('/clock'), 1000);
+      return;
+    }
+    const [path, name, ca, ...mine] = more;
+    const dtls = name ? { server: name, ca: read(ca), ...(mine[0] && { certificate: own(mine) }) } : { identity, key };
+    const client = await connect(`coaps://${address}`, { dtls });
+    try {
+      const r = await client.get(`/${path}`);
+      console.log(r.code, Buffer.from(r.payload).toString());
+    } finally {
+      client.close();
+    }
+  },
+
   async directory(first, address, name, links) {
     const { Registration, ResourceDirectory } = await load('directory');
     if (first !== 'register') return serve(new ResourceDirectory({ fresh: false, simple: true }), first);

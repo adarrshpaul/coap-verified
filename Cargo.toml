@@ -1,6 +1,6 @@
 [package]
 name = "coap-verified"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 rust-version = "1.88"
 description = "Strict, sans-I/O CoAP (RFC 7252) codec and server core for devices, servers and serverless functions"
@@ -8,7 +8,7 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/adarrshpaul/coap-verified"
 keywords = ["coap", "iot", "no_std", "serverless", "rfc7252"]
 categories = ["network-programming", "embedded", "no-std"]
-exclude = ["okf", "deploy", "docs/images", "bindings", "gateway", "demo", "fuzz", ".github", "tests/evidence_links.rs"]
+exclude = ["/okf", "/dtls", "/deploy", "/docs/images", "/bindings", "/gateway", "/demo", "/fuzz", "/.github", "/tests/evidence_links.rs"]
 
 [features]
 default = ["std"]
@@ -16,20 +16,28 @@ std = ["alloc"]
 alloc = []
 # Object security (RFC 8613). Uses the RustCrypto crates.
 oscore = ["alloc", "dep:aes", "dep:ccm", "dep:hkdf", "dep:sha2", "dep:zeroize"]
+# More algorithms for OSCORE: AES-256, GCM, ChaCha20. The mandatory one is always there.
+algorithms = ["oscore", "dep:aes-gcm", "dep:chacha20poly1305"]
 # Key exchange for OSCORE (RFC 9528 and RFC 9668).
 edhoc = ["oscore", "dep:p256"]
 # Encryption for groups (RFC 10021).
 group = ["edhoc", "p256/ecdsa"]
-# DTLS 1.2 with shared keys (RFC 7252 section 9). Needs Rust 1.89.
-dtls = ["std", "dep:dimpl"]
+# DTLS 1.2 and 1.3 with shared keys and certificates (RFC 7252 section 9). Needs Rust 1.89.
+dtls = ["std", "dep:dimpl", "dep:p256", "p256/ecdsa", "dep:p384", "dep:pki-types", "dep:sha2", "dep:web-time", "dep:webpki"]
 
 [dependencies]
 aes = { version = "0.9.1", default-features = false, features = ["zeroize"], optional = true }
+aes-gcm = { version = "0.11", default-features = false, features = ["aes", "alloc", "zeroize"], optional = true }
 ccm = { version = "0.6", default-features = false, features = ["alloc"], optional = true }
-dimpl = { version = "0.10", default-features = false, features = ["rust-crypto"], optional = true }
+chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc"], optional = true }
+dimpl = { package = "coap-verified-dtls", version = "0.3.0", path = "dtls", optional = true }
 hkdf = { version = "0.13", default-features = false, optional = true }
 p256 = { version = "0.14", default-features = false, features = ["ecdh"], optional = true }
+p384 = { version = "0.14", default-features = false, features = ["ecdsa"], optional = true }
 sha2 = { version = "0.11", default-features = false, optional = true }
+web-time = { version = "1.1", optional = true }
+pki-types = { package = "rustls-pki-types", version = "1.12", default-features = false, features = ["std"], optional = true }
+webpki = { package = "rustls-webpki", version = "0.103.13", default-features = false, features = ["std"], optional = true }
 zeroize = { version = "1.8", default-features = false, features = ["alloc"], optional = true }
 
 [dev-dependencies]
@@ -37,7 +45,9 @@ proptest = "1.4"
 hex-literal = "1.1"
 coap-lite = "0.13"
 hkdf = "0.13"
-p256 = { version = "0.14", default-features = false, features = ["ecdh"] }
+p256 = { version = "0.14", default-features = false, features = ["ecdh", "ecdsa", "pkcs8"] }
+p384 = { version = "0.14", default-features = false, features = ["ecdsa", "pkcs8"] }
+rcgen = { version = "0.14.7", default-features = false }
 sha2 = "0.11"
 
 [lints.rust]
@@ -45,9 +55,10 @@ unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
 
 [workspace]
 exclude = ["fuzz"]
-members = ["demo", "gateway", "bindings/shared", "bindings/wasm", "bindings/python"]
+members = ["demo", "dtls", "examples/tls", "gateway", "bindings/shared", "bindings/wasm", "bindings/wasm-dtls", "bindings/python"]
 default-members = ["."]
 
+# `examples/tls` is a crate of its own, so that rustls is not a dependency of the tests.
 [[example]]
 name = "secure_server"
 required-features = ["oscore"]

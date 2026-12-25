@@ -15,7 +15,7 @@ No registry key is stored anywhere: each registry trusts this workflow of this r
    your computer, after `cargo login` and `npm login`:
 
    ```bash
-   cargo publish -p coap-verified --all-features
+   cargo publish -p coap-verified-dtls -p coap-verified --all-features
    ```
 
    ```bash
@@ -28,7 +28,7 @@ The rules of the registries can change. Read their page about trusted publishing
 
 ## Each version
 
-1. Put the new version into all five files that `python3 scripts/check_versions.py` prints.
+1. Put the new version into all files that `python3 scripts/check_versions.py` prints.
 2. In `CHANGELOG.md`, rename "Not released" to the version and its date.
 3. Merge, and wait for the checks on `main`.
 4. Push the tag `v` with the version, and approve the environment. A registry that already has this version is skipped,

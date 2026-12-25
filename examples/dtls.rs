@@ -1,7 +1,12 @@
-//! CoAP over DTLS 1.2 with a shared key (`coaps`).
+//! CoAP over DTLS (`coaps`) with a shared key or with certificates.
 //!
 //! `cargo run --example dtls --features dtls -- serve 127.0.0.1:5684`
 //! `cargo run --example dtls --features dtls -- get 127.0.0.1:5684 clock`
+//!
+//! With certificates (PEM files), the last argument of the server is the authority of the
+//! devices. Without it, the server does not ask who they are:
+//! `… serve ADDRESS server.pem server.key devices-ca.pem`
+//! `… get ADDRESS PATH NAME-OF-SERVER ca.pem device.pem device.key`
 //!
 //! The key below is public. **Do not use it.** Give each device its own random key.
 
@@ -11,7 +16,9 @@ use std::net::UdpSocket;
 use std::time::{Duration, Instant};
 
 use coap_verified::client::{Client, ClientEvent};
-use coap_verified::dtls::{ClientEvent as Secure, DtlsClient, DtlsServer, Limits, ServerEvent};
+use coap_verified::dtls::{
+    Certificate, ClientEvent as Secure, DtlsClient, DtlsServer, Limits, Roots, ServerEvent,
+};
 use coap_verified::endpoint::{Config, Endpoint, Event};
 use coap_verified::server::{Request, Response};
 use coap_verified::{Code, Message, OptionNumber as N, Type};
@@ -57,13 +64,28 @@ fn wait(
     }
 }
 
-fn serve(address: &str) -> Result<(), Failure> {
+fn certificate(chain: &str, key: &str) -> Result<Certificate, Failure> {
+    Ok(Certificate::from_pem(
+        &std::fs::read(chain)?,
+        &std::fs::read(key)?,
+    )?)
+}
+
+fn roots(file: &str) -> Result<Roots, Failure> {
+    Ok(Roots::from_pem(&std::fs::read(file)?)?)
+}
+
+fn serve(address: &str, files: &[&str]) -> Result<(), Failure> {
     let socket = UdpSocket::bind(address)?;
     println!("listening on {}", socket.local_addr()?);
     let start = Instant::now();
     let now = || start.elapsed().as_millis() as u64;
     let key = |identity: &[u8]| (identity == b"lamp-7").then(|| KEY.to_vec());
     let mut dtls = DtlsServer::new(Limits::default(), key, now())?;
+    if let [chain, key, clients @ ..] = files {
+        let clients = clients.first().map(|file| roots(file)).transpose()?;
+        dtls = dtls.with_certificate(&certificate(chain, key)?, clients.as_ref())?;
+    }
     let config = Config {
         max_observers: 100,
         ..Config::default()
@@ -93,12 +115,20 @@ fn serve(address: &str) -> Result<(), Failure> {
         while let Some(event) = dtls.event() {
             match event {
                 ServerEvent::Connected(session, identity) => {
-                    println!("connected: {}", String::from_utf8_lossy(&identity));
+                    let name = String::from_utf8_lossy(&identity);
+                    let version = dtls.version(session).unwrap_or(0);
+                    println!("connected: {name:?} with DTLS {version}");
                     endpoint.trust(session, now());
                 }
-                ServerEvent::Closed(session) => endpoint.distrust(&session),
+                ServerEvent::Closed(session) => endpoint.end_peer(&session),
+                ServerEvent::Moved(session) => {
+                    println!("a device has a new address");
+                    endpoint.distrust(&session);
+                }
                 ServerEvent::Message(session, bytes) => {
-                    endpoint.trust(session, now());
+                    if dtls.is_proven(session) {
+                        endpoint.trust(session, now());
+                    }
                     match endpoint.receive(session, &bytes, now()) {
                         Event::None => {}
                         Event::Send(bytes) => {
@@ -131,12 +161,22 @@ fn serve(address: &str) -> Result<(), Failure> {
     }
 }
 
-fn request(method: &str, address: &str, path: &str) -> Result<(), Failure> {
-    let socket = UdpSocket::bind("0.0.0.0:0")?;
+/// With `move`, the second request comes from a new port, like after a change of the network.
+fn request(method: &str, address: &str, path: &str, files: &[&str]) -> Result<(), Failure> {
+    let mut socket = UdpSocket::bind("0.0.0.0:0")?;
     socket.connect(address)?;
     let start = Instant::now();
     let now = || start.elapsed().as_millis() as u64;
-    let mut dtls = DtlsClient::new(b"lamp-7", KEY, now())?;
+    let mut dtls = match files {
+        [name, ca, own @ ..] => {
+            let own = match own {
+                [chain, key] => Some(certificate(chain, key)?),
+                _ => None,
+            };
+            DtlsClient::with_certificate(name, &roots(ca)?, own.as_ref(), now())?
+        }
+        _ => DtlsClient::new(b"lamp-7", KEY, now())?,
+    };
     let mut client = Client::new(random(), 1 << 20);
     let mut message = Message::new(Type::Confirmable, Code::GET, 0);
     for segment in path.split('/').filter(|s| !s.is_empty()) {
@@ -145,6 +185,7 @@ fn request(method: &str, address: &str, path: &str) -> Result<(), Failure> {
     if method == "observe" {
         message = message.option(N::OBSERVE, &[]);
     }
+    let mut again = (method == "move").then(|| message.clone());
     let mut message = Some(message);
     let mut buf = [0; 2048];
     loop {
@@ -159,7 +200,9 @@ fn request(method: &str, address: &str, path: &str) -> Result<(), Failure> {
                     }
                 }
                 Secure::Message(bytes) => client.receive(&bytes, now()),
-                Secure::Closed => return Err("the secure session failed".into()),
+                Secure::Closed => {
+                    return Err(dtls.failure().unwrap_or("the server closed").into());
+                }
             }
         }
         while let Some(event) = client.event() {
@@ -171,7 +214,11 @@ fn request(method: &str, address: &str, path: &str) -> Result<(), Failure> {
                 response.code,
                 String::from_utf8_lossy(&response.payload)
             );
-            if method != "observe" {
+            if let Some(message) = again.take() {
+                socket = UdpSocket::bind("0.0.0.0:0")?;
+                socket.connect(address)?;
+                client.send(message, now());
+            } else if method != "observe" {
                 dtls.close(now());
                 while let Some(bytes) = dtls.transmit() {
                     socket.send(&bytes)?;
@@ -195,8 +242,10 @@ fn request(method: &str, address: &str, path: &str) -> Result<(), Failure> {
 fn main() -> Result<(), Failure> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match &args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
-        ["serve", address] => serve(address),
-        [method @ ("get" | "observe"), address, path] => request(method, address, path),
-        _ => Err("use: dtls serve ADDRESS, or dtls get|observe ADDRESS PATH".into()),
+        ["serve", address, files @ ..] => serve(address, files),
+        [method @ ("get" | "observe" | "move"), address, path, files @ ..] => {
+            request(method, address, path, files)
+        }
+        _ => Err("use: dtls serve ADDRESS, or dtls get|observe|move ADDRESS PATH".into()),
     }
 }

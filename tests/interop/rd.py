@@ -106,6 +106,11 @@ async def main():
         await asyncio.sleep(3)
         r = await get(rd + "/rd-lookup/ep?et=x")
         check("aiocoap renews its registration", b'ep="lamp1"' in r.payload and f'base="{base}"'.encode() in r.payload, r.payload)
+        # The next renewal can be on its way at this moment.
+        for _ in range(20):
+            if registerer.state == "registered":
+                break
+            await asyncio.sleep(0.05)
         check("aiocoap is satisfied", registerer.state == "registered", registerer.state)
         await registerer.shutdown()
         r = await until(rd + "/rd-lookup/ep", lambda r: r.payload == b"")

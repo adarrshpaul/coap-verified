@@ -6,35 +6,35 @@
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 
-use coap_verified::oscore::{Cipher, Context, State};
+use coap_verified::oscore::{Algorithm, Cipher, Context, State};
 use coap_verified::server::{accept, Incoming, Policy, Response};
 use coap_verified::{Code, Message, OptionNumber as N, Type};
 use libfuzzer_sys::fuzz_target;
 
 thread_local! {
-    static NONCES: RefCell<BTreeSet<([u8; 16], [u8; 13])>> = const { RefCell::new(BTreeSet::new()) };
+    static NONCES: RefCell<BTreeSet<(Vec<u8>, Vec<u8>)>> = const { RefCell::new(BTreeSet::new()) };
 }
 
-struct Open([u8; 16]);
+struct Open(Vec<u8>);
 
 impl Cipher for Open {
-    fn new(key: &[u8; 16]) -> Self {
-        Self(*key)
+    fn new(_: Algorithm, key: &[u8]) -> Option<Self> {
+        Some(Self(key.to_vec()))
     }
 
-    fn encrypt(&self, nonce: &[u8; 13], _: &[u8], text: &[u8]) -> Option<Vec<u8>> {
-        let new = NONCES.with(|n| n.borrow_mut().insert((self.0, *nonce)));
+    fn encrypt(&self, nonce: &[u8], _: &[u8], text: &[u8]) -> Option<Vec<u8>> {
+        let new = NONCES.with(|n| n.borrow_mut().insert((self.0.clone(), nonce.to_vec())));
         assert!(new, "a nonce was used two times");
         Some([text, &[0; 8]].concat())
     }
 
-    fn decrypt(&self, _: &[u8; 13], _: &[u8], data: &[u8]) -> Option<Vec<u8>> {
+    fn decrypt(&self, _: &[u8], _: &[u8], data: &[u8]) -> Option<Vec<u8>> {
         Some(data[..data.len().checked_sub(8)?].to_vec())
     }
 }
 
 fn keys(own: &[u8], peer: &[u8]) -> Context<Open> {
-    Context::with_cipher(b"secret", b"salt", own, peer, None).unwrap()
+    Context::with_cipher(Algorithm::default(), b"secret", b"salt", own, peer, None).unwrap()
 }
 
 fuzz_target!(|data: &[u8]| {

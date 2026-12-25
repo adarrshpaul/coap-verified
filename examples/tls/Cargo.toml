@@ -1,0 +1,11 @@
+[package]
+name = "coap-tls-example"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "CoAP over TLS (RFC 8323) with coap-verified and rustls"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+coap-verified = { path = "../.." }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

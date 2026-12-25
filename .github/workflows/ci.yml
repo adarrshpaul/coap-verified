@@ -30,20 +30,22 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo clippy --all-targets --features group -- -D warnings
-      - run: cargo clippy --all-targets --features group,dtls -- -D warnings
+      - run: cargo clippy --all-targets --features group,dtls,algorithms -- -D warnings
       - run: cargo test
       - name: Each feature alone
         run: |
-          for f in alloc std oscore edhoc group dtls; do
+          for f in alloc std oscore algorithms edhoc group dtls; do
             cargo clippy --lib --no-default-features --features $f -- -D warnings
           done
       - name: Documentation without broken links
-        run: cargo doc --no-deps --features group,dtls
+        run: cargo doc --no-deps --features group,dtls,algorithms
         env:
           RUSTDOCFLAGS: -D warnings
       - run: cargo test --features oscore
       - run: cargo test --features group
-      - run: cargo test --features dtls --lib --test dtls
+      - run: cargo test --features dtls,algorithms --lib --test dtls --test dtls_certificates --test oscore
+      - name: Our copy of the DTLS crate
+        run: cargo test -p coap-verified-dtls --features rcgen
       - name: More property test cases
         run: cargo test --release --test codec_properties
         env:
@@ -93,6 +95,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # the website names the commit of each test
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
@@ -104,8 +108,8 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-      - run: cargo clippy -p coap-gateway -p coap-verified-python -- -D warnings
-      - run: cargo clippy -p coap-verified-wasm --target wasm32-unknown-unknown -- -D warnings
+      - run: cargo clippy -p coap-gateway -p coap-verified-python -p coap-tls-example -- -D warnings
+      - run: cargo clippy -p coap-verified-wasm -p coap-verified-wasm-dtls --target wasm32-unknown-unknown -- -D warnings
       - run: cargo install wasm-pack --version 0.13.1 --locked
       - name: TypeScript
         working-directory: bindings/typescript
@@ -129,11 +133,11 @@ jobs:
           sudo apt-get install -y libcoap3-bin
           python tests/interop/secure.py
           cargo build --example dtls --features dtls
-          python tests/interop/dtls.py
+          for language in rust typescript python; do OURS=$language python tests/interop/dtls.py; done
       - name: OSCORE, Observe and our client with aiocoap and libcoap
         if: ${{ !cancelled() }}
         run: |
-          cargo build --examples --features oscore
+          cargo build --examples --features algorithms
           python tests/interop/oscore.py
           python tests/interop/renew.py
       - name: EDHOC, groups, Q-Block, TCP, proxy and directory with aiocoap and libcoap
@@ -153,6 +157,8 @@ jobs:
           cmake --build /tmp/libcoap/build -j 4 > /dev/null
           PATH=/tmp/libcoap/build:$PATH python tests/interop/qblock.py
           PATH=/tmp/libcoap/build:$PATH python tests/interop/tcp.py
+          cargo build -p coap-tls-example
+          python tests/interop/tls.py
           PATH=/tmp/libcoap/build:$PATH python tests/interop/proxy.py
           PATH=/tmp/libcoap/build:$PATH python tests/interop/rd.py
       - name: The TypeScript and Python packages with aiocoap and libcoap
@@ -175,6 +181,8 @@ jobs:
           cc -I/tmp/mbedtls/include tests/interop/cid_client.c -L/tmp/mbedtls/library \
             -lmbedtls -lmbedx509 -lmbedcrypto -o /tmp/cid_client
           python tests/interop/cid.py /tmp/cid_client
+          cargo build --example dtls --features dtls
+          python tests/interop/cid_library.py /tmp/cid_client
           python tests/interop/cluster.py /tmp/cid_client balance
           python tests/interop/cluster.py /tmp/cid_client update
       - name: aiocoap over a network that loses 15% of the packets
@@ -182,15 +190,26 @@ jobs:
         run: |
           python tests/interop/chaos.py
           scripts/netem.sh python
-      - name: Demo page
+      - name: Website, with its card for link previews
         if: ${{ !cancelled() }}
+        env:
+          GITHUB_TOKEN: ${{ github.token }} # to read public test files of other projects
+          SITE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          SITE_BRANCH: ${{ github.head_ref || github.ref_name }}
         run: |
           cargo clippy -p coap-demo --all-targets -- -D warnings
           cargo test -p coap-demo
+          node demo/data/check.mjs --network
+          git diff --exit-code demo/data
           node demo/build.mjs
           pip install playwright==1.60.0
-          mkdir /tmp/page
-          python demo/tests/page.py /tmp/page
+          python demo/tests/page.py
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: website
+          path: demo/dist
+          retention-days: 5
       - uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4 # v2.0.2
         if: ${{ !cancelled() }}
       - name: Cloud deployments, with mock cloud APIs
@@ -244,6 +263,27 @@ jobs:
           python3 -m venv /tmp/v
           /tmp/v/bin/pip install -q pytest ./bindings/python ${{ matrix.python }}
           cd bindings/python/tests && timeout 120 /tmp/v/bin/python stores_emulator.py ${{ matrix.cloud }}
+
+  certificates:
+    name: DTLS 1.2 and 1.3 with certificates, OpenSSL and libcoap
+    # Homebrew has an OpenSSL with DTLS 1.3.
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          targets: wasm32-unknown-unknown
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - run: brew install openssl@4 libcoap wasm-pack
+      - run: cd bindings/typescript && npm ci && npm run build
+      - run: pip install ./bindings/python
+      - run: cargo build --example dtls --features dtls
+      - run: |
+          export OPENSSL="$(brew --prefix openssl@4)/bin/openssl" PATH="$(brew --prefix libcoap)/bin:$PATH"
+          for language in rust typescript python; do OURS=$language python tests/interop/dtls_certificates.py; done
 
   etsi:
     name: ETSI plugtest list, with the Californium checker
