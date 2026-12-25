@@ -30,6 +30,7 @@ from typing import (
 )
 
 from . import _core
+from ._socket import close_socket
 from ._values import ContentError
 
 if TYPE_CHECKING:
@@ -536,6 +537,7 @@ class UdpServer(asyncio.DatagramProtocol):
         self._timer: Optional[asyncio.TimerHandle] = None
         self._tasks: set = set()
         self._transport: Any = None
+        self._closed = False
         self._leave = app._attach(self)
 
     @property
@@ -544,18 +546,22 @@ class UdpServer(asyncio.DatagramProtocol):
 
     def close(self) -> None:
         """Stops the server. A handler can also call this, but then its client gets no answer."""
+        if self._closed:
+            return
+        self._closed = True
         self._leave()
         if self._timer:
             self._timer.cancel()
         for task in self._tasks:
             task.cancel()
-        self._transport.close()
+        close_socket(self._transport)
 
     def connection_made(self, transport: Any) -> None:
         self._transport = transport
 
     def datagram_received(self, data: bytes, addr: Any) -> None:
-        self._receive(_peer(addr), data)
+        if not self._closed:
+            self._receive(_peer(addr), data)
 
     def _receive(self, peer: Tuple[str, int], data: bytes) -> None:
         kind, reply, raw, id, token = self._endpoint.receive(peer, data, _now())
@@ -592,7 +598,7 @@ class UdpServer(asyncio.DatagramProtocol):
 
     def send(self, to: Observed, response: RawResponse) -> None:
         """Sends a notification. Does nothing if the observation is over."""
-        if self._transport.is_closing():
+        if self._closed:
             return
         sent = self._endpoint.notify(to.id, *response, _now())
         if sent:
@@ -606,7 +612,7 @@ class UdpServer(asyncio.DatagramProtocol):
         if self._timer:
             self._timer.cancel()
         at = self._endpoint.next_deadline()
-        if at is not None and not self._transport.is_closing():
+        if at is not None and not self._closed:
             delay = max(at - _now(), 1) / 1000
             self._timer = asyncio.get_running_loop().call_later(delay, self._poll)
 

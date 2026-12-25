@@ -69,7 +69,7 @@ seen a [real run](docs/CLOUD.md#results), without direct UDP.
 For Rust and Python, build from source: they aren't on crates.io or PyPI yet. `npm install coap-verified` gives you
 version 0.2, which has no DTLS.
 
-**We found and repaired many faults in our own code this way.** [All 35 entries](docs/EVIDENCE.md#what-the-judges-found)
+**We found and repaired many faults in our own code this way.** [All 36 entries](docs/EVIDENCE.md#what-the-judges-found)
 say what was wrong and what found it. Some were serious: a recorded "unlock" worked again after a power loss, and a flood
 of messages could make a command run twice.
 

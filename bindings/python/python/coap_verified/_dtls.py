@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Callable, Dict, Mapping, Optional, Tuple, Union
 
 from ._app import Sender, UdpServer, _address, _now, _peer
+from ._socket import close_socket
 from ._values import Handle
 
 if TYPE_CHECKING:
@@ -97,7 +98,7 @@ class SecureLink(asyncio.DatagramProtocol):
         if not self._closed:
             self.reset()
             self._closed = True
-            self._socket.close()
+            close_socket(self._socket)
 
     def _end(self) -> None:
         if self._timer:
@@ -163,7 +164,7 @@ class DtlsServer(UdpServer):
         self._step(self._dtls.call("remove", name))
 
     def close(self) -> None:
-        if self._transport.is_closing():
+        if self._closed:
             return
         for session in list(self._sessions):
             self._step(self._dtls.call("close", session))
@@ -172,11 +173,13 @@ class DtlsServer(UdpServer):
         super().close()
 
     def datagram_received(self, data: bytes, addr: Any) -> None:
+        if self._closed:
+            return
         host, port = _peer(addr)
         self._step(self._dtls.call("receive", f"{port} {host}", data, _now()))
 
     def _send(self, peer: Tuple[str, int], data: bytes) -> None:
-        if not self._transport.is_closing():
+        if not self._closed:
             self._step(self._dtls.call("send", int(peer[0]), data, _now()))
 
     def _who(self, peer: Tuple[str, int], token: bytes) -> Tuple[Sender, Optional[str]]:
@@ -196,7 +199,7 @@ class DtlsServer(UdpServer):
         if self._dtls_timer:
             self._dtls_timer.cancel()
             self._dtls_timer = None
-        if step.get("at") is not None and not self._transport.is_closing():
+        if step.get("at") is not None and not self._closed:
             delay = max(step["at"] - _now(), 1) / 1000
             self._dtls_timer = asyncio.get_running_loop().call_later(delay, self._dtls_poll)
         for event in step["events"]:

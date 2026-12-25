@@ -10,6 +10,7 @@ from typing import Any, AsyncGenerator, Dict, Optional, Protocol, Sequence, Tupl
 from ._app import CONTENT_FORMAT, OBSERVE, Option, Response, _now, _uint
 from ._dtls import Certificates, SecureLink, SharedKey
 from ._secure import _call
+from ._socket import close_socket
 from ._values import Handle, call, raw_response
 
 METHODS = {"GET": 1, "POST": 2, "PUT": 3, "DELETE": 4, "FETCH": 5, "PATCH": 6, "IPATCH": 7}
@@ -266,7 +267,10 @@ class Client(asyncio.DatagramProtocol):
         self._closed = True
         if self._timer:
             self._timer.cancel()
-        self._transport.close()
+        if isinstance(self._transport, SecureLink):
+            self._transport.close()
+        else:
+            close_socket(self._transport)
         for listener in self._listeners.values():
             listener.hear({"kind": "closed"})
 

@@ -11,6 +11,7 @@ import socket
 from typing import Any, Awaitable, Callable, Dict, Optional, Sequence, Set, Union
 
 from ._app import Request, Response, _address, _is_loopback, _now, _peer
+from ._socket import close_socket
 from ._values import Handle, call, plain_of, raw_request, settings
 
 log = logging.getLogger("coap_verified")
@@ -77,7 +78,7 @@ class ProxyServer:
             task.cancel()
         for transport in [self._clients, *self._servers.values()]:
             if transport:
-                transport.close()
+                close_socket(transport)
 
     def _run(self, name: str, *args: Any) -> None:
         if self._closed:

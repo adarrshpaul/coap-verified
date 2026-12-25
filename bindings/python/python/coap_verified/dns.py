@@ -9,6 +9,7 @@ import urllib.request
 from typing import Any, Awaitable, Callable, Optional, Union
 
 from ._app import Request, Response
+from ._socket import close_socket
 from ._values import call, plain_of, raw_response
 from .client import Client
 
@@ -107,6 +108,6 @@ def udp_resolver(address: str, port: int = 53, timeout: float = 5.0) -> Resolver
             transport.sendto(id + query[2:])
             return await asyncio.wait_for(answer, timeout)
         finally:
-            transport.close()
+            close_socket(transport)
 
     return resolve

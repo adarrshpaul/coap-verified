@@ -95,6 +95,7 @@ except where the table says something else. The faults in the cluster and the st
 |---|---|
 | **A block of an old upload could enter the next upload** of the same device, in the new code for uploads across functions. An attacker had to hold the block back. Never released. | reading |
 | With Firestore, a command could get an error instead of its answer if several functions wrote at the same moment: the database says "aborted", and our stores did not try again. The command did not run two times. Never released. | the Firestore emulator in CI |
+| On Windows, our Python DTLS server never freed its port after `close()`, and most clients did not hear that it closed. asyncio there does not finish a close while a message is on its way. Never released. | CI on Windows |
 
 The big-endian test also found a difference in `coap-lite` 0.13.3, which we use only for comparison: it reads large
 option numbers in the wrong byte order there. We skip that comparison on such processors.
