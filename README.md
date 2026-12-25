@@ -96,7 +96,7 @@ against us. The packets are in [`cve_class_regressions`](tests/cve_class_regress
 | OSCORE | Part | Yes | Part | Yes | Yes |
 | Group OSCORE | Part | Yes | Part | – | – |
 | EDHOC | Part | – | Part | – | – |
-| DTLS | Part: 1.2, in the gateway | Yes | Part | 1.2 | 1.2 and 1.3 |
+| DTLS | Part: 1.2 | Yes | Part | 1.2 | 1.2 and 1.3 |
 | TCP | Part | Yes | Yes | Part | Yes |
 | Resource Directory | Yes | Part | Yes | – | – |
 | Access tokens (ACE) | Part | – | – | – | – |
@@ -223,6 +223,7 @@ The core has no dependencies (except with the features for encryption), no `unsa
 | `stateless` | feature `oscore` | open requests that need no memory (RFC 8974) |
 | `edhoc` | feature `edhoc` | key exchange for OSCORE (RFC 9528, RFC 9668) |
 | `group` | feature `group` | multicast with Group OSCORE (RFC 10020, RFC 10021) |
+| `dtls` | feature `dtls`, Rust 1.89 | DTLS 1.2 with shared keys, client and server for many devices |
 
 [`examples/udp_server.rs`](examples/udp_server.rs) is a full server that uses only the standard library.
 [`examples/client.rs`](examples/client.rs) is a command-line client.
@@ -241,7 +242,7 @@ the test for each, and what is still open. In short:
 
 - **Use `COAPS_LISTEN` (DTLS) for each network that you do not control.** `COAP_LISTEN` is plain text and
   the sender address can be false.
-- The DTLS code is OpenSSL. The part that connects it to many devices is ours. Nobody outside this
+- The DTLS code is OpenSSL in the gateway, and the `dimpl` crate in the library. The part that connects it to many devices is ours. Nobody outside this
   project has reviewed it.
 - The gateway decrypts DTLS, so it is a trusted part of the system. OSCORE encrypts from end to end. All
   three languages have it, for clients and servers. In Rust, save the result of `oscore::Context::reserve` before you send: a sequence number that is used twice breaks the encryption.

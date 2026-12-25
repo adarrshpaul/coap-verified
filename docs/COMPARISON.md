@@ -27,7 +27,7 @@ For our own column, **Yes** also needs a test. We did not test the features of t
 | Forwarding proxy | Yes | Yes | Yes | Yes | Part | – | – |
 | Proxy between HTTP and CoAP (8075) | Part (tables only) | – | – | Yes | – | – | – |
 | **Security** | | | | | | | |
-| DTLS | Part: 1.2, in the gateway only | Yes, 1.3 with wolfSSL | Part | 1.2 | 1.2 and 1.3 | Part | Yes |
+| DTLS | Part: 1.2. Shared keys in Rust; certificates in the gateway | Yes, 1.3 with wolfSSL | Part | 1.2 | 1.2 and 1.3 | Part | Yes |
 | DTLS Connection ID (9146) | Yes, in the gateway | Yes | – | Yes | Yes | – | Yes |
 | OSCORE (8613) | Part | Yes ⁴ | Part | Yes | Yes | – | Yes |
 | New OSCORE keys after a restart (B.2) | Yes | Yes ⁴ | – | Yes | – | – | – |

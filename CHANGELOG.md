@@ -10,6 +10,8 @@ On npm. Not on crates.io or PyPI yet.
 - Q-Block, EDHOC, Group OSCORE, and a server that needs no heap.
 - `link` (RFC 6690) and `http` (RFC 8075).
 - `connection`: CoAP over TCP for clients and servers (RFC 8323), also inside a TLS stream that you open.
+- `dtls`: DTLS 1.2 with shared keys for clients and servers, in Rust. The [dimpl](https://github.com/algesten/dimpl) crate
+  does the handshake. This feature needs Rust 1.89.
 - `proxy` is now a full forwarding proxy with a cache and shared observations.
 - `rd`: a Resource Directory, and the device that registers in it (RFC 9176).
 - `ace`: access tokens, rights and revocation (RFC 9200, 9203, 9237, 9770).
