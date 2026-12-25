@@ -1,5 +1,6 @@
 // Checks that each test on the website exists. Without `--network`, only our own.
 // With it, reads each file of the other projects at its commit, and writes the line numbers.
+// GitHub permits 60 downloads in an hour, and more with GITHUB_TOKEN.
 import { readFileSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { projects, rows } from './matrix.mjs';
@@ -17,6 +18,21 @@ export function lineOf(text, name) {
 }
 
 export const source = (path) => readFileSync(root + path, 'utf8');
+
+/** Stops the program if GitHub does not answer, so that nobody reads that as a missing test. */
+async function download(url) {
+  const headers = { accept: 'application/vnd.github.raw+json', 'user-agent': 'coap-verified-check' };
+  if (process.env.GITHUB_TOKEN) headers.authorization = `Bearer ${process.env.GITHUB_TOKEN}`;
+  let cause;
+  for (const wait of [2, 8, 20, 0]) {
+    const r = await fetch(url, { headers }).catch((e) => ({ status: e.message }));
+    if (r.ok) return r.text();
+    if (r.status === 404) return '';
+    cause = r.status;
+    await new Promise((done) => setTimeout(done, wait * 1000));
+  }
+  throw new Error(`could not download ${url}: ${cause}`);
+}
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const problems = [];
@@ -37,8 +53,8 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
       for (const p of projects.slice(1)) {
         const { path, test } = row.cells[p.id];
         if (!path) continue;
-        const url = `https://raw.githubusercontent.com/${p.repo}/${p.commit}/${path}`;
-        files[url] ??= await fetch(url).then((r) => (r.ok ? r.text() : ''));
+        const url = `https://api.github.com/repos/${p.repo}/contents/${path}?ref=${p.commit}`;
+        files[url] ??= await download(url);
         const line = lineOf(files[url], test);
         if (line) found[`${p.id}/${test}`] = line;
         else problems.push(`${p.name}: ${path} has no ${test}`);

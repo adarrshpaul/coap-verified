@@ -193,6 +193,7 @@ jobs:
       - name: Website, with its card for link previews
         if: ${{ !cancelled() }}
         env:
+          GITHUB_TOKEN: ${{ github.token }} # to read public test files of other projects
           SITE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
           SITE_BRANCH: ${{ github.head_ref || github.ref_name }}
         run: |
