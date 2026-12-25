@@ -230,8 +230,8 @@ App(token=token, authorize=lambda r: r.method == "GET" or r.identity == "admin")
 
 ## Which RFCs work
 
-[RFC coverage](docs/RFC-COVERAGE.md) lists each CoAP RFC with its status. The largest gaps are proxying, CoAP over TCP
-connections, DTLS 1.3 and key distribution for groups. If you need these today, look at
+[RFC coverage](docs/RFC-COVERAGE.md) lists each CoAP RFC with its status. The largest gaps are proxying, DTLS 1.3 and
+key distribution for groups. If you need these today, look at
 [aiocoap](https://github.com/chrysn/aiocoap), [libcoap](https://libcoap.net) and
 [coap-rs](https://github.com/Covertness/coap-rs).
 

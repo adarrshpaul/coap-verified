@@ -24,7 +24,7 @@ current table with all five.
   a decision: be liberal in what you accept. Nobody reported a harm from these.
 - **For the random packets, nobody decides who is right.** The number shows only how often two libraries disagree.
 - This compares parsers. It says nothing about speed, features or age. libcoap and aiocoap support things that we do
-  not have, such as CoAP over TCP connections, and many people use them in production.
+  not have, such as a forwarding proxy, and many people use them in production.
 
 ## The differences
 
