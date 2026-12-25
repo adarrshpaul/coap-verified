@@ -43,7 +43,10 @@
 | OSCORE test vectors of RFC 8613, replay, and every single-bit change of a message | [`oscore`](../tests/oscore.rs) |
 | OSCORE, Observe, Echo and our client with aiocoap and libcoap | [`oscore.py`](../tests/interop/oscore.py) |
 | Our option, code and Content-Format tables against the IANA registries | [`registry`](../tests/registry.rs) |
-| Each claim of the demo page | [`claims.rs`](../demo/tests/claims.rs) |
+| Each claim of the demo page, and the page itself in Chrome | [`claims.rs`](../demo/tests/claims.rs), [`page.py`](../demo/tests/page.py) |
+| Packets of published faults, every cut and every changed bit of them, while a healthy request waits | [`cve_class_regressions`](../tests/cve_class_regressions) |
+| Five CoAP libraries with the same packets: [results](LIBRARIES.md) | [`tests/libraries`](../tests/libraries) |
+| Link lists and the translation to HTTP | [`links_and_http`](../tests/links_and_http.rs) |
 | EDHOC with lakers and aiocoap, Q-Block with libcoap, groups with aiocoap | [`edhoc.py`](../tests/interop/edhoc.py), [`qblock.py`](../tests/interop/qblock.py), [`group.py`](../tests/interop/group.py) |
 | DTLS Connection IDs with Mbed TLS | [`cid.py`](../tests/interop/cid.py) |
 | The 46 ETSI tests of the Eclipse Californium checker | [`etsi.py`](../tests/interop/etsi.py) |

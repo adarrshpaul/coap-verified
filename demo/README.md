@@ -1,7 +1,7 @@
-# Demo: try to break this lock
+# Demo: two doors, one attacker
 
-A phone controls a door lock, and you are the network between them. The phone, the lock and the network are
-simulated in the page. The protocol code on both ends is this library, compiled to WebAssembly.
+Two phones control two door locks, and you attack both at the same moment. One pair uses encryption (OSCORE). The phones,
+locks and network are simulated in the page. The protocol code on both ends is this library, compiled to WebAssembly.
 
 Build one HTML file (needs Node and `wasm-pack`), then open `demo/dist/index.html`:
 

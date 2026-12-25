@@ -18,6 +18,11 @@ pub fn media_type(number: u16) -> Option<(&'static str, &'static str)> {
     Some((TABLE[at].1, TABLE[at].2))
 }
 
+/// All rows: number, media type, content coding.
+pub(crate) fn entries() -> impl Iterator<Item = (u16, &'static str, &'static str)> {
+    TABLE.iter().copied()
+}
+
 #[rustfmt::skip]
 static TABLE: &[(u16, &str, &str)] = &[
     (0, "text/plain; charset=utf-8", ""),
