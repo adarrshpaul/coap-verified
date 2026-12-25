@@ -75,7 +75,7 @@ removed. "Real programs" means that the finished programs ran, on one computer.
 | Problem | Status | Evidence |
 |---|---|---|
 | A flow ends, or moves to another data center | Built: the state is in the Durable Object | Local Workers runtime: `worker_devices.mjs` |
-| Limit of calls in one flow (50 or 10,000) | Built: `maxRequests` ends the flow early, 900 by default. **On the Free plan set 40** | Local runtime, with a limit of 3 |
+| Limit of calls in one flow: 10,000, or on the Free plan 50 and 1,000 more to services of Cloudflare | Built: `maxRequests` ends the flow early, 900 by default. **On the Free plan set 40**: we do not know which of the two limits counts for Durable Objects | Local runtime, with a limit of 3 |
 | About 1,000 requests each second for one object | Avoided: one object for each device, none for all | Not measured |
 | False names create objects | Built: the Worker asks `isKnown` first | Unit test |
 | Messages above 1,200 bytes | Blocks of 1,024 bytes fit. The Worker logs larger answers | Unit test |
@@ -127,7 +127,8 @@ image: there is no public image yet, so you build it first.
 node tests/interop/worker_sockets.mjs https://YOUR-WORKER.workers.dev check-push "$KEY" "$COAP_TOKEN"
 ```
 
-**Cloudflare, UDP** needs a zone with a Spectrum plan that permits UDP for Workers. Use two names that no real device has:
+**Cloudflare, UDP** needs a zone on a Pro plan or higher with the paid Spectrum add-on. Pro and Business permit one UDP application
+with a Worker for each zone. Use two names that no real device has:
 
 ```bash
 cd examples/typescript && npx wrangler deploy -c wrangler.devices.toml

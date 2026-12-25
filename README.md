@@ -86,6 +86,26 @@ against us. The packets are in [`cve_class_regressions`](tests/cve_class_regress
 `cargo test --release --features oscore --test cve_class_regressions`. We also compare how
 [five CoAP libraries](docs/LIBRARIES.md) read the same packets. [The security page](docs/SECURITY.md) has the full list, including the attacks that **still work**.
 
+## Next to other CoAP libraries
+
+| | coap-verified | libcoap | aiocoap | Californium | go-coap |
+|---|---|---|---|---|---|
+| Language | Rust, TypeScript, Python | C | Python | Java | Go |
+| Public since | **October 2026** | 2015 | 2014 | 2015 | 2018 |
+| OSCORE | Part | Yes | Part | Yes | Yes |
+| Group OSCORE | Part | Yes | Part | – | – |
+| EDHOC | Part | – | Part | – | – |
+| DTLS | Part: 1.2, in the gateway | Yes | Part | 1.2 | 1.2 and 1.3 |
+| TCP | Part | Yes | Yes | Part | Yes |
+| Resource Directory | Yes | Part | Yes | – | – |
+| Access tokens (ACE) | Part | – | – | – | – |
+| DNS over CoAP | Part | – | – | – | – |
+| Handlers for cloud functions | Yes | – | – | – | – |
+| Model-checking proofs | Part: 7, for short inputs | – | – | – | – |
+
+"–" means that we found nothing in the project's documentation or source. [The full table](docs/COMPARISON.md) has 28 rows, coap-rs
+and Zephyr, the sources, and advice on which one to use. If you need something with years of production use, it isn't ours.
+
 ## How it fits together
 
 ```mermaid
@@ -121,7 +141,7 @@ Nothing in this table has run in a real cloud account yet. Complete examples:
 ### UDP on Cloudflare Workers, without the gateway
 
 Since 2026-12-16, Workers [receive UDP](https://developers.cloudflare.com/workers/runtime-apis/handlers/connect/) through
-Spectrum, in public beta. Spectrum needs a paid plan. [`worker-udp.mjs`](examples/typescript/worker-udp.mjs) is a complete example.
+Spectrum, in public beta. That needs a domain on a Pro plan or higher, and the paid Spectrum add-on. An address on `workers.dev` cannot receive UDP. [`worker-udp.mjs`](examples/typescript/worker-udp.mjs) is a complete example.
 Know these limits before you use it:
 
 - **No DTLS.** `serveUdpFlow` starts only with `insecure: true`, or with an app that uses OSCORE:
@@ -246,6 +266,7 @@ key distribution for groups, and certificates over CoAP (EST). Most new parts ex
 ## More to read
 
 - [Evidence](docs/EVIDENCE.md): who checks the code, what they found, what's still open
+- [Side by side](docs/COMPARISON.md) with other CoAP libraries
 - [Security](docs/SECURITY.md): attacks, results, and how to report a fault
 - [Tests](docs/TESTS.md): every test suite, when it runs and how to run it
 - [Checklist](docs/CHECKLIST.md) of 22 properties, and [the rules of RFC 7252](docs/RFC7252-RULES.md) one by one

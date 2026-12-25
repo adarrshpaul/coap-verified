@@ -1,0 +1,73 @@
+# CoAP libraries side by side
+
+Which library has what, so that you can choose. Checked on 2026-12-25 in the documentation and the source code of each
+project. If a cell about your library is wrong, please open an issue.
+
+- **Yes**: the project says so, or its source has it.
+- **Part**: only some of it, or the project calls it experimental. The notes say what.
+- **–**: we found nothing in the documentation, and did not find it in the source. That is not proof that it is missing.
+
+For our own column, **Yes** also needs a test. We did not test the features of the others, except where a note says it.
+
+| | coap-verified | libcoap | aiocoap | Californium | go-coap | coap-rs, coap-lite | Zephyr |
+|---|---|---|---|---|---|---|---|
+| Version | 0.2, not released | 4.3.5b | 0.4.18 | 4.0.0-M6 | 3.10.0 | 0.29.0, 0.13.3 | 4.5.1 |
+| Language | Rust; TypeScript and Python packages | C | Python | Java | Go | Rust | C |
+| On GitHub since | **October 2026** | 2015 | 2014 | 2015 | 2018 | 2015, 2019 | |
+| In a package registry | **No** | Yes | Yes | Yes | Yes | Yes | part of the system |
+| **Transport** | | | | | | | |
+| Microcontrollers | Part ¹ | Yes | – | No | – | Part ² | Yes |
+| Block-wise (7959) | Yes | Yes | Yes | Yes | Yes | Yes | Yes |
+| Observe (7641) | Part | Yes | Part | Yes | Yes | Yes | Yes |
+| Q-Block (9177) | Part | Yes | – | – ³ | Part | – | – |
+| TCP (8323) | Part | Yes | Yes | Part | Yes | – | Part (client) |
+| WebSockets (8323) | Part (server) | Yes | Yes | – | – | – | – |
+| Extended tokens (8974) | Part | Yes | – | – | – | – | – |
+| Echo, Request-Tag (9175) | Part | Yes | Part | Part | Yes | – | Part |
+| Forwarding proxy | Yes | Yes | Yes | Yes | Part | – | – |
+| Proxy between HTTP and CoAP (8075) | Part (tables only) | – | – | Yes | – | – | – |
+| **Security** | | | | | | | |
+| DTLS | Part: 1.2, in the gateway only | Yes, 1.3 with wolfSSL | Part | 1.2 | 1.2 and 1.3 | Part | Yes |
+| DTLS Connection ID (9146) | Yes, in the gateway | Yes | – | Yes | Yes | – | Yes |
+| OSCORE (8613) | Part | Yes ⁴ | Part | Yes | Yes | – | Yes |
+| New OSCORE keys after a restart (B.2) | Yes | Yes ⁴ | – | Yes | – | – | – |
+| Group OSCORE (10021) | Part | Yes | Part ⁵ | – | – | – | – |
+| EDHOC (9528) | Part: method 3, suite 2 | – | Part | – | – | Part | Part |
+| Access tokens (ACE, 9200) | Part | – | – | – | – | – | – |
+| **Services** | | | | | | | |
+| Resource Directory (9176) | Yes | Part (example) | Yes | – | – | – | – |
+| DNS over CoAP (9953) | Part | – | – | – | – | – | – |
+| SenML (8428) | Part | – | – | – | – | – | – |
+| Handlers for cloud functions | Yes ⁶ | – | – | – | – | – | – |
+| Several servers share DTLS sessions | Yes, in the gateway ⁷ | – | – | Yes | – | – | – |
+| **How it is checked** | | | | | | | |
+| Fuzzing in public CI | Yes | Yes, OSS-Fuzz | – | – | Yes | – | – |
+| Model-checking proofs | Part: 7, for short inputs | – | – | – | – | – | – |
+
+1. The server in `fixed` needs no heap, and CI compiles it for a chip without an operating system. It has not run on a real
+   chip. The client, OSCORE and EDHOC need a heap.
+2. coap-lite works without the standard library but needs a heap.
+3. The option numbers are there. We found no code for the transfer.
+4. We used it: our tests talk to it.
+5. An earlier draft of the RFC. We used it: our tests talk to it.
+6. Tested in the local runtime of Cloudflare, with sample events for the others, and with database emulators.
+7. Tested with three real gateway programs on one computer.
+
+## Which one to use
+
+- **You need something proven in production today:** libcoap for C and small devices, Californium for Java, go-coap for Go,
+  aiocoap for Python. They have had years of use. Ours has had two months and no independent review.
+- **Your handler runs in a cloud function, or devices without storage need encryption in Rust:** ours is made for that.
+- **You need DTLS 1.3:** go-coap, or libcoap with wolfSSL.
+
+The Rust column for new parts does not mean that TypeScript and Python have them: see [RFC coverage](RFC-COVERAGE.md).
+[The same packets, read by five libraries](LIBRARIES.md) compares the parsers with a program instead of by reading.
+
+## Sources
+
+[libcoap](https://github.com/obgm/libcoap) (README, ChangeLog, source at `38f5613`),
+[aiocoap](https://aiocoap.readthedocs.io/en/latest/) (feature list, state of OSCORE and EDHOC, source at `8a9ff35`),
+[Californium](https://github.com/eclipse-californium/californium) (READMEs, source at `f3be8e9`),
+[go-coap](https://github.com/plgd-dev/go-coap) (README, release notes, source at `45f7cab`),
+[coap-rs](https://github.com/Covertness/coap-rs) and [coap-lite](https://github.com/martindisch/coap-lite) (READMEs, source),
+[Zephyr](https://docs.zephyrproject.org/latest/services/connectivity/networking/api/coap.html) (documentation, source).

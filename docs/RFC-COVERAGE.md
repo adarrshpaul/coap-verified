@@ -23,7 +23,7 @@ Checked on 2026-12-25 against the [RFC Editor index](https://www.rfc-editor.org/
 | [8516](https://www.rfc-editor.org/rfc/rfc8516) | 4.29 Too Many Requests | Yes | Until the time of the server is over, the client answers the same request by itself with the 4.29 and sends nothing. |
 | [8768](https://www.rfc-editor.org/rfc/rfc8768) | Hop-Limit | Yes | In `proxy`. |
 | [8974](https://www.rfc-editor.org/rfc/rfc8974) | Extended tokens | Part | Tokens of 0 to 65,804 bytes on all transports. `stateless` keeps the state of a request in its token, encrypted. **Missing:** `client` does not use it. You send those requests yourself. |
-| [9175](https://www.rfc-editor.org/rfc/rfc9175) | Echo, Request-Tag | Part | Echo and Request-Tag in client and server. A new token for each message. On by default in the UDP servers and the gateway. |
+| [9175](https://www.rfc-editor.org/rfc/rfc9175) | Echo, Request-Tag | Part | Echo and Request-Tag in client and server. A new token for each message. On by default in the UDP servers and the gateway. **Missing:** a cloud function never asks for an Echo value itself. The gateway or the UDP server in front does it. |
 | [9177](https://www.rfc-editor.org/rfc/rfc9177) | Q-Block | Part | Rust client and server, tested with libcoap. Not in TypeScript, Python or the gateway. |
 | [9876](https://www.rfc-editor.org/rfc/rfc9876) | Content-Format registry | Yes | A test compares our table with the IANA registry. |
 | [10020](https://www.rfc-editor.org/rfc/rfc10020) | Group communication | Part | Rust. Multicast requests, random delay, no error answers. No group discovery and no observation of a group. |
