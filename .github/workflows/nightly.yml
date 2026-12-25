@@ -56,7 +56,7 @@ jobs:
           - group: parsers
             targets: parse_vs_libcoap codec fixed
           - group: exchanges
-            targets: endpoint client qblock
+            targets: endpoint client connection qblock
           - group: encryption
             targets: edhoc group oscore
     steps:
@@ -88,3 +88,16 @@ jobs:
           name: crashes-${{ matrix.group }}
           path: fuzz/artifacts
           retention-days: 14
+
+  libraries:
+    name: five CoAP parsers, the same packets
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - run: python3 -m venv /tmp/v && /tmp/v/bin/pip install -q aiocoap==0.4.18
+      - run: PATH=/tmp/v/bin:$PATH tests/libraries/build.sh 5000000 /tmp/result.md
+      - run: cat /tmp/result.md >> "$GITHUB_STEP_SUMMARY"

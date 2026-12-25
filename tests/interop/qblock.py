@@ -3,6 +3,7 @@
 Needs coap-client and coap-server from a libcoap with Q-Block, and `cargo build --examples`.
 """
 
+import contextlib
 import pathlib
 import random
 import shutil
@@ -49,28 +50,47 @@ def run(*cmd):
 FLAGS = ("-N", "-L5", "-B25", "-v7")
 
 
-def wait_for(number):
+def answers(number, server):
     """Pings until the server answers. On a busy computer, a server can need more than a second to start."""
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
         s.connect(("127.0.0.1", number))
         s.settimeout(0.1)
-        for i in range(150):
+        for i in range(100):
+            if server.poll() is not None:
+                return False
             try:
                 s.send(bytes([0x40, 0, 0x70, i]))
                 if s.recv(100)[0] >> 4 == 7:
-                    return
+                    return True
             except socket.timeout:
                 pass
             except ConnectionRefusedError:
                 time.sleep(0.1)
-    raise SystemExit("the server did not start")
+    return False
+
+
+@contextlib.contextmanager
+def running(command):
+    """Another transfer can take a free port before the server has it. Then use a new one."""
+    for _ in range(3):
+        number = port()
+        with tempfile.TemporaryFile() as log:
+            server = subprocess.Popen(command(number), stdout=subprocess.DEVNULL, stderr=log)
+            try:
+                if answers(number, server):
+                    yield number
+                    return
+            finally:
+                server.terminate()
+                server.wait()
+            log.seek(0)
+            print(f"no answer on port {number}, exit code {server.returncode}:", log.read()[-1000:], flush=True)
+    raise AssertionError("the server did not start")
 
 
 def libcoap_client(tmp, loss):
-    here = f"127.0.0.1:{port()}"
-    server = subprocess.Popen([BIN, "serve", here], stdout=subprocess.DEVNULL)
-    try:
-        wait_for(int(here.rpartition(":")[2]))
+    with running(lambda number: [BIN, "serve", f"127.0.0.1:{number}"]) as number:
+        here = f"127.0.0.1:{number}"
         url, back = f"coap://{here}/file", tmp / f"back{loss}"
         begin = time.monotonic()
         # Four of the 40 blocks, in different sets. With random losses, about 1 upload in 20 stops:
@@ -92,25 +112,18 @@ def libcoap_client(tmp, loss):
         log = out.decode(errors="replace") + err
         check(f"libcoap client, loss {loss}%: Q-Block2 in the answer", "Q-Block2:39/_/1024" in log, log[-2000:])
         check(f"libcoap client, loss {loss}%: download", back.exists() and back.read_bytes() == DATA)
-    finally:
-        server.terminate()
-        server.wait()
 
 
 def libcoap_server(tmp, loss):
-    number = port()
-    there = f"127.0.0.1:{number}"
-    cmd = [tool("coap-server"), "-A", "127.0.0.1", "-p", str(number), "-L5", "-d10", "-l", f"{loss}%"]
-    server = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    try:
-        wait_for(number)
+    def command(number):
+        return [tool("coap-server"), "-A", "127.0.0.1", "-p", str(number), "-L5", "-d10", "-l", f"{loss}%"]
+
+    with running(command) as number:
+        there = f"127.0.0.1:{number}"
         _, err = run(BIN, "put", there, "example_data", tmp / "data")
         check(f"libcoap server, loss {loss}%: upload, {err.strip()}", "2.0" in err, err)
         mine, err = run(BIN, "get", there, "example_data")
         check(f"libcoap server, loss {loss}%: download, {err.strip()}", mine == DATA, err)
-    finally:
-        server.terminate()
-        server.wait()
 
 
 with tempfile.TemporaryDirectory() as tmp, ThreadPoolExecutor() as pool:
