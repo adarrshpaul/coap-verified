@@ -41,7 +41,7 @@ def check(name, ok, detail=""):
 
 
 def run(*cmd):
-    p = subprocess.run([str(c) for c in cmd], capture_output=True, timeout=60)
+    p = subprocess.run([str(c) for c in cmd], capture_output=True, timeout=120)
     return p.stdout, p.stderr.decode(errors="replace")
 
 
@@ -49,11 +49,28 @@ def run(*cmd):
 FLAGS = ("-N", "-L5", "-B25", "-v7")
 
 
+def wait_for(number):
+    """Pings until the server answers. On a busy computer, a server can need more than a second to start."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.connect(("127.0.0.1", number))
+        s.settimeout(0.1)
+        for i in range(150):
+            try:
+                s.send(bytes([0x40, 0, 0x70, i]))
+                if s.recv(100)[0] >> 4 == 7:
+                    return
+            except socket.timeout:
+                pass
+            except ConnectionRefusedError:
+                time.sleep(0.1)
+    raise SystemExit("the server did not start")
+
+
 def libcoap_client(tmp, loss):
     here = f"127.0.0.1:{port()}"
     server = subprocess.Popen([BIN, "serve", here], stdout=subprocess.DEVNULL)
     try:
-        time.sleep(0.5)
+        wait_for(int(here.rpartition(":")[2]))
         url, back = f"coap://{here}/file", tmp / f"back{loss}"
         begin = time.monotonic()
         # Four of the 40 blocks, in different sets. With random losses, about 1 upload in 20 stops:
@@ -86,7 +103,7 @@ def libcoap_server(tmp, loss):
     cmd = [tool("coap-server"), "-A", "127.0.0.1", "-p", str(number), "-L5", "-d10", "-l", f"{loss}%"]
     server = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
-        time.sleep(0.7)
+        wait_for(number)
         _, err = run(BIN, "put", there, "example_data", tmp / "data")
         check(f"libcoap server, loss {loss}%: upload, {err.strip()}", "2.0" in err, err)
         mine, err = run(BIN, "get", there, "example_data")

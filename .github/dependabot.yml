@@ -4,7 +4,12 @@ updates:
     directories: ["/", "/fuzz"]
     schedule: { interval: weekly }
     groups:
+      # These share types, so each one alone does not compile.
+      encryption: { patterns: [aes, ccm, hkdf, sha2, p256] }
       cargo: { patterns: ["*"], update-types: [minor, patch] }
+    ignore:
+      # Needs Rust 1.89, and we promise 1.88.
+      - { dependency-name: aes, versions: [">=0.9.3"] }
   - package-ecosystem: npm
     directories: ["/bindings/typescript", "/deploy/function", "/examples/typescript"]
     schedule: { interval: weekly }
