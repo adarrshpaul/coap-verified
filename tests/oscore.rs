@@ -668,3 +668,24 @@ fn stored_data_is_encrypted_and_bound_to_its_place() {
         assert_eq!(c.open(b"slot 1", &sealed[..i]), None);
     }
 }
+
+/// The outer message always has a payload. The rule is for the code inside.
+#[test]
+fn a_payload_without_a_meaning_is_ignored_inside_oscore() {
+    for (method, code, none) in [
+        (Code::GET, Code::VALID, true),
+        (Code::DELETE, Code::VALID, true),
+        (Code::POST, Code::CONTENT, false),
+    ] {
+        let (mut client, mut server) = (client(), server());
+        let m = Message::new(Type::Confirmable, method, 1).payload(b"x");
+        let (sent, mut binding) = client.protect_request(&m).unwrap();
+        let outer = outer(&sent.to_vec().unwrap());
+        let (inner, mut binding2) = server.open(&outer, &policy()).unwrap();
+        assert_eq!(inner.payload.is_empty(), none, "{method}");
+        let sealed = server.seal(&mut binding2, &Response::new(code).payload(b"x"));
+        let answer = Message::parse(&outer.context.reply(&sealed, &policy(), 1)).unwrap();
+        let answer = client.unprotect_response(&mut binding, &answer).unwrap();
+        assert_eq!(answer.payload.is_empty(), none, "{code}");
+    }
+}

@@ -979,3 +979,18 @@ fn the_client_accepts_each_type_of_response() {
         }
     }
 }
+
+#[test]
+fn the_client_ignores_a_payload_without_a_meaning() {
+    for (code, payload) in [(Code::VALID, &b""[..]), (Code::CONTENT, b"x")] {
+        let mut c = Client::new(1, 1000);
+        c.send(Message::new(Type::Confirmable, Code::GET, 0), 0);
+        let sent = Message::parse(&c.transmit().unwrap()).unwrap();
+        let m = Message::new(Type::Acknowledgement, code, sent.message_id.0).token(&sent.token);
+        c.receive(&m.payload(b"x").to_vec().unwrap(), 1);
+        let Some(ClientEvent::Response(_, r)) = c.event() else {
+            panic!()
+        };
+        assert_eq!(r.payload, payload, "{code}");
+    }
+}

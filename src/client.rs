@@ -398,9 +398,12 @@ impl Client {
     }
 
     fn process(&mut self, bytes: &[u8], now: u64) {
-        let Ok(m) = Message::parse(bytes) else {
+        let Ok(mut m) = Message::parse(bytes) else {
             return;
         };
+        if !m.code.has_payload() {
+            m.payload.clear();
+        }
         let mid = m.message_id.0;
         if matches!(m.msg_type, Type::Acknowledgement | Type::Reset) {
             let found = self

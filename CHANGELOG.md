@@ -14,6 +14,8 @@
 - The feature `dtls` stopped the program if it ran in the first second after the clock started, for example in Node.
 - `senml` in JSON changed integers outside the range of `i64` to floating-point numbers, in fields that RFC 8428 does not
   define. Now it keeps all integers that CBOR can write.
+- A payload in GET, DELETE or 2.03 (Valid) is ignored, as RFC 7252 section 5.5 says. Before, your program got it.
+  `Endpoint` and `Connection` now answer 4.00 to a GET or DELETE with a payload in several blocks.
 
 ## 0.2.0 (2026-12-25)
 

@@ -421,6 +421,7 @@ impl<
             }
         }
         let payload = match upload.and_then(|i| self.uploads[i].as_ref()) {
+            _ if !p.code.has_payload() => &[],
             Some(u) => &u.body[..u.len],
             None => p.payload,
         };
