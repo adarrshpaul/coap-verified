@@ -1005,3 +1005,16 @@ fn the_client_ignores_a_payload_without_a_meaning() {
         assert_eq!(r.payload, payload, "{code}");
     }
 }
+
+/// It has no token yet, so nothing can be its answer.
+#[test]
+fn nobody_can_answer_a_request_that_waits_for_its_turn() {
+    let mut client = Client::new(9, 1000);
+    client.send(Message::new(Type::Confirmable, Code::GET, 0), 0);
+    client.send(Message::new(Type::Confirmable, Code::GET, 0), 0);
+    for t in [Type::Confirmable, Type::NonConfirmable] {
+        let forged = Message::new(t, Code::CONTENT, 7).token(&[0; 8]);
+        client.receive(&forged.to_vec().unwrap(), 0);
+    }
+    assert_eq!(client.event(), None);
+}

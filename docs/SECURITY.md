@@ -56,6 +56,7 @@ message that is repeated up to 4 times if nobody confirms it. The stateless func
 | Attack | Result | Evidence |
 |---|---|---|
 | A late response is accepted for a different message (IETF 2.4) | **Fixed**: each message has a new 64-bit token | `each_message_has_a_fresh_token` |
+| A forged answer to a request that still waits for its turn | **Fixed**: it has no token until the client sends it | `nobody_can_answer_a_request_that_waits_for_its_turn` |
 
 The tokens count up from a random start. Give `Client::new` a random number from the operating system.
 
@@ -115,6 +116,8 @@ which command it is; there is no padding.
 | Use the proxy (`proxy`) to reach internal hosts | Your program decides for each request. `internal_addresses` tests the function that finds loopback, private and link-local addresses, and [`examples/proxy.rs`](../examples/proxy.rs) uses it. A proxy without that check reaches everything | `internal_addresses` |
 | Endless loops between proxies | Holds: Hop-Limit | `a_loop_ends_and_names_the_proxies` |
 | Read the encrypted answer for another client from the cache | Holds: the proxy does not store encrypted messages | `encrypted_requests_pass_and_are_not_stored` |
+| Observe with many different Hop-Limits, so that the proxy forgets observations | **Fixed**: all of them end | `observations_with_different_hop_limits_all_end` |
+| Make a stored answer larger with each 2.03 | **Fixed**: the limit of the cache counts here too | `a_renewed_response_obeys_the_limit` |
 | A response has a critical option that our client does not know | **Fixed**: the client refuses it | `the_client_refuses_a_response_with_an_unknown_critical_option` |
 | A path with `..` reaches files outside a folder | **Fixed**: 4.00 | `dot_segments_are_refused` |
 | A proxy adds or removes the Observe option of an encrypted request | Holds: it must be inside and outside | `an_observation_needs_the_option_inside_and_outside` |

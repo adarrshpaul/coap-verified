@@ -19,7 +19,9 @@ fuzz_target!(|data: &[u8]| {
     }
     let mut client = Client::new(1, 4096);
     let id = client.send(request, 0);
-    let (mut now, mut ended) = (0, false);
+    // This one waits for its turn. Until the client sends it, nothing can be its answer.
+    let second = client.send(Message::new(Type::Confirmable, Code::GET, 0), 0);
+    let (mut now, mut ended, mut second_ended, mut second_sent) = (0, false, false, false);
     let mut last = Message::parse(&client.transmit().unwrap()).unwrap();
 
     while let Some(op) = byte() {
@@ -67,10 +69,24 @@ fuzz_target!(|data: &[u8]| {
         while let Some(sent) = client.transmit() {
             let m = Message::parse(&sent).expect("we sent a bad message");
             if m.code.is_request() {
+                second_sent |= m.options.iter().all(|(n, _)| *n != N::URI_PATH);
                 last = m;
             }
         }
         while let Some(event) = client.event() {
+            let of = match &event {
+                ClientEvent::Response(i, _)
+                | ClientEvent::Rejected(i)
+                | ClientEvent::Failed(i)
+                | ClientEvent::TimedOut(i)
+                | ClientEvent::Stale(i) => *i,
+            };
+            if of == second {
+                assert!(second_sent, "an answer to a request that nobody sent");
+                assert!(!second_ended, "an event after the end: {event:?}");
+                second_ended = true;
+                continue;
+            }
             assert!(!ended, "an event after the end: {event:?}");
             match event {
                 ClientEvent::Response(i, r) => {

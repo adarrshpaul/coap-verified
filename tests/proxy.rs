@@ -841,3 +841,54 @@ proptest! {
         prop_assert_eq!(found, uri);
     }
 }
+
+/// A smaller Hop-Limit can be a loop, so that request goes to the server too. All but the newest
+/// observation stayed at the server for ever.
+#[test]
+fn observations_with_different_hop_limits_all_end() {
+    let mut net = Net::new(settings());
+    net.server("a", |_| text("0").option(N::OBSERVE, &[]));
+    for round in 0..20 {
+        let ask = |hops: u32| {
+            let id = round * 3 + hops as u16;
+            let m = Message::new(Type::Confirmable, Code::GET, id).token(&[hops as u8]);
+            let m = m.option(N::PROXY_URI, b"coap://a/x");
+            m.option_uint(N::HOP_LIMIT, hops)
+        };
+        // They arrive together, before the server answers.
+        for hops in [12, 11, 10] {
+            let m = ask(hops).option(N::OBSERVE, &[]);
+            net.proxy.receive_client(1, &m.to_vec().unwrap(), net.now);
+        }
+        let mut asked = Vec::new();
+        while let Some(action) = net.proxy.action() {
+            match action {
+                Action::Request(id, request, Some(uri)) => {
+                    net.proxy.forward(id, &request, uri.host, net.now);
+                }
+                Action::ToServer(name, bytes) => asked.push((name, bytes)),
+                _ => {}
+            }
+        }
+        for (name, bytes) in asked {
+            let server = &mut net.servers.get_mut(&name).unwrap().0;
+            if let Event::Request(id, _) = server.receive(0, &bytes, net.now) {
+                let r = text("0").option(N::OBSERVE, &[]);
+                let (_, bytes) = server.complete(id, &r, net.now).unwrap();
+                net.proxy.receive_server(name, &bytes, net.now);
+            }
+        }
+        net.run();
+        assert_eq!(net.servers["a"].0.observers().count(), 1);
+        for hops in [12, 11, 10] {
+            let mut m = ask(hops).option(N::OBSERVE, &[1]);
+            m.message_id.0 += 1000;
+            net.proxy.receive_client(1, &m.to_vec().unwrap(), net.now);
+        }
+        net.run();
+        net.now += 1000;
+        net.proxy.poll(net.now);
+        net.run();
+        assert_eq!(net.servers["a"].0.observers().count(), 0, "round {round}");
+    }
+}

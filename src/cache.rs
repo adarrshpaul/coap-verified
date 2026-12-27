@@ -101,7 +101,12 @@ impl<T: Ord + Clone> Cache<T> {
         self.bytes -= entry.size;
         entry.size = size(key, &entry.response);
         self.bytes += entry.size;
-        Some(aged(entry, now))
+        let response = aged(entry, now);
+        // The new options can make it larger.
+        if self.bytes > self.max_bytes {
+            self.remove(key);
+        }
+        Some(response)
     }
 
     pub fn store(&mut self, key: Key<T>, response: &Response, now: u64) {
@@ -317,5 +322,17 @@ mod tests {
         let given = cache.fresh(&key("a"), 0).unwrap();
         let value = given.options.iter().find(|(n, _)| *n == N::MAX_AGE);
         assert_eq!(value.and_then(|(_, v)| decode_uint(v)), Some(u32::MAX));
+    }
+
+    #[test]
+    fn a_renewed_response_obeys_the_limit() {
+        let mut cache = Cache::new(3, 1_000);
+        cache.store(key("a"), &content("x", 60).option(N::ETAG, b"1"), 0);
+        for n in 0..100 {
+            let valid = Response::new(Code::VALID).option(N::ETAG, b"1");
+            let valid = valid.option(2048 + 4 * n, b"x");
+            cache.renew(&key("a"), &valid, 0);
+            assert!(cache.len().1 <= 1_000, "after {n}: {:?}", cache.len());
+        }
     }
 }
