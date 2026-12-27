@@ -43,7 +43,7 @@ Several gateways behind one load balancer (all three, or none):
 
 Limits:
   COAP_TIMEOUT         seconds to wait for a function, default 30
-  COAP_MAX_IN_FLIGHT   requests at the same time, default 1000
+  COAP_MAX_IN_FLIGHT   requests at the same time, default 1000. One device or IP address gets a quarter
   COAP_MAX_BODY        largest request or response body in bytes, default 1048576
   COAP_MAX_SESSIONS    encrypted sessions, default 10000
   COAP_IDLE_TIMEOUT    seconds before an idle encrypted session ends, default 3600
