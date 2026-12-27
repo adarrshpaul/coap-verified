@@ -198,6 +198,7 @@ fn transfer_limits_are_exact() {
         ..Config::default()
     };
     let t = |size| Transfer {
+        unverified: false,
         size,
         value: vec![0; size],
         expires: 10,
@@ -451,6 +452,7 @@ fn one_peer_gets_half_of_the_bytes_or_one_transfer() {
         for peer in [1, 2] {
             let mut all = Transfers::<u8, ()>::new();
             let t = |size| Transfer {
+                unverified: false,
                 size,
                 value: (),
                 expires: 10,

@@ -340,6 +340,47 @@ fn a_large_answer_to_an_unverified_post_runs_it_once() {
     assert_eq!((calls, r.payload == body), (1, true));
 }
 
+/// Many new clients, or false addresses, must not take the large answers of the next clients. And an
+/// address without a proof never ends the answer of one with a proof.
+#[test]
+fn many_new_clients_each_get_their_large_answer() {
+    let mut server = Endpoint::<u32>::new(Config::default(), 1);
+    let body = [7; 3000];
+    let mut ask = |peer: u32, num: u32, trusted: bool| {
+        if trusted {
+            server.trust(peer, 0);
+        }
+        let szx = if trusted { 6 } else { 2 };
+        let block = BlockValue::new(num, false, szx).unwrap();
+        let m = Message::new(Type::Confirmable, Code::POST, num as u16)
+            .option(N::URI_PATH, b"x")
+            .option(N::BLOCK2, block.encode(&mut [0; 4]));
+        let answer = match server.receive(peer, &m.to_vec().unwrap(), 0) {
+            Event::Send(b) => b,
+            Event::Request(id, _) => {
+                let r = Response::new(Code::CHANGED).payload(&body);
+                server.complete(id, &r, 0).unwrap().1
+            }
+            Event::None => panic!(),
+        };
+        Message::parse(&answer).unwrap().code
+    };
+    assert_eq!(ask(0, 0, true), Code::CHANGED);
+    for peer in 1..1000 {
+        assert_eq!(ask(peer, 0, false), Code::CHANGED);
+        assert_eq!(ask(peer, 1, false), Code::CHANGED, "client {peer}");
+    }
+    assert_eq!(ask(0, 1, true), Code::CHANGED, "the one with a proof");
+    for peer in 2000..3000 {
+        assert_eq!(ask(peer, 0, true), Code::CHANGED);
+        assert_eq!(
+            ask(peer, 1, true),
+            Code::CHANGED,
+            "client {peer} with a proof"
+        );
+    }
+}
+
 /// RFC 7252 section 4.7: one request without an answer at a time.
 #[test]
 fn the_client_does_not_flood_the_server() {

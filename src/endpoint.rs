@@ -182,6 +182,8 @@ struct Transfer<T> {
     value: T,
     size: usize,
     expires: u64,
+    /// The peer did not prove its address.
+    unverified: bool,
 }
 
 /// A map with a count limit, a byte limit and expiry.
@@ -242,12 +244,40 @@ impl<P: Ord + Clone, T> Transfers<P, T> {
         true
     }
 
+    /// Drops the oldest ones until there is space: its own ones, if the peer has too many. For
+    /// responses only: the request ran, so the newest client must get the rest of its answer. A peer
+    /// without a proof ends only those of others without a proof.
+    fn make_room(&mut self, key: &TransferKey<P>, size: usize, config: &Config, unverified: bool) {
+        let share = if unverified { 2 } else { 1 };
+        let size = size + options_size(&key.2);
+        self.remove(key);
+        if size > config.max_transfer_bytes / share {
+            return;
+        }
+        while self.is_full(&key.0, size, config, share) {
+            let own = self.own_is_full(&key.0, size, config);
+            let old = self
+                .map
+                .iter()
+                .filter(|(k, t)| (!own || k.0 == key.0) && (!unverified || t.unverified));
+            let Some((old, _)) = old.min_by_key(|(_, t)| t.expires) else {
+                return;
+            };
+            let old = old.clone();
+            self.remove(&old);
+        }
+    }
+
     fn is_full(&self, peer: &P, size: usize, config: &Config, share: usize) -> bool {
-        let own = self.map.iter().filter(|(k, _)| k.0 == *peer);
-        let (count, bytes) = own.fold((0, 0), |(n, sum), (_, t)| (n + 1, sum + t.size));
         self.map.len() >= config.max_transfers / share
             || self.bytes + size > config.max_transfer_bytes / share
-            || count >= config.max_per_peer
+            || self.own_is_full(peer, size, config)
+    }
+
+    fn own_is_full(&self, peer: &P, size: usize, config: &Config) -> bool {
+        let own = self.map.iter().filter(|(k, _)| k.0 == *peer);
+        let (count, bytes) = own.fold((0, 0), |(n, sum), (_, t)| (n + 1, sum + t.size));
+        count >= config.max_per_peer
             // One peer can use half of the bytes, or one transfer.
             || count > 0 && bytes + size > config.max_transfer_bytes / 2
     }
@@ -642,6 +672,7 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
             size: body.len(),
             value: body,
             expires: now + self.config.transfer_lifetime_ms,
+            unverified,
         };
         if self
             .uploads
@@ -979,11 +1010,13 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
             size: response.payload.len(),
             value: response.clone(),
             expires: now + self.config.transfer_lifetime_ms,
+            unverified,
         };
         let stored = match key.1 {
             Code::FETCH => &mut self.fetched,
             _ => &mut self.responses,
         };
+        stored.make_room(&key, transfer.size, &self.config, unverified);
         stored.insert(key, transfer, &self.config, unverified, now);
     }
 
