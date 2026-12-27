@@ -1,7 +1,8 @@
 # How to publish a version
 
 [`release-packages.yml`](../.github/workflows/release-packages.yml) builds the Rust, npm and Python packages, installs each
-one in an empty project and tests it. A pull request that changes a package file runs all of this and publishes nothing.
+one in an empty project and tests it. A pull request that changes a package file runs all of this except the wheel for
+macOS, and publishes nothing.
 A tag publishes, after the maintainer approves it on GitHub.
 
 No registry key is stored anywhere: each registry trusts this workflow of this repository.
@@ -30,7 +31,7 @@ The rules of the registries can change. Read their page about trusted publishing
 
 1. Put the new version into all files that `python3 scripts/check_versions.py` prints.
 2. In `CHANGELOG.md`, rename "Not released" to the version and its date.
-3. Merge, and wait for the checks on `main`.
+3. Merge, wait for the checks on `main`, and run the workflow by hand one time. This also tests the wheel for macOS.
 4. Push the tag `v` with the version, and approve the environment. A registry that already has this version is skipped,
    so this also works for the first version, and again after a run that stopped in the middle.
 

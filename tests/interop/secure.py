@@ -17,6 +17,8 @@ import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 
+from programs import free_port
+
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 CLIENT = next(
     (
@@ -30,12 +32,6 @@ CLIENT = next(
 KEY, OTHER = "00112233445566778899aabbccddeeff", "ffeeddccbbaa99887766554433221100"
 THIRD = "0f1e2d3c4b5a69788796a5b4c3d2e1f0"
 BIG = "0123456789abcdef" * 300
-
-
-def free_port(kind):
-    with socket.socket(socket.AF_INET, kind) as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
 
 
 def http_get(port, path):
@@ -57,7 +53,7 @@ def wait_until(what, check, seconds=30):
 
 class Gateway:
     def __init__(self, routes, **env):
-        self.udp, self.admin = free_port(socket.SOCK_DGRAM), free_port(socket.SOCK_STREAM)
+        self.udp, self.admin = free_port(), free_port()
         env = {
             "PATH": os.environ["PATH"],
             "COAP_ROUTES": json.dumps(routes),
@@ -224,7 +220,7 @@ def pki(url, folder):
 def main():
     if not CLIENT:
         raise SystemExit("coap-client is not installed")
-    port = free_port(socket.SOCK_STREAM)
+    port = free_port()
     env = {**os.environ, "COAP_TOKEN": "interop", "PORT": str(port)}
     function = subprocess.Popen(["node", "server.mjs"], cwd=ROOT / "examples/typescript", env=env)
     try:

@@ -6,7 +6,6 @@ Needs aiocoap, coap-client (libcoap), and `cargo build --example proxy`.
 import asyncio
 import contextlib
 import shutil
-import socket
 import subprocess
 
 import aiocoap
@@ -14,7 +13,7 @@ import aiocoap.resource as resource
 from aiocoap import Code
 from aiocoap.proxy.client import ProxyForwarder
 
-from programs import ours
+from programs import free_port, ours
 from udp_only import udp_server
 
 OURS = ours("proxy")
@@ -35,12 +34,6 @@ def tool(name):
         if path := shutil.which(full) or shutil.which(full, path="/opt/homebrew/opt/libcoap/bin"):
             return path
     raise SystemExit(f"{name} is missing")
-
-
-def free_port():
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
 
 
 class Counted(resource.Resource):

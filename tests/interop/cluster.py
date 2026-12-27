@@ -87,7 +87,7 @@ class Balancer(threading.Thread):
 
 def main():
     part = sys.argv[2]
-    port = free_port(socket.SOCK_STREAM)
+    port = free_port()
     env = {**os.environ, "COAP_TOKEN": "interop", "PORT": str(port)}
     function = subprocess.Popen(["node", "server.mjs"], cwd=ROOT / "examples/typescript", env=env)
     gateways, folder = [], tempfile.TemporaryDirectory()
@@ -96,7 +96,7 @@ def main():
         devices = pathlib.Path(folder.name) / "devices.json"
         devices.write_text(json.dumps({"sensor-1": KEY, "sensor-2": OTHER, "sensor-3": THIRD}))
         # Three gateways, and places for the new ones of an update.
-        inside = [free_port(socket.SOCK_DGRAM) for _ in range(7)]
+        inside = [free_port() for _ in range(7)]
         spare = iter(range(3, 7))
 
         def start(i):

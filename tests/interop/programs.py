@@ -6,6 +6,7 @@
 
 import os
 import pathlib
+import random
 import shutil
 import socket
 import sys
@@ -25,6 +26,32 @@ def ours(name):
         # A different interpreter, if the package is not in the one that runs the test.
         return [os.environ.get("OURS_PYTHON", sys.executable), str(ROOT / "tests/interop/ours.py"), name]
     raise SystemExit(f"OURS must be rust, typescript or python, and not {LANGUAGE}")
+
+
+_given = set()
+
+
+def free_port():
+    """A port that is free for UDP and TCP, and that no other call gets.
+
+    It is below the numbers that a system gives to outgoing connections. Else one of those can take
+    it before our server starts. libcoap uses the next port for DTLS, and aiocoap one that is 3000
+    higher for WebSocket.
+    """
+    while True:
+        port = random.randrange(10_000, 29_000)
+        near = {port, port + 1, port + 3000, port + 3001}
+        if near & _given:
+            continue
+        try:
+            for p in near:
+                for kind in (socket.SOCK_DGRAM, socket.SOCK_STREAM):
+                    with socket.socket(type=kind) as s:
+                        s.bind(("127.0.0.1", p))
+        except OSError:
+            continue
+        _given.update(near)
+        return port
 
 
 def wait_for(port, process, seconds=30):

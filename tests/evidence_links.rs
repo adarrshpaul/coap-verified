@@ -32,6 +32,38 @@ fn numbers_in_the_documents_are_correct() {
     }
 }
 
+/// Both rules come from failures of CI: a test that is hundreds of times too slow in the emulator, and
+/// a merge before all jobs had ended.
+#[test]
+fn ci_stays_fast_and_has_one_result() {
+    for file in fs::read_dir("src").unwrap() {
+        let path = file.unwrap().path();
+        if path.to_str().unwrap().ends_with("_audit.rs") {
+            let text = fs::read_to_string(&path).unwrap();
+            let random = text.contains("for seed in");
+            assert!(
+                !random || text.contains("cfg!(miri)"),
+                "{path:?} needs fewer runs in the emulator: cfg!(miri)"
+            );
+        }
+    }
+    let ci = fs::read_to_string(".github/workflows/ci.yml").unwrap();
+    let (jobs, all) = ci
+        .split_once("\njobs:\n")
+        .unwrap()
+        .1
+        .split_once("\n  all:\n")
+        .unwrap();
+    let needs = all.split_once("needs: [").unwrap().1;
+    let needs: Vec<_> = needs.split_once(']').unwrap().0.split(", ").collect();
+    let jobs: Vec<_> = jobs
+        .lines()
+        .filter(|l| l.starts_with("  ") && !l.starts_with("   ") && l.ends_with(':'))
+        .map(|l| l.trim().trim_end_matches(':'))
+        .collect();
+    assert_eq!(jobs, needs, "the job `all` must wait for each other job");
+}
+
 #[test]
 fn each_test_that_the_documents_name_exists() {
     let mut code = String::new();

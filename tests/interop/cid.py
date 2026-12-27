@@ -28,7 +28,7 @@ def client(gateway, *commands, name="sensor-1", key=KEY, cid="", suite=SUITES[0]
 
 
 def main():
-    port = free_port(socket.SOCK_STREAM)
+    port = free_port()
     env = {**os.environ, "COAP_TOKEN": "interop", "PORT": str(port)}
     function = subprocess.Popen(["node", "server.mjs"], cwd=ROOT / "examples/typescript", env=env)
     gateway = None

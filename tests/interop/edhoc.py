@@ -6,7 +6,6 @@ Needs `aiocoap[oscore]`, lakers-python, and `cargo build --example edhoc --featu
 
 import asyncio
 import pathlib
-import socket
 import subprocess
 import time
 
@@ -16,6 +15,8 @@ from aiocoap.edhoc import CoseKeyForEdhoc
 from aiocoap.oscore_sitewrapper import OscoreSiteWrapper
 
 from udp_only import udp_server
+
+from programs import free_port
 
 PROGRAM = pathlib.Path(__file__).resolve().parents[2] / "target/debug/examples/edhoc"
 checks = 0
@@ -36,12 +37,6 @@ def key(byte, kid, subject):
 
 
 LOCK, PHONE, STRANGER = key(5, b"lock", "door 1"), key(6, b"phone", "Anna"), key(8, b"phone", "Anna")
-
-
-def free_port():
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
 
 
 def credentials(own, peer, **more):

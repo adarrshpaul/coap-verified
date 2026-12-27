@@ -19,6 +19,8 @@ import aiocoap.resource as resource
 from aiocoap import Code
 from aiocoap.credentials import CredentialsMap
 
+from programs import free_port
+
 OURS = pathlib.Path(__file__).resolve().parents[2] / "target/debug/coap-tls-example"
 LARGE = bytes(i * 7 % 251 for i in range(50_000))
 TMP = pathlib.Path(tempfile.mkdtemp())
@@ -58,12 +60,6 @@ def certificate(name, ca, usage, address="DNS:localhost"):
         "authorityKeyIdentifier=keyid\n")
     openssl("x509", "-req", "-days", "2", "-in", TMP / f"{name}.csr", "-CA", TMP / f"{ca}.pem",
             "-CAkey", TMP / f"{ca}.key", "-CAcreateserial", "-extfile", TMP / "ext", "-out", TMP / f"{name}.pem")
-
-
-def free_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
 
 
 @contextlib.contextmanager

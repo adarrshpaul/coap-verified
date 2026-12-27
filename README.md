@@ -1,6 +1,7 @@
 # coap-verified
 
 [![CI](https://github.com/adarrshpaul/coap-verified/actions/workflows/ci.yml/badge.svg)](https://github.com/adarrshpaul/coap-verified/actions/workflows/ci.yml)
+[![Nightly search](https://github.com/adarrshpaul/coap-verified/actions/workflows/nightly.yml/badge.svg)](https://github.com/adarrshpaul/coap-verified/actions/workflows/nightly.yml)
 [![Mutation testing](https://github.com/adarrshpaul/coap-verified/actions/workflows/mutation.yml/badge.svg)](https://github.com/adarrshpaul/coap-verified/actions/workflows/mutation.yml)
 
 CoAP is the small UDP cousin of HTTP that sensors, locks and meters speak. This is a Rust implementation with packages

@@ -16,6 +16,8 @@ import aiocoap
 import aiocoap.resource as resource
 from aiocoap import Code
 
+from programs import free_port
+
 OURS = pathlib.Path(__file__).resolve().parents[2] / "target/debug/examples/tcp"
 LARGE = bytes(i * 7 % 251 for i in range(50_000))
 checks = 0
@@ -34,12 +36,6 @@ def tool(name):
         if path := shutil.which(full) or shutil.which(full, path="/opt/homebrew/opt/libcoap/bin"):
             return path
     raise SystemExit(f"{name} is missing")
-
-
-def free_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
 
 
 @contextlib.contextmanager
