@@ -24,7 +24,7 @@ current table with all five.
   a decision: be liberal in what you accept. Nobody reported a harm from these.
 - **For the random packets, nobody decides who is right.** The number shows only how often two libraries disagree.
 - This compares parsers. It says nothing about speed, features or age. The others support things that we do not
-  have. libcoap, for example, has DTLS inside the library, and many people use it in production.
+  have. libcoap, for example, has raw public keys, and many people use it in production.
 
 ## The differences
 

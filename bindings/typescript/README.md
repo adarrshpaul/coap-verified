@@ -67,5 +67,5 @@ and `SecureApp` for cloud functions.
 ## Cloud
 
 Lambda, Cloud Run and Azure Functions do not accept UDP. Put `coap-gateway` in front of them. Workers accept UDP in a
-beta, without encryption and with a state that ends with the flow. See the
+beta, without DTLS and with a state that ends with the flow. `coap-verified/workers-devices` with OSCORE solves both. See the
 [repository README](https://github.com/adarrshpaul/coap-verified) for the full picture and the limits.

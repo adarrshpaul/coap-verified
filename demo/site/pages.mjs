@@ -182,7 +182,7 @@ ${command(speed.command)}</section>
 <p>Observers stay until the server notifies them and gets no answer, so their memory is not free at the end.</p>
 ${command(heap.command)}</section>
 <section><h2>In your browser</h2><p>The parser, OSCORE and the simulation of this website are ${build.wasm} KB of WebAssembly, before compression.</p></section>
-<section><h2>Not measured</h2><ul><li>Throughput over a real network.</li><li>Program size and energy on a microcontroller.</li><li>Cost and time in AWS, Azure and Google Cloud. For Cloudflare Workers there is <a href="${blob('docs/CLOUD.md')}#results">one small measurement</a>.</li></ul></section>`;
+<section><h2>Not measured</h2><ul><li>Throughput over a real network.</li><li>Program size and energy on a microcontroller.</li><li>Cost in any cloud, and time in Azure and Google Cloud. For AWS and Cloudflare Workers there are <a href="${blob('docs/CLOUD.md')}#results">small measurements</a>.</li></ul></section>`;
 
   const SEC = doc('SECURITY.md');
   const areas = SEC.split('\n').filter((l) => /^## \d+\. /.test(l)).map((l) => l.slice(3));

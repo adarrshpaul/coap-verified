@@ -26,6 +26,6 @@
 | 19 | Fuzzing with a second parser | Yes | libcoap reads the same bytes: [`fuzz`](../fuzz). CI fuzzes each pull request, and for longer each night |
 | 20 | ETSI plugtests and Wireshark in CI | Part | 46 of 46 tests of the Eclipse Californium checker pass: [`etsi.py`](../tests/interop/etsi.py). They cover our server, not our client. The Wireshark step passes in CI: [`check_tshark.sh`](../scripts/check_tshark.sh) |
 | 21 | Bad networks and flat memory | Yes | `memory_limits`; `chaos.py` with our own simulated network, and with Linux `tc netem` in CI ([`netem.sh`](../scripts/netem.sh)) |
-| 22 | Each parser branch tested, and a list of the rules | Part | [`coverage.sh`](../scripts/coverage.sh) fails if a parser branch does not go both ways. [The rules of RFC 7252](RFC7252-RULES.md). **Missing:** the same list for the other RFCs, and five open rules |
+| 22 | Each parser branch tested, and a list of the rules | Part | [`coverage.sh`](../scripts/coverage.sh) fails if a parser branch does not go both ways. [The rules of RFC 7252](RFC7252-RULES.md). **Missing:** the same list for the other RFCs, and four open rules |
 
 Nothing on this page replaces a review by an independent expert. There has been none.
