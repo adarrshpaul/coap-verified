@@ -873,3 +873,56 @@ async def test_one_observer_does_not_stop_or_delay_the_others(use):
     assert time.monotonic() - begin < 1.5
     for values in all_[1:]:
         await until(values, "new")
+
+
+@scenario
+async def test_two_observations_of_one_encrypted_device_get_a_change_at_the_same_time(use):
+    state = ["old"]
+    app = App()
+    app.get("/t", obs=True)(lambda _: state[0])
+    served = SecureApp(app, keys=lambda *_: DeviceKeys("c1", SECRET), store=MemoryStore())
+    server = use(await served.serve_udp(port=0, verify_addresses=False))
+    client = use(await connect(f"coap://127.0.0.1:{server.port}", keys=ClientKeys(SECRET, b"c1", Numbers())))
+    both = [client.observe("/t"), client.observe("/t")]
+    for values in both:
+        await until(values, "old")
+    for value in ["new", "newer", "newest"]:
+        state[0] = value
+        await server.notify("/t")
+        for values in both:
+            await until(values, value)
+
+
+@scenario
+async def test_an_observation_that_is_replaced_while_its_handler_runs_sends_nothing_with_the_old_keys(use):
+    from coap_verified import _sealed
+    from coap_verified._app import Observed, Sender
+
+    class Fake(_sealed.SealedApp):
+        async def _open(self, raw):
+            over = []
+
+            def seal(r):
+                assert not over, "this request is over"
+                return r
+
+            return _sealed.Opened(raw, "c1", seal, lambda: over.append(1)), None
+
+    inside, waits = App(), []
+
+    @inside.get("/s", obs=True)
+    async def s(_):
+        if waits:
+            await waits.pop().wait()
+        return "s"
+
+    app = Fake(inside)
+    raw, sender = (1, ["s"], [], [(6, b"")], b""), Sender("a", 1, b"t")
+    await app._dispatch(raw, None, True, None, sender)
+    go = asyncio.Event()
+    waits.append(go)
+    late = asyncio.create_task(app._changed(Observed(raw, sender, None), ["s"]))
+    await asyncio.sleep(0.01)
+    await app._dispatch(raw, None, True, None, sender)
+    go.set()
+    assert await late is None

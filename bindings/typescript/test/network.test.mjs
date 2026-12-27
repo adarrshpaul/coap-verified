@@ -671,8 +671,14 @@ for (const kind of ['plain', 'renew', 'secure']) {
 
 test('an error of one observer does not stop the notifications of the others', async (t) => {
   const use = closer(t);
-  let state = 'old';
-  const app = new CoapApp().get('/t', () => state, { obs: true });
+  let [state, slow, finished] = ['old', 0, 0];
+  const handler = async () => {
+    const value = state;
+    await sleep(slow);
+    finished++;
+    return value;
+  };
+  const app = new CoapApp().get('/t', handler, { obs: true });
   const [store, broken] = [memoryStore(), new Set()];
   let last;
   const load = async (key) => {
@@ -692,7 +698,52 @@ test('an error of one observer does not stop the notifications of the others', a
     if (i === 0) broken.add(last);
     else all.push(values);
   }
-  state = 'new';
+  [state, slow, finished] = ['new', 100, 0];
   await assert.rejects(server.notify('/t'), /no store/);
+  assert.ok(finished >= all.length, `notify ended after ${finished} of ${all.length}`);
   for (const values of all) await next(values, 'new');
+});
+
+test('two observations of one encrypted device get a change at the same time', async (t) => {
+  const use = closer(t);
+  let [state, n] = ['old', 0];
+  const app = new CoapApp().get('/t', () => state, { obs: true });
+  const keys = () => ({ name: 'c1', masterSecret: secret() });
+  const server = use(await serveUdp(new SecureApp(app, { keys, store: memoryStore() }), { port: 0, verifyAddresses: false }));
+  const numbers = { load: () => n, save: (v) => void (n = v) };
+  const client = use(await connect(`coap://127.0.0.1:${server.port}`, { keys: { masterSecret: secret(), clientId: bytes('c1'), numbers } }));
+  const both = [client.observe('/t'), client.observe('/t')];
+  for (const values of both) await next(values, 'old');
+  for (const value of ['new', 'newer', 'newest']) {
+    state = value;
+    await server.notify('/t');
+    for (const values of both) await next(values, value);
+  }
+});
+
+test('an observation that is replaced while its handler runs sends nothing with the old keys', async () => {
+  const waits = [];
+  const inside = new CoapApp().get('/s', async () => (await waits.pop(), 's'), { obs: true });
+  class Fake extends SealedApp {
+    async open(request) {
+      let over = false;
+      const seal = (r) => {
+        assert.ok(!over, 'this request is over');
+        return r;
+      };
+      return { request, client: 'c1', seal, forget: () => (over = true) };
+    }
+  }
+  const app = new Fake(inside);
+  const raw = { method: 1, path: ['s'], query: [], options: [[6, new Uint8Array()]], payload: new Uint8Array(), token: bytes('t') };
+  const from = { address: 'a', port: 1 };
+  await app.dispatch(raw, undefined, true, undefined, from);
+  let go;
+  waits.push(new Promise((done) => (go = done)));
+  const late = app.changed({ raw, from }, ['s']);
+  await sleep(1);
+  assert.equal(waits.length, 0, 'the handler runs');
+  await app.dispatch({ ...raw }, undefined, true, undefined, from);
+  go();
+  assert.equal(await late, undefined);
 });

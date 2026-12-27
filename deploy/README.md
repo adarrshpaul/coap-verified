@@ -6,7 +6,7 @@ device ──DTLS/UDP──▶ coap-gateway ──HTTPS──▶ your function
                      Azure or any server      or Cloudflare
 ```
 
-> **Only the AWS module has run in a real cloud account**, for one short test ([results](../docs/CLOUD.md#results)). The
+> **Only the AWS module has run in a real cloud account**, for two short tests ([results](../docs/CLOUD.md#results)). The
 > other tests use mock cloud APIs. Try the modules in a test account first, and read the plan before you apply it. They
 > create resources that cost money.
 

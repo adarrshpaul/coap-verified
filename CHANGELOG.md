@@ -35,6 +35,8 @@
   its first answer, or changed two times. Now the newest state arrives last.
 - `notify` in Python told one observer after the other, so an error of one, for example of its store, stopped it for all others.
   Now all get it at the same time, and `notify` raises the first error at the end. In TypeScript, it also waits for all now.
+- `SecureApp`, `RenewApp` and `TokenApp`: `notify` raised "this request is over" if a client renewed or ended its observation
+  while the handler ran. In Python, the observers after it got nothing.
 - `SecureApp`, `RenewApp` and `TokenApp` over DTLS: an observation got no more notifications after the device got a new address.
 - `DtlsClient::new` took 2.4 ms, because each one tested the built-in cryptography. Now a program does this one time.
 - A payload that is not UTF-8 or not JSON gets 4.00 from `text()` and `json()` of the apps in Python and TypeScript. Python gave
