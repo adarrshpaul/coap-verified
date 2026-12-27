@@ -38,6 +38,7 @@
 //! This has no forward secrecy: who learns the secret can read old messages.
 //! [`edhoc`](crate::edhoc) has it. The other side must also use Appendix B.2.
 
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 use hkdf::Hkdf;
@@ -129,7 +130,7 @@ pub struct Client {
     id: Vec<u8>,
     context: Context,
     /// For answers to requests that went out before the newest keys.
-    previous: Option<(Vec<u8>, Context)>,
+    previous: Option<Box<(Vec<u8>, Context)>>,
     generation: u64,
 }
 
@@ -164,7 +165,7 @@ impl Client {
         random: [u8; 8],
     ) -> Result<Answer, OscoreError> {
         let newest = binding.generation == self.generation;
-        let (id, context) = match &mut self.previous {
+        let (id, context) = match self.previous.as_deref_mut() {
             _ if newest => (&self.id, &mut self.context),
             Some((id, context)) if binding.generation + 1 == self.generation => (&*id, context),
             _ => return Err(OscoreError::UnknownContext),
@@ -197,7 +198,7 @@ impl Client {
             let id = [&r2[..], &random].concat();
             let context = self.keys.context(&id)?;
             let context = core::mem::replace(&mut self.context, context);
-            self.previous = Some((core::mem::replace(&mut self.id, id), context));
+            self.previous = Some(Box::new((core::mem::replace(&mut self.id, id), context)));
             self.generation += 1;
         }
         Ok(Answer::SendAgain)
