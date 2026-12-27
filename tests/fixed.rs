@@ -921,4 +921,10 @@ fn a_payload_without_a_meaning_is_ignored() {
         let r = Node::verified().ask(con(code, 1, "reverse").payload(b"ab"), 0);
         assert_eq!(r.unwrap().payload, answer, "{code}");
     }
+    // Also not as a block of an upload.
+    for code in [Code::GET, Code::DELETE] {
+        let m = con(code, 1, "small").option(N::BLOCK1, &[0x0a]);
+        let r = Node::verified().ask(m.payload(&[0; 64]), 0);
+        assert_eq!(r.unwrap().code, Code::BAD_REQUEST, "{code}");
+    }
 }

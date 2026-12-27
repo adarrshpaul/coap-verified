@@ -250,7 +250,7 @@ impl<
     ) -> usize {
         let limit = out.len().min(PACKET);
         let out = &mut out[..limit];
-        let p = match CoapPacket::parse(bytes) {
+        let mut p = match CoapPacket::parse(bytes) {
             Ok(p) => p,
             Err(CoapError::InvalidVersion(_)) => return 0,
             Err(_) => {
@@ -262,6 +262,10 @@ impl<
                 }
             }
         };
+        // Before the blocks of an upload are joined, like the server with a heap.
+        if !p.code.has_payload() {
+            p.payload = &[];
+        }
         let mid = p.message_id.0;
         if matches!(p.msg_type, Type::Acknowledgement | Type::Reset) {
             self.answered(peer, mid, p.msg_type == Type::Reset);
@@ -421,7 +425,6 @@ impl<
             }
         }
         let payload = match upload.and_then(|i| self.uploads[i].as_ref()) {
-            _ if !p.code.has_payload() => &[],
             Some(u) => &u.body[..u.len],
             None => p.payload,
         };

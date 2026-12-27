@@ -25,6 +25,7 @@
   `fetch` and `azure` stop to read a body at 2 MB.
 - `proxy`: a client could get the old content after its own change, from a request that was on its way during the change. And
   a stored answer that had to go while the server checked it gave 5.02.
+- `FixedServer`: a block of an upload in GET or DELETE gets 4.00, like from `Endpoint`, and not 2.31.
 - `Client`: a message that nobody asked for could make it refuse a real answer with the same message ID for 4 minutes.
 - The feature `dtls` stopped the program if it ran in the first second after the clock started, for example in Node.
 - `senml` in JSON changed integers outside the range of `i64` to floating-point numbers, in fields that RFC 8428 does not
