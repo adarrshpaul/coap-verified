@@ -572,6 +572,15 @@ impl<P: Ord + Clone + core::hash::Hash, T: Ord + Clone> Proxy<P, T> {
         if accepted && response.code.class == 2 {
             up.live = true;
             let key = up.key.clone();
+            // Two requests can observe the same resource, if a change came between them. One is
+            // enough, and nobody would end the other.
+            let other = self.live.get(&key).copied();
+            if let Some(old) = other.and_then(|n| self.take(server, n)) {
+                up.observers.extend(old.observers);
+                if let Some((client, n)) = self.servers.get_mut(server).zip(other) {
+                    client.cancel(RequestId(n), now);
+                }
+            }
             for id in up.observers.clone() {
                 self.notify(id, &response, now);
             }
@@ -684,3 +693,7 @@ impl<P: Ord + Clone + core::hash::Hash, T: Ord + Clone> Proxy<P, T> {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "proxy_audit.rs"]
+mod audit;
