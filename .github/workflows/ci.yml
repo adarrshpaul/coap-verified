@@ -118,11 +118,13 @@ jobs:
       - run: cargo install wasm-pack --version 0.13.1 --locked
       - name: TypeScript
         working-directory: bindings/typescript
-        run: npm ci && npm run build && npm test
+        run: npm ci && npm run build
       # The next steps need both packages. Without them, each one would fail and hide the real fault.
       - id: packages
         run: pip install pytest uvicorn google-api-core "aiocoap[ws,oscore]" ./bindings/python
+      - run: cd bindings/typescript && npm test
       - name: Python
+        if: ${{ !cancelled() && steps.packages.outcome == 'success' }}
         run: pytest bindings/python/tests
       - name: aiocoap against every server
         if: ${{ !cancelled() && steps.packages.outcome == 'success' }}
@@ -316,7 +318,7 @@ jobs:
           jar=org/eclipse/californium/cf-plugtest-checker/3.14.0/cf-plugtest-checker-3.14.0.jar
           # Maven Central sometimes refuses the machines of GitHub. The checksum makes a mirror safe.
           for from in https://repo1.maven.org/maven2 https://maven-central.storage-download.googleapis.com/maven2; do
-            curl -sSfL --retry 4 --retry-all-errors -o /tmp/checker.jar "$from/$jar" && break
+            curl -sSfL --retry 4 --retry-all-errors --retry-max-time 60 -o /tmp/checker.jar "$from/$jar" && break
           done
           echo "7997224f70951ad487db61e11ad65ccf201831e528cab70cac5270c329a4123d  /tmp/checker.jar" | sha256sum -c
           python3 tests/interop/etsi.py /tmp/checker.jar
