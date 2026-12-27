@@ -23,7 +23,7 @@ export const groups = [
       clause('4.7', 'At most 1 byte per second to a silent peer (PROBING_RATE)', 'deferred', [], 'Your program must limit Non-confirmable requests'),
       clause('5.3.2', 'A response must match the token, and the message ID if it is piggybacked', 'fuzzed', [[P, 'a_response_needs_a_token_that_is_in_use'], [C, 'client_gives_up_and_ignores_false_responses']], '', 'client'),
       clause('5.4.1', 'An unknown critical option gives 4.02, and a client refuses such a response', 'tested', [[S, 'option_rules'], [P, 'the_client_refuses_a_response_with_an_unknown_critical_option']]),
-      clause('5.5', 'A payload is ignored if the code has none', 'deferred', [], 'Your handler gets the payload'),
+      clause('5.5', 'A payload is ignored if the code has none', 'tested', [[S, 'a_payload_without_a_meaning_is_ignored'], [P, 'the_client_ignores_a_payload_without_a_meaning']]),
       clause('5.10.1', 'A path segment is never "." or ".."', 'tested', [[P, 'dot_segments_are_refused']]),
       clause('9.1.3.2', 'Raw public keys in DTLS', 'deferred', [], 'Shared keys and certificates only'),
     ],

@@ -830,3 +830,15 @@ proptest! {
         prop_assert_eq!(answer(run(&mut client, &mut server, &mut state, piece), id).payload, body(up));
     }
 }
+
+#[test]
+fn a_payload_without_a_meaning_is_ignored() {
+    for (code, payload) in [(Code::VALID, &b""[..]), (Code::CONTENT, b"x")] {
+        let mut c = greeted(Limits::default(), &[]);
+        let id = c.request(message(Code::GET, "x")).unwrap();
+        let token = read(&mut c).remove(0).1;
+        c.receive(&raw(code, &token, &[], b"x"));
+        let expected = Response::new(code).payload(payload);
+        assert_eq!(c.event(), Some(E::Response(id, expected)), "{code}");
+    }
+}

@@ -808,7 +808,9 @@ pub(crate) fn read_text(text: &[u8]) -> Result<Opened, OscoreError> {
     let (&code, body) = text.split_first().ok_or(OscoreError::InvalidContent)?;
     let (options, payload) = split_body(body).map_err(|_| OscoreError::InvalidContent)?;
     let options = collect(OptionsIter::new(options));
-    Ok((Code::from_u8(code), options, payload.to_vec()))
+    let code = Code::from_u8(code);
+    let payload = if code.has_payload() { payload } else { &[] };
+    Ok((code, options, payload.to_vec()))
 }
 
 /// The inner request with the options for proxies.

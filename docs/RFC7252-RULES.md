@@ -37,7 +37,7 @@ this page does not exist.
 | 5.4.1 | The client refuses a response with an unknown critical option | `the_client_refuses_a_response_with_an_unknown_critical_option`, `an_unknown_critical_option_inside_a_response_is_refused`, `the_client_refuses_an_unknown_critical_option` |
 | 5.4.3 | A bad length makes an option unknown | `option_rules`, `option_lengths_are_those_of_the_rfcs` |
 | 5.4.5 | An extra occurrence makes an option unknown | `repeated_options_cannot_be_used_for_smuggling` |
-| 5.5 | Ignore a payload if the code has none | **Open**: the handler and the client get the payload |
+| 5.5 | Ignore a payload if the code has none | `a_payload_without_a_meaning_is_ignored`, `the_client_ignores_a_payload_without_a_meaning`, `a_payload_without_a_meaning_is_ignored_inside_oscore` |
 | 5.7.2, 5.10.2 | No proxy: answer 5.05 | `a_server_is_never_a_proxy` |
 | 5.8 | Unknown method: 4.05 | `methods` |
 | 5.10.1 | A path segment is never `.` or `..` | `dot_segments_are_refused` |

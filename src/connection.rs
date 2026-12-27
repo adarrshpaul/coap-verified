@@ -763,6 +763,7 @@ impl Connection {
             return Err(());
         }
         let etag = value(N::ETAG);
+        let payload = if p.code.has_payload() { p.payload } else { &[] };
         let block2 = block(value(N::BLOCK2)).map_err(drop)?;
         let first = block2.is_none_or(|b| b.num() == 0);
         if x.observe_token == Some(token) && first {
@@ -775,7 +776,7 @@ impl Connection {
             x.body.clear();
         }
         if let Some(b) = block2.filter(|_| p.code.class == 2) {
-            let len = p.payload.len();
+            let len = payload.len();
             let size_ok = match (b.more(), bert) {
                 (true, true) => len > 0 && len.is_multiple_of(b.size()),
                 (true, false) => len == b.size(),
@@ -790,7 +791,7 @@ impl Connection {
                 return Err(());
             }
             x.etag = etag;
-            x.body.extend_from_slice(p.payload);
+            x.body.extend_from_slice(payload);
             if b.more() {
                 let num = u32::try_from(x.body.len() / b.size()).map_err(drop)?;
                 let next = BlockValue::new(num, false, b.szx()).map_err(drop)?;
@@ -801,7 +802,7 @@ impl Connection {
                 return self.issue(id, x, Some(next)).map(|()| None).map_err(drop);
             }
         } else {
-            x.body = p.payload.to_vec();
+            x.body = payload.to_vec();
         }
         let mut response = Response::new(p.code);
         response.payload = core::mem::take(&mut x.body);

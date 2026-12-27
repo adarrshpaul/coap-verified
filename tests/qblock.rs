@@ -456,3 +456,18 @@ fn a_block_without_an_etag_does_not_end_the_transfer() {
     };
     assert_eq!(r.payload, data);
 }
+
+#[test]
+fn the_client_ignores_a_payload_without_a_meaning() {
+    for (code, payload) in [(Code::VALID, &b""[..]), (Code::CONTENT, b"x")] {
+        let request = Message::new(Type::NonConfirmable, Code::GET, 0);
+        let mut c = QRequest::new(request, 7, 1000, 0);
+        let sent = Message::parse(&c.transmit(0).unwrap()).unwrap();
+        let m = Message::new(Type::NonConfirmable, code, 9).token(&sent.token);
+        c.receive(&m.payload(b"x").to_vec().unwrap(), 1);
+        let Some(QEvent::Response(r)) = c.event() else {
+            panic!()
+        };
+        assert_eq!(r.payload, payload, "{code}");
+    }
+}

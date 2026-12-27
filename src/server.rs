@@ -637,7 +637,11 @@ pub(crate) fn check_request(
     Ok(Request {
         method,
         options: kept,
-        payload: payload.to_vec(),
+        payload: if method.has_payload() {
+            payload.to_vec()
+        } else {
+            Vec::new()
+        },
         context,
     })
 }

@@ -906,11 +906,14 @@ impl QRequest {
     }
 
     pub fn receive(&mut self, bytes: &[u8], now: u64) {
-        let Ok(m) = Message::parse(bytes) else {
+        let Ok(mut m) = Message::parse(bytes) else {
             return;
         };
         if self.done {
             return;
+        }
+        if !m.code.has_payload() {
+            m.payload.clear();
         }
         if m.msg_type == Type::Reset {
             let age = self.mid.wrapping_sub(m.message_id.0);

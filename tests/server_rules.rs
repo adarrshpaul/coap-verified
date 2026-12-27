@@ -207,3 +207,17 @@ fn websocket_session() {
         (Code::CONTENT, &[0x42][..], &b"test body"[..])
     );
 }
+
+/// RFC 7252 section 5.5: a payload is ignored if the method does not define one.
+#[test]
+fn a_payload_without_a_meaning_is_ignored() {
+    for detail in 1..=7 {
+        let code = Code { class: 0, detail };
+        let m = Message::new(Type::Confirmable, code, 1).payload(b"x");
+        let Incoming::Request(r) = run(&m.to_vec().unwrap()) else {
+            panic!()
+        };
+        let none = matches!(code, Code::GET | Code::DELETE);
+        assert_eq!(r.payload.is_empty(), none, "{code}");
+    }
+}

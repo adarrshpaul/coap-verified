@@ -279,6 +279,11 @@ impl Code {
         matches!(self.class, 2 | 4 | 5)
     }
 
+    /// `false`: a receiver ignores the payload (RFC 7252 section 5.5).
+    pub(crate) fn has_payload(self) -> bool {
+        !matches!(self, Self::GET | Self::DELETE | Self::VALID)
+    }
+
     /// Class 7, used only on reliable transports (RFC 8323).
     pub fn is_signaling(&self) -> bool {
         self.class == 7

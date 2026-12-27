@@ -914,3 +914,11 @@ fn an_upload_ends_exactly_at_its_time() {
         );
     }
 }
+
+#[test]
+fn a_payload_without_a_meaning_is_ignored() {
+    for (code, answer) in [(Code::DELETE, &b""[..]), (Code::POST, b"ba")] {
+        let r = Node::verified().ask(con(code, 1, "reverse").payload(b"ab"), 0);
+        assert_eq!(r.unwrap().payload, answer, "{code}");
+    }
+}
