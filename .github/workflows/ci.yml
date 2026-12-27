@@ -166,6 +166,7 @@ jobs:
         run: |
           for language in typescript python; do
             export OURS=$language
+            python tests/interop/store.py
             python tests/interop/renew.py
             python tests/interop/ace.py
             python tests/interop/dns.py
