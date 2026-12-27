@@ -329,6 +329,12 @@ test('large answers to commands wait in the store, and a command runs one time',
   assert.ok(largest < 20_000, `${largest}`);
 });
 
+test('a missing secret is an error', () => {
+  const options = { keys: () => undefined, store: memoryStore() };
+  assert.throws(() => new SecureApp(new CoapApp(), { ...options, token: undefined }), /token is empty/);
+  new SecureApp(new CoapApp(), options);
+});
+
 test('the revocation of a device without keys is an error', async () => {
   const app = new SecureApp(new CoapApp(), { keys: () => undefined, store: memoryStore() });
   await assert.rejects(app.revoke(Uint8Array.of(1)), /before you delete/);

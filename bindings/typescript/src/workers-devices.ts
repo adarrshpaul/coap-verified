@@ -37,7 +37,7 @@ export class DeviceRouter extends CoapApp {
   readonly #options: DeviceRouterOptions;
 
   constructor(options: DeviceRouterOptions) {
-    super({ recognize: [9], discovery: false, ...(options.token === undefined ? {} : { token: options.token }) });
+    super({ recognize: [9], discovery: false, ...('token' in options ? { token: options.token } : {}) });
     this.#options = options;
   }
 

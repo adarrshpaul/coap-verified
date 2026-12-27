@@ -191,7 +191,7 @@ export class SecureApp extends CoapApp {
   readonly #options: SecureOptions;
 
   constructor(app: CoapApp, options: SecureOptions) {
-    super({ recognize: [OSCORE], discovery: false, ...(options.token === undefined ? {} : { token: options.token }) });
+    super({ recognize: [OSCORE], discovery: false, ...('token' in options ? { token: options.token } : {}) });
     this.#app = app;
     this.#options = options;
   }

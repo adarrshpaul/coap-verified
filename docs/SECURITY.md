@@ -165,6 +165,18 @@ This area is newer than the ten above.
 | Two functions get the same command, or use the same encryption number | Holds with a store that compares before it writes | `tests/cluster.rs` |
 | Somebody deletes or restores the records of the OSCORE store | **Open**: old commands become valid again. Give only the function access to the table, make no backups. A renamed deployment gets new keys | [`module.tftest.hcl`](../deploy/aws/tests/module.tftest.hcl), the run "a new table has new keys" |
 
+## Limits and missing settings
+
+We found these with load tests, and by comparing the open connections of a server with what it remembers.
+
+| Fault | Result | Evidence |
+|---|---|---|
+| A function starts without its secret, and then everyone can call it over HTTP | **Fixed**: it does not start | `security.test.mjs`, `test_network.py` |
+| `revoke` after the keys of a device are deleted does nothing, and says nothing | **Fixed**: it is an error. Revoke first, then delete the keys | `secure-state.test.mjs` |
+| One source with slow requests takes all places of the gateway | **Fixed**: a quarter at most. **Open**: somebody with many addresses, if you use `COAP_LISTEN` without encryption | `one_source_cannot_take_all_places` |
+| Many new clients with large answers: the next ones get 4.08 after their command ran | **Fixed**: the oldest answer goes, not the newest | `many_new_clients_each_get_their_large_answer` |
+| A client with a valid key observes and goes away, again and again, and the memory grows (`RenewApp`, `TokenApp`) | **Fixed** | `network.test.mjs`, `test_network.py` |
+
 ## Known faults in dependencies
 
 `cargo deny` compares all dependencies with the RustSec list in CI. The first run found
