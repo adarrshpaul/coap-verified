@@ -18,7 +18,8 @@
   it keeps the last 8.
 - `SecureApp` with `serveUdp` or `serve_udp`: clients can observe.
 - `RenewApp`: several first requests of a new client at the same time. Before, only one of them worked.
-- The clients in TypeScript and Python observe again if a state becomes stale, for example after a restart of the server.
+- The clients in TypeScript and Python observe again 5 to 15 seconds after a state becomes stale, for example after a
+  restart of the server.
 - TypeScript and Python: a body that is not JSON gets 4.00 and not 5.00, and `/.well-known/core` has each attribute one time.
   `fetch` and `azure` stop to read a body at 2 MB.
 - `proxy`: a client could get the old content after its own change, from a request that was on its way during the change. And

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import random
 import secrets
 import time
 from dataclasses import dataclass, field
@@ -360,13 +361,13 @@ class Client(asyncio.DatagramProtocol):
             self._listeners[id] = listener
             try:
                 self._step(step)
-                fresh: Optional[float] = None
+                until: Optional[float] = None
                 while True:
                     try:
-                        left = None if fresh is None else max(fresh - time.monotonic(), 0)
+                        left = None if until is None else max(until - time.monotonic(), 0)
                         event = await asyncio.wait_for(listener.next(), left)
                     except asyncio.TimeoutError:
-                        event = {"kind": "stale"}
+                        event = {"kind": "timeout" if stale else "stale"}
                     else:
                         # The core cannot see the Max-Age inside the encryption.
                         if channel and event["kind"] == "stale":
@@ -375,8 +376,11 @@ class Client(asyncio.DatagramProtocol):
                     if kind == "stale":
                         stale = True
                         yield None
+                        # The new state can be on its way. 5 to 15 seconds: RFC 7641 section 3.3.1.
+                        until = time.monotonic() + random.uniform(5, 15)
+                        continue
                     # The server can have lost the observation, or it is off for some time.
-                    if kind == "stale" or (kind == "timeout" and stale):
+                    if kind == "timeout" and stale:
                         tries = 0
                         break
                     if kind == "handshake":
@@ -401,10 +405,10 @@ class Client(asyncio.DatagramProtocol):
                         # core sends the proof with the next request, and that must be a new one:
                         # a copy is a replay.
                         break
-                    stale = False
+                    stale, until = False, None
                     if channel and observed:
                         age = _find(answer, MAX_AGE)
-                        fresh = time.monotonic() + (60 if age is None else int.from_bytes(age, "big"))
+                        until = time.monotonic() + (60 if age is None else int.from_bytes(age, "big"))
                     yield answer
                     if not (observes and good and observed):
                         return

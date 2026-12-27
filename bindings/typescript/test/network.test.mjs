@@ -223,7 +223,30 @@ test('observations that end do not fill the store', async (t) => {
   assert.equal(JSON.parse(record).observers.length, 1);
 });
 
+test('a state that is stale at once does not make the client ask all the time', async (t) => {
+  const use = closer(t);
+  let runs = 0;
+  const app = new CoapApp().get('/t', () => (runs++, new CoapResponse('x', { options: [[14, new Uint8Array()]] })), { obs: true });
+  const keys = () => ({ name: 'c1', masterSecret: secret() });
+  let n = 0;
+  const own = { keys: { masterSecret: secret(), clientId: bytes('c1'), numbers: { load: () => n, save: (v) => void (n = v) } } };
+  for (const [served, options] of [[app, {}], [new SecureApp(app, { keys, store: memoryStore() }), own]]) {
+    runs = 0;
+    const server = use(await serveUdp(served, { port: 0 }));
+    const values = use(await connect(`coap://127.0.0.1:${server.port}`, options)).observe('/t');
+    await next(values, 'x');
+    assert.equal((await values.next()).value.stale, true);
+    const more = values.next();
+    await sleep(300);
+    assert.ok(runs < 5, `${runs} runs`);
+    await server.notify('/t');
+    assert.equal((await more).value.response.text(), 'x');
+    await values.return();
+  }
+});
+
 test('an encrypted observation goes on after the server starts again', async (t) => {
+  t.mock.method(Math, 'random', () => -0.49); // waits 0.1 s and not 5 to 15 s
   const use = closer(t);
   const keys = () => ({ name: 'c1', masterSecret: secret() });
   const store = memoryStore();
@@ -254,6 +277,7 @@ test('an encrypted observation goes on after the server starts again', async (t)
 });
 
 test('an observation goes on after the server starts again', async (t) => {
+  t.mock.method(Math, 'random', () => -0.49); // waits 0.1 s and not 5 to 15 s
   const use = closer(t);
   let state = 'before';
   const make = () => new CoapApp().get('/t', () => new CoapResponse(state, { options: [[14, Uint8Array.of(1)]] }), { obs: true });

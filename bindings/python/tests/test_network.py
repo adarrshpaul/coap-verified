@@ -4,6 +4,7 @@ import asyncio
 import json
 import re
 import time
+from unittest.mock import patch
 
 import pytest
 
@@ -296,6 +297,27 @@ async def test_observations_that_end_do_not_fill_the_store(use):
 
 
 @scenario
+async def test_a_state_that_is_stale_at_once_does_not_make_the_client_ask_all_the_time(use):
+    runs = []
+    app = App()
+    app.get("/t", obs=True)(lambda _: runs.append(1) or Response(b"x", options=[(14, b"")]))
+    secure = SecureApp(app, keys=lambda *_: DeviceKeys("c1", SECRET), store=MemoryStore())
+    for served, keys in [(app, None), (secure, ClientKeys(SECRET, b"c1", Numbers()))]:
+        runs.clear()
+        server = use(await served.serve_udp(port=0))
+        values = use(await connect(f"coap://127.0.0.1:{server.port}", keys=keys)).observe("/t")
+        await until(values, "x")
+        assert (await values.__anext__()).stale
+        more = asyncio.ensure_future(values.__anext__())
+        await asyncio.sleep(0.3)
+        assert len(runs) < 5
+        await server.notify("/t")
+        assert (await more).response.text() == "x"
+        await values.aclose()
+
+
+@scenario
+@patch("random.uniform", lambda *_: 0.1)  # and not 5 to 15 s
 async def test_an_encrypted_observation_goes_on_after_the_server_starts_again(use):
     state, store = [""], MemoryStore()
     keys = lambda *_: DeviceKeys("c1", SECRET)  # noqa: E731
@@ -326,6 +348,7 @@ async def test_an_encrypted_observation_goes_on_after_the_server_starts_again(us
 
 
 @scenario
+@patch("random.uniform", lambda *_: 0.1)  # and not 5 to 15 s
 async def test_an_observation_goes_on_after_the_server_starts_again(use):
     state = ["before"]
 

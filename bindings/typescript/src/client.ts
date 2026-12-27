@@ -238,7 +238,8 @@ export class CoapClient {
   /**
    * The state now, and then each new state (RFC 7641). If your loop is slow, it gets only the newest
    * one. The end of the loop ends the observation. The sequence ends if the server ends it. If the
-   * state becomes stale, for example after a restart of the server, the client observes again.
+   * state becomes stale, for example after a restart of the server, the client observes again
+   * after 5 to 15 seconds.
    */
   observe(path: string, options: Omit<RequestOptions, 'payload'> = {}): AsyncGenerator<Notification, void, void> {
     const message = this.#message('GET', path, options);
@@ -367,9 +368,13 @@ export class CoapClient {
           if (event.kind === 'stale') {
             stale = true;
             yield {};
+            // The new state can be on its way. 5 to 15 seconds: RFC 7641 section 3.3.1.
+            clearTimeout(old);
+            old = setTimeout(() => ((newest ??= { kind: 'timeout' } as Parameters<Listener>[0]), wake()), 5000 + Math.random() * 10000);
+            continue;
           }
           // The server can have lost the observation, or it is off for some time.
-          if (event.kind === 'stale' || (event.kind === 'timeout' && stale)) {
+          if (event.kind === 'timeout' && stale) {
             tries = 0;
             again = true;
             break;
@@ -395,8 +400,8 @@ export class CoapClient {
             break;
           }
           stale = false;
+          clearTimeout(old);
           if (sealed && observed) {
-            clearTimeout(old);
             const age = answer.options.find(([n]) => n === MAX_AGE)?.[1].reduce((n, b) => n * 256 + b, 0) ?? 60;
             // A timer cannot wait longer than 2^31 ms.
             old = setTimeout(() => ((newest ??= { kind: 'stale' } as Parameters<Listener>[0]), wake()), Math.min(age * 1000, 2 ** 31 - 1));
