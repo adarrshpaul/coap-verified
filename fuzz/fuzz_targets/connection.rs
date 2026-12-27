@@ -3,7 +3,7 @@
 use coap_verified::connection::{Connection, ConnectionEvent, Limits};
 use coap_verified::server::{Policy, Response};
 use coap_verified::stream::{encode_tcp, StreamPacket};
-use coap_verified::{CoapOption, Code, Message, OptionNumber as N, Type};
+use coap_verified::{decode_uint, CoapOption, Code, Message, OptionNumber as N, Type};
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
@@ -16,17 +16,20 @@ fuzz_target!(|data: &[u8]| {
         max_output: 9000,
         ..Limits::default()
     };
+    let max_message = limits.max_message;
     let mut c = Connection::new(Policy::default(), limits);
     let mut peer_max = 1152usize;
+    // What the connection got and we did not read yet.
+    let mut sent = Vec::new();
     let (mut tickets, mut ids, mut token) = (Vec::new(), Vec::new(), vec![0; 8]);
     if byte().is_some_and(|b| b & 1 == 0) {
-        c.receive(&[0x00, 0xe1]);
+        feed(&mut c, &mut sent, &[0x00, 0xe1]);
     }
     while let Some(op) = byte() {
         match op % 8 {
             0 => {
                 let raw: Vec<u8> = (0..byte().unwrap_or(0)).map_while(|_| byte()).collect();
-                c.receive(&raw);
+                feed(&mut c, &mut sent, &raw);
             }
             1 => {
                 let size = usize::from(byte().unwrap_or(0)) * 32;
@@ -44,9 +47,7 @@ fuzz_target!(|data: &[u8]| {
                 let mut out = [0; 32];
                 let n = encode_tcp(Code::CSM, b"", &options, b"", &mut out).unwrap();
                 if c.wants_read() {
-                    c.receive(&out[..n]);
-                    // The new limit is active when the message is read.
-                    peer_max = peer_max.max(size);
+                    feed(&mut c, &mut sent, &out[..n]);
                 }
             }
             2 => {
@@ -112,9 +113,18 @@ fuzz_target!(|data: &[u8]| {
                 };
                 let n = encode_tcp(code, t, &options, &payload, &mut out).unwrap();
                 if c.wants_read() {
-                    c.receive(&out[..n]);
+                    feed(&mut c, &mut sent, &out[..n]);
                 }
             }
+        }
+        // Any bytes can hold a CSM with a new limit, also the raw ones and in several parts.
+        while let Ok(Some((p, used))) = StreamPacket::parse_tcp(&sent, max_message) {
+            if p.code == Code::CSM {
+                let size = p.options().flatten().find(|o| o.number == 2);
+                let size = size.and_then(|o| decode_uint(o.value)).unwrap_or(0);
+                peer_max = peer_max.max(size as usize);
+            }
+            sent.drain(..used);
         }
         while let Some(event) = c.event() {
             match event {
@@ -143,3 +153,8 @@ fuzz_target!(|data: &[u8]| {
         }
     }
 });
+
+fn feed(c: &mut Connection, sent: &mut Vec<u8>, bytes: &[u8]) {
+    c.receive(bytes);
+    sent.extend_from_slice(bytes);
+}
