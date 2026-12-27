@@ -397,6 +397,14 @@ async def test_an_observation_goes_on_after_the_server_starts_again(use):
     await values.aclose()
 
 
+def test_a_missing_secret_does_not_open_the_function():
+    for token in (None, ""):
+        with pytest.raises(ValueError):
+            App(token=token)
+    with pytest.raises(LookupError):
+        asyncio.run(SecureApp(App(), keys=lambda *_: None, store=MemoryStore()).revoke(b"x"))
+
+
 def test_bad_json_is_a_fault_of_the_client_and_each_link_attribute_comes_one_time():
     app = App()
     app.post("/a", rt="x", title="A")(lambda r: r.json())

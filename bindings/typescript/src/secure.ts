@@ -571,10 +571,12 @@ export class SecureApp extends CoapApp {
   /**
    * Refuses a device from now on, also on servers that have its keys in memory or that are in the
    * middle of a request that they did not start yet. New keys make a new record.
+   *
+   * Call it before you delete the keys: it throws if `keys` does not find them.
    */
   async revoke(kid: Uint8Array, kidContext?: Uint8Array): Promise<void> {
     const device = await this.#options.keys(kid, kidContext);
-    if (!device) return;
+    if (!device) throw new Error('no keys for this device: revoke it before you delete them');
     const key = await recordKey(kidContext ? { kid, kidContext } : { kid }, device);
     await change(this.#options.store, key, () => ({ requests: [], removed: true }));
   }

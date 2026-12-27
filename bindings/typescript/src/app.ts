@@ -161,7 +161,8 @@ export interface CoapAppOptions {
   /**
    * If set, HTTP and WebSocket callers must send `Authorization: Bearer <token>`.
    * Workers can pass a function to read the secret from `env`. If the function returns
-   * nothing, every call is refused.
+   * nothing, every call is refused. `undefined` is an error, so that a missing secret cannot open
+   * the function to everyone: leave the option out if you want no token.
    */
   token?: string | ((env: any) => string | undefined);
   /**
@@ -276,7 +277,7 @@ export class CoapApp {
   protected readonly hosts = new Set<Host>();
 
   constructor(options: CoapAppOptions = {}) {
-    if (options.token === '') throw new TypeError('token is empty');
+    if ('token' in options && !options.token) throw new TypeError('token is empty');
     this.#token = options.token;
     this.#authorize = options.authorize;
     this.#discovery = options.discovery ?? true;

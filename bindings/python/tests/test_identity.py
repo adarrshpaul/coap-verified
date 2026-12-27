@@ -9,7 +9,7 @@ BODY = encode(0, 1, 1, b"", [(11, b"me")], b"")
 
 
 def make(token):
-    app = App(token=token)
+    app = App(token=token) if token else App()
     app.get("/me")(lambda r: r.identity or "nobody")
     return app
 

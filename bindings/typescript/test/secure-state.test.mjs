@@ -328,3 +328,8 @@ test('large answers to commands wait in the store, and a command runs one time',
   assert.equal(runs, 10);
   assert.ok(largest < 20_000, `${largest}`);
 });
+
+test('the revocation of a device without keys is an error', async () => {
+  const app = new SecureApp(new CoapApp(), { keys: () => undefined, store: memoryStore() });
+  await assert.rejects(app.revoke(Uint8Array.of(1)), /before you delete/);
+});

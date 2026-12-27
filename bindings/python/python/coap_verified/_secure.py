@@ -19,7 +19,7 @@ from typing import Any, Awaitable, Callable, Dict, List, Optional, Protocol, Tup
 from urllib.parse import quote
 
 from . import _core
-from ._app import App, Observed, RawResponse, Response, Sender
+from ._app import _NO_TOKEN, App, Observed, RawResponse, Response, Sender
 
 log = logging.getLogger("coap_verified")
 
@@ -184,7 +184,7 @@ class SecureApp(App):
         *,
         keys: Keys,
         store: SharedStore,
-        token: Optional[str] = None,
+        token: str = _NO_TOKEN,
         wait: float = 10.0,
         max_body: int = 64 * 1024,
         push: Optional[Push] = None,
@@ -583,7 +583,11 @@ class SecureApp(App):
             await self._change(_record_key(kid, kid_context, device), edit)
 
     async def revoke(self, kid: bytes, kid_context: Optional[bytes] = None) -> None:
-        """Refuses a device from now on, on all servers. New keys make a new record."""
+        """Refuses a device from now on, on all servers. New keys make a new record.
+
+        Call it before you delete the keys: it raises ``LookupError`` if ``keys`` does not find them.
+        """
         device = await self._device(kid, kid_context)
-        if device:
-            await self._change(_record_key(kid, kid_context, device), lambda _: {"requests": [], "removed": True})
+        if device is None:
+            raise LookupError("no keys for this device: revoke it before you delete them")
+        await self._change(_record_key(kid, kid_context, device), lambda _: {"requests": [], "removed": True})

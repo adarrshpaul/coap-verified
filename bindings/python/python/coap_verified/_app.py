@@ -212,11 +212,15 @@ def _is_loopback(host: str) -> bool:
         return False
 
 
+_NO_TOKEN: Any = object()
+
+
 class App:
     """Routes CoAP requests to functions.
 
-    token: if set, HTTP callers must send ``Authorization: Bearer <token>``. An empty token is
-        an error, so that a missing secret cannot open the function to everyone.
+    token: if set, HTTP callers must send ``Authorization: Bearer <token>``. An empty token and None
+        are errors, so that a missing secret cannot open the function to everyone. Leave it out if
+        you want no token.
     authorize: called with each request before its handler, also for /.well-known/core. Return
         True to permit it. Any other result gives 4.03 (Forbidden), and an exception gives 5.00.
         ``request.identity`` is the device name that ``serve_dtls`` or coap-gateway verified.
@@ -230,14 +234,14 @@ class App:
     def __init__(
         self,
         *,
-        token: Optional[str] = None,
+        token: str = _NO_TOKEN,
         recognize: Sequence[int] = (),
         authorize: Optional[Callable[[Request], Union[bool, Awaitable[bool]]]] = None,
         discovery: bool = True,
     ) -> None:
-        if token is not None and not token:
+        if not token:
             raise ValueError("token is empty")
-        self._token = token
+        self._token = None if token is _NO_TOKEN else token
         self._recognize = list(recognize)
         self._authorize = authorize
         self._discovery = discovery
