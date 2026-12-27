@@ -234,5 +234,69 @@ fn freed_memory_has_no_keys() {
             assert_eq!(client.event(), Some(ClientEvent::Connected));
         });
         assert_eq!(found, [""; 0]);
+
+        // With certificates, in DTLS 1.3.
+        let scalar: [u8; 32] = std::array::from_fn(|i| i as u8 + 0x31);
+        let own = authority::Authority(p256::ecdsa::SigningKey::from_slice(&scalar).unwrap());
+        let (certificate, der) = own.certificate();
+        let found = leaks(&[("private key", &scalar)], || {
+            use coap_verified::dtls::{
+                Certificate, ClientEvent, DtlsClient, DtlsServer, Limits, Roots,
+            };
+            let roots = Roots::from_der(&[certificate.clone()]).unwrap();
+            let own = Certificate::from_der(vec![certificate.clone()], &der).unwrap();
+            let mut server = DtlsServer::new(Limits::default(), |_| None, 0)
+                .and_then(|s| s.with_certificate(&own, None))
+                .unwrap();
+            let mut client = DtlsClient::with_certificate("a.example", &roots, None, 0).unwrap();
+            for _ in 0..6 {
+                while let Some(d) = client.transmit() {
+                    server.receive(1, &d, 0);
+                }
+                while let Some((_, d)) = server.transmit() {
+                    client.receive(&d, 0);
+                }
+            }
+            assert_eq!(client.event(), Some(ClientEvent::Connected));
+        });
+        assert_eq!(found, [""; 0]);
+    }
+}
+
+#[cfg(feature = "dtls")]
+mod authority {
+    use p256::ecdsa::{signature::Signer, Signature, SigningKey};
+    use p256::pkcs8::EncodePrivateKey;
+
+    pub struct Authority(pub SigningKey);
+
+    impl rcgen::PublicKeyData for Authority {
+        fn der_bytes(&self) -> &[u8] {
+            let point = self.0.verifying_key().to_sec1_point(false);
+            // A test needs this for its whole life.
+            Box::leak(point.as_bytes().into())
+        }
+        fn algorithm(&self) -> &'static rcgen::SignatureAlgorithm {
+            &rcgen::PKCS_ECDSA_P256_SHA256
+        }
+    }
+
+    impl rcgen::SigningKey for Authority {
+        fn sign(&self, message: &[u8]) -> Result<Vec<u8>, rcgen::Error> {
+            let signature: Signature = self.0.sign(message);
+            Ok(signature.to_der().as_bytes().to_vec())
+        }
+    }
+
+    impl Authority {
+        pub fn certificate(&self) -> (Vec<u8>, Vec<u8>) {
+            let mut p = rcgen::CertificateParams::new(["a.example".to_string()]).unwrap();
+            p.serial_number = Some(rcgen::SerialNumber::from(1));
+            p.key_identifier_method = rcgen::KeyIdMethod::PreSpecified(vec![1]);
+            p.not_before = rcgen::date_time_ymd(2020, 1, 1);
+            p.not_after = rcgen::date_time_ymd(2090, 1, 1);
+            let der = self.0.to_pkcs8_der().unwrap().as_bytes().to_vec();
+            (p.self_signed(self).unwrap().der().to_vec(), der)
+        }
     }
 }

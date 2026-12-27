@@ -182,7 +182,7 @@ We found these with load tests, and by comparing the open connections of a serve
 `cargo deny` compares all dependencies with the RustSec list in CI. The first run found
 [RUSTSEC-2026-0387](https://rustsec.org/advisories/RUSTSEC-2026-0387) in the arithmetic below `p256`: its time could depend
 on secret values. EDHOC and Group OSCORE used it. We changed to `p256` 0.14 and did not try to measure an attack.
-Our copies of derived keys are erased from the heap after use: `freed_memory_has_no_keys` looks for them in each block of memory
+Our copies of keys are erased from the heap after use, also in DTLS: `freed_memory_has_no_keys` looks for them in each block of memory
 that the program gives back. **Open:** copies on the stack, and the inner state of the `hkdf` crate, are not erased.
 
 ## Report a fault

@@ -140,7 +140,7 @@ impl Server {
             .load_private_key(&certificate.private_key)
             .expect("Failed to parse server private key");
         let auth = AuthMode::Certificate {
-            certificate: certificate.certificate,
+            certificate: certificate.certificate.clone(),
             private_key,
         };
         let engine = Engine::new(config, auth);

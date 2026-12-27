@@ -56,8 +56,9 @@ jobs:
           MODEL_RUNS: 20000
           SCENARIO_RUNS: 20000
           CLUSTER_RUNS: 2000
-      - name: Packets of published faults, as in a release
-        run: cargo test --release --features oscore --test cve_class_regressions
+      # Some faults are only in optimized code, such as a copy of a key that nothing erases.
+      - name: All tests, as in a release and with all features
+        run: cargo test --release --features group,dtls,algorithms
       - name: Heap under attack
         run: cargo test --release --test memory_limits -- --nocapture
       - name: Bare metal, no allocator

@@ -159,4 +159,13 @@ fuzz_target!(|data: &[u8]| {
         w.step(&mut quiet);
     }
     assert!(w.connected, "no login after the attack");
+    // All devices are gone. Then nothing stays, and no timer runs for ever.
+    for _ in 0..1000 {
+        let Some(at) = w.server.next_deadline() else {
+            break;
+        };
+        w.now = w.now.max(at);
+        w.server.poll(w.now);
+    }
+    assert!(w.server.is_empty() && w.server.next_deadline().is_none());
 });

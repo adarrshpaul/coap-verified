@@ -20,7 +20,13 @@
 - `RenewApp` and `TokenApp` with `serveUdp` or `serve_udp`: each observation that ended stayed in memory until the end of the
   program.
 
+- Keys stayed in freed memory: the shared key and the private key of DTLS, and two OSCORE keys in optimized builds with the
+  feature `algorithms`. Now they are erased.
+
 ### Fixed
+- `DtlsClient::new` took 2.4 ms, because each one tested the built-in cryptography. Now a program does this one time.
+- A payload that is not UTF-8 or not JSON gets 4.00 from `text()` and `json()` of the apps in Python and TypeScript. Python gave
+  5.00 and accepted `NaN`, and TypeScript replaced the damaged bytes without a sign.
 - An encrypted command (OSCORE) with an answer above 512 bytes ran again for each block that a client asked for, and our own
   clients reported an error after it ran. Now servers keep the last 8 large answers, and give the other blocks from there.
   With `SecureApp` and answers above 8,000 bytes, the outer server makes the blocks: our clients can read them, libcoap cannot.

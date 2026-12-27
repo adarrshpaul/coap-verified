@@ -18,6 +18,7 @@ for WebRTC, use the original.
 | A client without a certificate sends an empty list. A server without a certificate refuses clients that need one | The original stops the program with a panic |
 | The clock is `web_time`, and it also works in the first second of a program | WebAssembly has no `std::time::Instant` |
 | The self-test of the built-in cryptography runs one time in a program, not for each `Config`. Your own provider is tested each time | The test takes 2.4 ms, 30 times as long as a login with a shared key, and each client has a `Config` |
+| `Buf`, `DtlsCertificate` and the shared key are erased when their memory is given back | The original leaves the keys of a session, the shared key and the private key in freed memory |
 | No `aws-lc-rs` provider, and no tests with wolfSSL | Rust only, so that it also runs as WebAssembly |
 
 The tests of the original run in our CI, with the changes that these points need. The new ones are in

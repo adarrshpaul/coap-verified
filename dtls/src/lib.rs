@@ -295,6 +295,12 @@ pub struct DtlsCertificate {
     pub private_key: Vec<u8>,
 }
 
+impl Drop for DtlsCertificate {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.private_key);
+    }
+}
+
 impl fmt::Debug for DtlsCertificate {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("DtlsCertificate")

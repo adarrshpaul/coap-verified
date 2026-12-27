@@ -145,4 +145,37 @@ mod tests {
         assert!(w.check(6));
         w.update(6);
     }
+
+    #[test]
+    fn the_window_is_the_same_as_a_list() {
+        for seed in 1..200u64 {
+            let mut random = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            let mut below = |n: u64| {
+                random ^= random << 13;
+                random ^= random >> 7;
+                random ^= random << 17;
+                (random >> 11) % n
+            };
+            let mut w = ReplayWindow::new();
+            let mut accepted = std::collections::BTreeSet::new();
+            for _ in 0..500 {
+                let top = accepted.last().copied().unwrap_or(0);
+                let n = match below(20) {
+                    0 => top + below(140),
+                    1..=9 => top + below(4),
+                    _ => top.saturating_sub(below(80)),
+                };
+                let expected = !accepted.contains(&n) && n + 64 > top;
+                assert_eq!(
+                    check_and_update(&mut w, n),
+                    expected,
+                    "seed {seed}: {n} of {top}"
+                );
+                if expected {
+                    accepted.insert(n);
+                }
+                assert_eq!(w.newest(), accepted.last().copied());
+            }
+        }
+    }
 }
