@@ -212,6 +212,33 @@ fn senml_values() {
     assert_eq!(r[0].value, Some(Reading::Number(273.15)));
 }
 
+/// JSON keeps each integer that CBOR can write. Found by the `formats` fuzzer.
+#[test]
+fn senml_keeps_large_integers() {
+    let parse = |n: i128| {
+        let text = format!(r#"[{{"n":"a","v":1,"x":{n}}}]"#);
+        let records = senml::parse(text.as_bytes(), Format::Json).unwrap();
+        (text, records)
+    };
+    let (min, max) = (-(1 << 64), (1 << 64) - 1);
+    for n in [min, i128::from(i64::MIN) - 1, 1 << 63, max] {
+        let (text, records) = parse(n);
+        assert_eq!(records[0].more[0].1, Value::Int(n));
+        for format in [Format::Json, Format::Cbor] {
+            let written = senml::write(&records, format).unwrap();
+            assert_eq!(senml::parse(&written, format).unwrap(), records);
+        }
+        assert_eq!(
+            senml::write(&records, Format::Json).unwrap(),
+            text.as_bytes()
+        );
+    }
+    // CBOR has no integer for these.
+    for n in [min - 1, max + 1] {
+        assert_eq!(parse(n).1[0].more[0].1, Value::Float(n as f64));
+    }
+}
+
 #[test]
 fn senml_that_is_wrong() {
     use SenmlError::*;

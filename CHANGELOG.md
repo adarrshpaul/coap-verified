@@ -12,6 +12,8 @@
 
 ### Fixed
 - The feature `dtls` stopped the program if it ran in the first second after the clock started, for example in Node.
+- `senml` in JSON changed integers outside the range of `i64` to floating-point numbers, in fields that RFC 8428 does not
+  define. Now it keeps all integers that CBOR can write.
 
 ## 0.2.0 (2026-12-25)
 

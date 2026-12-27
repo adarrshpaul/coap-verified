@@ -109,9 +109,9 @@ impl Reader<'_> {
         let (number, rest) = self.text.split_at(end);
         self.text = rest;
         // Integers that CBOR can also write. Larger ones become a floating-point number.
-        let exact = number.parse::<i64>().ok().filter(|_| integer);
-        if let Some(n) = exact {
-            return Some(Value::Int(n.into()));
+        let exact = number.parse::<i128>().ok().filter(|_| integer);
+        if let Some(n) = exact.filter(|n| (-(1 << 64)..1 << 64).contains(n)) {
+            return Some(Value::Int(n));
         }
         let x: f64 = number.parse().ok()?;
         x.is_finite().then_some(Value::Float(x))
