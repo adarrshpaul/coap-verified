@@ -50,5 +50,5 @@ You also need Go, cmake and a C compiler. The packets are in [`vectors/coap-udp.
 
 ## Not compared
 
-Memory during a flood, behaviour after a power loss, and program size. Those tests exist only for our own library
-([evidence](EVIDENCE.md)). A fair comparison needs a server for each library with equal limits.
+Memory during an attack, behaviour after a power loss, and program size. Those tests exist only for our own library
+([evidence](EVIDENCE.md)). [Three servers under the same load](SERVERS.md) compares speed and memory.

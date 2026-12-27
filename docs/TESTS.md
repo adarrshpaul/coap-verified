@@ -52,6 +52,7 @@
 | Each claim of the demo page, and the page itself in Chrome | [`claims.rs`](../demo/tests/claims.rs), [`page.py`](../demo/tests/page.py) |
 | Packets of published faults, every cut and every changed bit of them, while a healthy request waits | [`cve_class_regressions`](../tests/cve_class_regressions) |
 | Five CoAP libraries with the same packets: [results](LIBRARIES.md) | [`tests/libraries`](../tests/libraries) |
+| Servers with three CoAP libraries under the same load: [results](SERVERS.md). Not in CI | [`tests/servers`](../tests/servers) |
 | A proxy with its cache: loops, wrong servers, shared observations | [`proxy`](../tests/proxy.rs), [`proxy.py`](../tests/interop/proxy.py) |
 | A directory of devices, with hostile devices | [`rd`](../tests/rd.rs), [`rd.py`](../tests/interop/rd.py) |
 | Access tokens: false, old, revoked and foreign ones | [`ace`](../tests/ace.rs), [`ace.py`](../tests/interop/ace.py) |

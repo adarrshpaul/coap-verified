@@ -1,0 +1,57 @@
+# Three CoAP servers under the same load
+
+How fast is a small server with each library, and what does it cost? The same clients send the same bytes to each one.
+Before a measurement, the script checks that all servers give the same answer, byte for byte.
+
+## Result
+
+Measured on 2026-12-27 at commit `cb96523`, on an Apple computer (Darwin arm64, 10 processors), with 5 rounds. Each number
+is the median, then the smallest and the largest.
+
+| Server | Requests per second, 64 clients | Processor time for one request, µs | Median answer time, one client, µs | 99% below, µs | Memory after 256,000 requests, MiB | Memory after 4,000 clients, MiB | Lost or wrong |
+|---|---|---|---|---|---|---|---|
+| coap-verified | 146,558 (142,740–153,381) | 6.7 (6.5–7.0) | 16.0 (16.0–16.0) | 24.0 (23.0–50.0) | 6.1 (6.1–6.1) | 5.2 (5.2–5.3) | 0 |
+| coap-verified, remembers all | 153,723 (151,877–156,183) | 6.5 (6.4–6.6) | 15.0 (15.0–19.0) | 23.0 (23.0–29.0) | 210.5 (210.4–210.5) | 5.2 (5.2–5.3) | 0 |
+| libcoap 4.3.5b | 178,482 (176,547–178,846) | 5.6 (5.6–5.6) | 14.0 (14.0–17.0) | 22.0 (21.0–34.0) | 1.7 (1.7–1.7) | 4.7 (4.7–4.7) | 0 |
+| go-coap 3.10.0, one core | 69,024 (68,692–69,048) | 14.5 (14.5–14.5) | 23.0 (22.0–23.0) | 44.0 (44.0–45.0) | 56.8 (56.4–57.3) | 94.2 (93.7–98.3) | 0 |
+| go-coap 3.10.0 | 106,494 (105,254–107,410) | 38.4 (37.7–38.5) | 28.0 (27.0–28.0) | 36.0 (36.0–37.0) | 54.2 (53.7–54.8) | 89.5 (88.2–99.2) | 0 |
+| no CoAP, one fixed answer | 238,529 (235,631–240,978) | 4.1 (4.1–4.1) | 12.0 (12.0–16.0) | 19.0 (19.0–28.0) | 1.4 (1.4–1.4) | 1.4 (1.4–1.4) | 0 |
+
+Does a repeated POST run again? RFC 7252 section 4.5 says that it should not.
+
+| Server | at once | after 100 other requests | after 20,000 other requests |
+|---|---|---|---|
+| coap-verified | no, same answer | no, same answer | **runs again** |
+| coap-verified, remembers all | no, same answer | no, same answer | no, same answer |
+| libcoap 4.3.5b | **runs again** | **runs again** | **runs again** |
+| go-coap 3.10.0 | no, same answer | no, same answer | no, but no answer |
+
+## What it means
+
+- **libcoap is the fastest and needs the least memory.** It also does less: it does not remember requests, so your program
+  must do that for commands that must not run two times.
+- **coap-verified** is slower than libcoap and faster than go-coap. By default it remembers 10,000 requests and then forgets the
+  oldest. The row "remembers all" has a limit of 1,000,000: about 200 MiB for these 256,000 requests.
+- **go-coap** uses several processors. More requests per second then cost more processor time for each one. The row "one
+  core" has `GOMAXPROCS=1`. When it has no space for an answer, it still knows the request and does not run it again.
+- **Most of the time is not CoAP.** A program that knows only one answer needs 4.1 µs for each request. That is the
+  operating system.
+
+## Read this before you quote it
+
+- **We wrote all servers, and we know our library best.** If we use yours wrongly, please open an issue.
+- One computer, without a real network. The clients run on the same computer and need processors too. Linux gives other numbers.
+- Each server has the default settings of its library, except where the name says something else. The defaults are
+  different: go-coap takes 4,096 clients at the same time, so we use 4,000.
+- One small GET without encryption. This says nothing about DTLS, OSCORE, Observe or large bodies.
+- The processor time has the start of the program in it.
+
+## Repeat it
+
+```bash
+tests/servers/build.sh 5
+```
+
+You also need Go, cmake and a C compiler. It takes about a minute and a half. Close other programs first. It does not run in CI,
+because the speed of a shared computer changes too much. The programs are in [`tests/servers`](../tests/servers) and
+[`examples/compare_server.rs`](../examples/compare_server.rs).
