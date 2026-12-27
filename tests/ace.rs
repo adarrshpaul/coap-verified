@@ -351,7 +351,8 @@ fn logins_have_a_limit() {
 fn an_old_token_ends_everything() {
     let mut d = guard();
     let mut c = login(&mut d, &claims(1), 1);
-    let (m, _) = c.protect_request(&message(Code::GET, "/lamp")).unwrap();
+    let observe = message(Code::GET, "/lamp").option(N::OBSERVE, &[]);
+    let (m, _) = c.protect_request(&observe).unwrap();
     let (_, mut access) = d.open(&request(&m), &policy(), NOW).unwrap();
     assert_eq!(d.next_deadline(), Some(NOW + 100));
     let state = Response::content(0, b"on").option(N::OBSERVE, &[]);

@@ -34,6 +34,7 @@ class Lamp:
 
         self.app.get("/who")(lambda r: r.identity or "nobody")
         self.app.get("/large")(lambda _: LARGE)
+        self.app.route("FETCH", "/same")(lambda r: r.payload)
 
         @self.app.put("/large")
         async def body(r):
@@ -90,6 +91,7 @@ async def test_client(use):
     assert (await client.get("/none")).code == "4.04"
     assert (await client.get("/large")).payload == LARGE
     assert (await client.put("/large", LARGE)).code == "2.04"
+    assert (await client.request("FETCH", "/same", payload=LARGE)).payload == LARGE
     assert lamp.body == LARGE
     many = await asyncio.gather(*(client.get("/lamp") for _ in range(50)))
     assert all(r.code == "2.05" for r in many)
@@ -199,16 +201,20 @@ async def test_encrypted_bodies_of_each_size_and_each_command_runs_one_time(use)
         runs.append(r.method)
         return r.payload
 
-    for method in ("GET", "POST", "PUT", "DELETE"):
+    methods = ("GET", "POST", "PUT", "DELETE", "FETCH", "PATCH", "IPATCH")
+    for method in methods:
         app.route(method, "/down")(down)
     app.put("/up")(up)
+    app.route("FETCH", "/up")(up)
     async for name, _, client in encrypted(use, app):
         for n in SIZES:
-            for method in ("GET", "POST", "PUT", "DELETE"):
+            for method in methods:
                 runs.clear()
                 r = await asyncio.wait_for(client.request(method, f"/down?n={n}"), 5)
                 assert r.payload == LARGE[:n], (name, method, n)
                 assert method == "GET" or len(runs) == 1, (name, method, n)
+            r = await asyncio.wait_for(client.request("FETCH", "/up", payload=LARGE[:n]), 5)
+            assert r.payload == LARGE[:n], (name, n)
             runs.clear()
             r = await asyncio.wait_for(client.put("/up", LARGE[:n]), 5)
             assert (r.payload, len(runs)) == (LARGE[:n], 1), (name, n)

@@ -55,9 +55,10 @@ pub struct Config {
     /// counted separately.
     /// One peer cannot use all places.
     pub max_per_peer: usize,
-    /// Uploads in progress, and separately stored large responses.
+    /// Uploads in progress, and separately stored large responses, and those to FETCH.
     pub max_transfers: usize,
-    /// Total bytes in uploads in progress, and separately in stored large responses.
+    /// Total bytes in uploads in progress, and separately in stored large responses, and in those
+    /// to FETCH.
     pub max_transfer_bytes: usize,
     /// Wait before an empty acknowledgement. Must be below the client's 2 s timeout.
     pub ack_delay_ms: u64,
@@ -284,6 +285,8 @@ pub struct Endpoint<P> {
     timers: BTreeSet<(u64, Timer)>,
     uploads: Transfers<P, Vec<u8>>,
     responses: Transfers<P, Response>,
+    /// Those to FETCH, which must not take the place of those to commands.
+    fetched: Transfers<P, Response>,
     observers: BTreeMap<u64, Observer<P>>,
     observer_by_token: BTreeMap<(P, Vec<u8>), u64>,
     /// Peers that proved their address, and until when.
@@ -321,6 +324,7 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
             timers: BTreeSet::new(),
             uploads: Transfers::new(),
             responses: Transfers::new(),
+            fetched: Transfers::new(),
             observers: BTreeMap::new(),
             observer_by_token: BTreeMap::new(),
             verified: BTreeMap::new(),
@@ -509,22 +513,27 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
         let key = transfer_key(&peer, request.method, &request.options);
 
         // A later block of a response that is already made.
-        if block2.is_some_and(|b| b.num() > 0) && block1.is_none_or(|b| b.num() == 0) {
-            if let Some(t) = self.responses.map.get_mut(&key) {
+        if block2.is_some_and(|b| b.num() > 0)
+            && block1.is_none_or(|b| b.num() == 0)
+            && !request.method.can_run_again(&request.payload)
+        {
+            let stored = match key.1 {
+                Code::FETCH => &mut self.fetched,
+                _ => &mut self.responses,
+            };
+            if let Some(t) = stored.map.get_mut(&key) {
                 if t.expires > now {
                     t.expires = now + self.config.transfer_lifetime_ms;
                     let response = t.value.clone();
                     return self.answer(peer, mid, request.context, &response, unverified, now);
                 }
             }
-            if !matches!(request.method, Code::GET | Code::FETCH) {
-                let r = Response::error(
-                    Code::REQUEST_ENTITY_INCOMPLETE,
-                    "response is no longer stored",
-                );
-                request.context.block2 = None;
-                return self.answer(peer, mid, request.context, &r, unverified, now);
-            }
+            let r = Response::error(
+                Code::REQUEST_ENTITY_INCOMPLETE,
+                "response is no longer stored",
+            );
+            request.context.block2 = None;
+            return self.answer(peer, mid, request.context, &r, unverified, now);
         }
 
         // Before the last block ends the upload, because the client will try again.
@@ -941,16 +950,10 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
             self.unverified.1 = self.unverified.1 - before + exchange.size;
         }
         exchange.state = State::Done { reply };
-        // A GET or FETCH can run again for each block. Other methods must not.
+        // Only a GET can always run again for each block.
         let key = exchange.store_as.take();
-        if let Some(key) = key.filter(|k| cut && !matches!(k.1, Code::GET | Code::FETCH)) {
-            let transfer = Transfer {
-                size: response.payload.len(),
-                value: response.clone(),
-                expires: now + self.config.transfer_lifetime_ms,
-            };
-            self.responses
-                .insert(key, transfer, &self.config, unverified, now);
+        if let Some(key) = key.filter(|k| cut && k.1 != Code::GET) {
+            self.keep(key, response, unverified, now);
         }
         self.finish(id.0);
         self.idle(&peer);
@@ -968,6 +971,20 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
             self.send_reliably(outgoing, peer.clone(), fresh, bytes.clone(), now);
         }
         Some((peer, bytes))
+    }
+
+    /// The client asks for the other parts of this answer later.
+    fn keep(&mut self, key: TransferKey<P>, response: &Response, unverified: bool, now: u64) {
+        let transfer = Transfer {
+            size: response.payload.len(),
+            value: response.clone(),
+            expires: now + self.config.transfer_lifetime_ms,
+        };
+        let stored = match key.1 {
+            Code::FETCH => &mut self.fetched,
+            _ => &mut self.responses,
+        };
+        stored.insert(key, transfer, &self.config, unverified, now);
     }
 
     fn send_reliably(&mut self, id: u64, peer: P, mid: u16, bytes: Vec<u8>, now: u64) {
@@ -1043,6 +1060,11 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
         }
         let peer = observer.peer.clone();
         let context = observer.request.context.clone();
+        if observer.request.method == Code::FETCH && context.is_cut(&response, &self.config.policy)
+        {
+            let key = transfer_key(&peer, Code::FETCH, &observer.request.options);
+            self.keep(key, &response, false, now);
+        }
         let mid = self.message_id();
         let bytes = context.reply_as(&response, &self.config.policy, Type::Confirmable, mid);
         if last {
@@ -1176,6 +1198,7 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
         }
         self.uploads.expire(now);
         self.responses.expire(now);
+        self.fetched.expire(now);
         // Finished IDs whose exchange has expired are at the front.
         let queue = &mut self.finished_unverified;
         while queue

@@ -26,6 +26,16 @@
 - `proxy`: a client could get the old content after its own change, from a request that was on its way during the change. And
   a stored answer that had to go while the server checked it gave 5.02.
 - `FixedServer`: a block of an upload in GET or DELETE gets 4.00, like from `Endpoint`, and not 2.31.
+- FETCH with an answer in blocks: a client can leave out the query when it asks for the next block (RFC 7959 section 3.3).
+  aiocoap does, and our own client after a large query. Then the server ran an empty query. Now all servers keep the answer,
+  also the encrypted ones. This also concerns DNS over CoAP. `Endpoint` keeps them apart from the answers to commands, with
+  the same limits again (`max_transfers`, `max_transfer_bytes`).
+- `FixedServer`: a repetition of the last block of a FETCH got 4.08. It gets the answer now, and needs a slot for that.
+- `Client`: a block with a wrong size could look like the full body, or made the client wait for the timeout. And 2.31 without
+  an upload looked like a success. All three are `Failed` now.
+- `Connection`: the last block of a body can be larger than the block size, as over UDP. The last block of an upload never
+  gets an older answer.
+- OSCORE: nobody can observe a command, and the answer to a request that did not ask to observe is never a notification.
 - `Client`: a message that nobody asked for could make it refuse a real answer with the same message ID for 4 minutes.
 - The feature `dtls` stopped the program if it ran in the first second after the clock started, for example in Node.
 - `senml` in JSON changed integers outside the range of `i64` to floating-point numbers, in fields that RFC 8428 does not

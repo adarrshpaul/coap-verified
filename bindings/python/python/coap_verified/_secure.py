@@ -124,9 +124,10 @@ def _limited(observers: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return observers[:drop] + observers[drop + 1 :]
 
 
-def _is_command(request: _core.RawRequest) -> bool:
-    """GET and FETCH change nothing, so they can run again for each block."""
-    return request[0] not in (1, 5)
+def _runs_again(request: _core.RawRequest) -> bool:
+    """GET and FETCH change nothing, so they can run again for each block. But a client can leave out
+    the query of a FETCH there."""
+    return request[0] == 1 or request[0] == 5 and bool(request[4])
 
 
 def _block2(request: _core.RawRequest) -> Tuple[int, int]:
@@ -291,11 +292,11 @@ class SecureApp(App):
                     assert request is not None and binding is not None and piv is not None
                     # From here, no other server can run this request.
                     num, size = _block2(request)
-                    if _is_command(request) and num:
+                    if num and not _runs_again(request):
                         r = await self._kept(key, cipher, request)
                     else:
                         r = await self._run(step, request, device.name, bool(watch), id)
-                        if _is_command(request) and len(r[2]) > size:
+                        if request[0] != 1 and len(r[2]) > size:
                             r = await self._keep_large(key, cipher, request, binding, r)
                     observed = any(n == OBSERVE for n, _ in r[1])
                     sealed = keys.seal(binding, *r)
@@ -388,8 +389,7 @@ class SecureApp(App):
         binding: _core.OscoreBinding,
         r: RawResponse,
     ) -> RawResponse:
-        """Keeps a large answer to a command, so that requests for its next blocks do not run it
-        again."""
+        """Keeps a large answer, so that requests for its next blocks do not run the command again."""
         code, options, payload = r
         if not any(n == ETAG for n, _ in options):
             options = [*options, (ETAG, hashlib.sha256(payload).digest()[:8])]

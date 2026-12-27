@@ -814,11 +814,6 @@ impl Split {
     }
 }
 
-/// A second request with this method can change something again.
-fn is_command(method: Code) -> bool {
-    !matches!(method, Code::GET | Code::FETCH)
-}
-
 /// The large answers to the last commands, for the next blocks. The oldest one goes first.
 const MAX_ANSWERS: usize = 8;
 /// Bytes of all of them, except that the newest one always stays.
@@ -857,7 +852,9 @@ pub(crate) fn join_request(
     uploads: bool,
 ) -> Checked {
     let (method, inner, payload) = opened;
-    let outer_observe = request.option(N::OBSERVE).is_some();
+    // Nobody can observe a command.
+    let observable =
+        request.option(N::OBSERVE).is_some() && matches!(method, Code::GET | Code::FETCH);
     let mut options: Vec<OwnedOption> = request
         .options
         .iter()
@@ -867,13 +864,13 @@ pub(crate) fn join_request(
     options.extend(
         inner
             .into_iter()
-            .filter(|(n, _)| !is_outer(*n) && (*n != N::OBSERVE || outer_observe)),
+            .filter(|(n, _)| !is_outer(*n) && (*n != N::OBSERVE || observable)),
     );
     options.sort_by_key(|(n, _)| *n);
     check_request(method, options, &payload, request.context.inner(), policy).and_then(|mut r| {
         if !uploads {
             r = without_state(r)?;
-            if is_command(method) {
+            if method != Code::GET {
                 r.context.make_whole();
             }
         }
@@ -933,7 +930,8 @@ pub(crate) fn split_response(
         Some(context) => context.shape(response, &inner_policy(context)),
         None => response.clone(),
     };
-    let notification = inner.code.class == 2 && observe_of(&inner.options).is_some();
+    let asked = reply.is_none_or(|c| c.observe == Some(0));
+    let notification = asked && inner.code.class == 2 && observe_of(&inner.options).is_some();
     inner
         .options
         .retain(|(n, _)| !is_outer(*n) && *n != N::OBSERVE);
@@ -1326,10 +1324,12 @@ impl<C: Cipher> Context<C> {
             command: None,
         };
         // With shared state, a different server can get the request for the next block.
-        let keeps = binding.own.is_none() && is_command(opened.0);
+        let keeps = binding.own.is_none() && opened.0 != Code::GET;
         let joined = join_request(request, opened, policy, self.uploads || keeps);
         let checked = joined.and_then(|r| match r.context.block2 {
-            Some(b) if keeps && b.num() > 0 => Err(self.next_block(&r)),
+            Some(b) if keeps && b.num() > 0 && !r.method.can_run_again(&r.payload) => {
+                Err(self.next_block(&r))
+            }
             _ if keeps && !self.uploads => without_state(r),
             _ => Ok(r),
         });
@@ -1362,9 +1362,9 @@ impl<C: Cipher> Context<C> {
     ///
     /// You must join those of an upload: look at [`Request::block1`], keep the payload, and answer
     /// 2.31 (Continue) until the last block. You must also keep each large answer to a method that
-    /// is not GET or FETCH: a request with a Block2 number above 0 wants the next part of it, so
-    /// seal the same answer again and do not run the command. If you cannot keep one, use
-    /// [`Binding::one_message`]. Without this call, such requests get 4.02.
+    /// is not GET: a request with a Block2 number above 0 wants the next part of it, so seal the
+    /// same answer again and do not run the command. Only a FETCH with a payload can run again. If
+    /// you cannot keep one, use [`Binding::one_message`]. Without this call, such requests get 4.02.
     pub fn accept_blocks(&mut self) {
         self.uploads = true;
     }

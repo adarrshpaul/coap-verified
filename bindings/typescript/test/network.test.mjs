@@ -30,6 +30,7 @@ function lamp() {
   app.put('/lamp', (r) => void (state.value = r.text()));
   app.get('/who', (r) => r.identity ?? 'nobody');
   app.get('/large', () => LARGE);
+  app.route('FETCH', '/same', (r) => r.payload);
   app.put('/large', (r) => void (state.body = r.payload));
   app.get('/args', (r) => ({ ...r.query }));
   return { app, state };
@@ -52,6 +53,7 @@ test('the client: requests, large bodies, errors and observation', async (t) => 
   assert.equal((await client.get('/none')).code, '4.04');
   assert.deepEqual((await client.get('/large')).payload, LARGE);
   assert.equal((await client.put('/large', LARGE)).code, '2.04');
+  assert.deepEqual((await client.request('FETCH', '/same', { payload: LARGE })).payload, LARGE);
   assert.deepEqual(state.body, LARGE);
   assert.equal(Buffer.from((await client.get('/args?a=%C3%A4&b')).payload).toString(), '{"a":"ä","b":""}');
   const many = await Promise.all(Array.from({ length: 50 }, () => client.get('/lamp')));
@@ -133,17 +135,21 @@ test('encrypted bodies of each size, in both directions, and each command runs o
   let runs = 0;
   const app = new CoapApp();
   const answer = (r) => (runs++, LARGE.slice(0, Number(r.query.n)));
-  for (const method of ['GET', 'POST', 'PUT', 'DELETE']) app.route(method, '/down', answer);
+  const methods = ['GET', 'POST', 'PUT', 'DELETE', 'FETCH', 'PATCH', 'IPATCH'];
+  for (const method of methods) app.route(method, '/down', answer);
+  app.route('FETCH', '/up', (r) => r.payload);
   app.put('/up', (r) => (runs++, r.payload));
   for (const { name, client } of await encrypted(closer(t), app)) {
     const c = await client('c1');
     for (const n of SIZES) {
-      for (const method of ['GET', 'POST', 'PUT', 'DELETE']) {
+      for (const method of methods) {
         runs = 0;
         const r = await c.request(method, `/down?n=${n}`, { signal: AbortSignal.timeout(5000) });
         assert.deepEqual(r.payload, LARGE.slice(0, n), `${name} ${method} ${n}`);
         if (method !== 'GET') assert.equal(runs, 1, `${name} ${method} ${n}`);
       }
+      const same = await c.request('FETCH', '/up', { payload: LARGE.slice(0, n), signal: AbortSignal.timeout(5000) });
+      assert.deepEqual(same.payload, LARGE.slice(0, n), `${name} FETCH ${n}`);
       runs = 0;
       const r = await c.put('/up', LARGE.slice(0, n), { signal: AbortSignal.timeout(5000) });
       assert.deepEqual([r.payload, runs], [LARGE.slice(0, n), 1], `${name} upload ${n}`);

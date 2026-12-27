@@ -11,15 +11,15 @@
 //! - `OBSERVERS`: clients that observe a resource (RFC 7641).
 //!
 //! The handler runs inside [`FixedServer::receive`] and must be fast: there are no separate
-//! responses. GET and FETCH use no slot: a repeated packet runs them again, so they must not
-//! change anything (RFC 7252 section 4.5). Every other request needs a slot. If none is free, it
-//! gets 5.03 and does not run, because the server could not notice a repetition. When half of
-//! the slots are in use, new peers must first prove their address (RFC 9175), so packets with a
-//! false address cannot use all of them.
+//! responses. GET and FETCH use no slot, except for a FETCH in blocks: a repeated packet runs them
+//! again, so they must not change anything (RFC 7252 section 4.5). Every other request needs a
+//! slot. If none is free, it gets 5.03 and does not run, because the server could not notice a
+//! repetition. When half of the slots are in use, new peers must first prove their address
+//! (RFC 9175), so packets with a false address cannot use all of them.
 //!
-//! A client gets a large answer in blocks. For GET and FETCH each block runs the handler again.
-//! For the other methods the server keeps the newest answer only: if another request comes
-//! between the blocks, the client gets 4.08.
+//! A client gets a large answer in blocks. For GET, and FETCH if the client repeats its payload,
+//! each block runs the handler again. For all others the server keeps the newest answer only: if
+//! another request comes between the blocks, the client gets 4.08.
 //!
 //! ```
 //! use coap_verified::fixed::{FixedServer, Reply, Request};
@@ -382,7 +382,10 @@ impl<
         let verified = valid(period) || period > 0 && valid(period - 1);
         let echo = Some(echo_value(&self.secret, &peer, period));
 
-        if block2.is_some_and(|b| b.num() > 0) && !safe {
+        if block2.is_some_and(|b| b.num() > 0)
+            && block1.is_none_or(|b| b.num() == 0)
+            && !p.code.can_run_again(p.payload)
+        {
             // The rest of an answer. The request does not run again.
             let key = self.upload_key(p);
             return match self.kept.filter(|k| k.peer == peer && k.key == key) {
@@ -393,8 +396,10 @@ impl<
                 None => error(Code::REQUEST_ENTITY_INCOMPLETE, Extra::default(), out),
             };
         }
+        // A repetition of the last block finds the upload gone, so also a FETCH cannot run again.
+        let ends_upload = p.code == Code::FETCH && block1.is_some_and(|b| b.num() > 0);
         // Only the last block of an upload runs the request.
-        if !safe && block1.is_none_or(|b| !b.more()) {
+        if (!safe || ends_upload) && block1.is_none_or(|b| !b.more()) {
             match self.free_slot(peer, verified, now) {
                 Ok(free) => *slot = Some(free),
                 Err(code) => {
@@ -479,7 +484,7 @@ impl<
             };
         }
         let answer = Answer { code, format, len };
-        if !safe {
+        if p.code != Code::GET {
             let key = self.upload_key(p);
             self.kept = Some(Kept { peer, key, answer });
         }
@@ -517,7 +522,10 @@ impl<
                     Code::BAD_REQUEST,
                     None,
                     &[],
-                    &Extra::default(),
+                    &Extra {
+                        block1: extra.block1,
+                        ..Extra::default()
+                    },
                     0,
                     out,
                 );

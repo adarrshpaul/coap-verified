@@ -277,7 +277,7 @@ export class SecureApp extends CoapApp {
               const r = next
                 ? await this.#kept(key, cipher, claim.request!)
                 : await this.#run(step, claim.request!, device.name, watch?.start !== undefined, id);
-              const large = !next && isCommand(claim.request!) && r.payload.length > blockSize(claim.request!);
+              const large = !next && claim.request!.method !== 1 && r.payload.length > blockSize(claim.request!);
               const options = large ? await this.#keepLarge(key, cipher, claim, r) : r.options;
               const observed = r.options.some(([n]) => n === OBSERVE);
               const sealed = keys.seal(claim.binding!, parseCode(r.code), options, r.payload) as PlainResponse;
@@ -358,7 +358,7 @@ export class SecureApp extends CoapApp {
   }
 
   /**
-   * Keeps a large answer to a command, so that requests for its next blocks do not run it again.
+   * Keeps a large answer, so that requests for its next blocks do not run the command again.
    * Returns the options with the tag of the answer.
    */
   async #keepLarge(key: string, cipher: core.StoreCipher, claim: Opened, r: CoapResponse): Promise<Option[]> {
@@ -593,10 +593,10 @@ function limitedObservers(all: Observer[]): Observer[] {
 const slot = (key: string, num: number) => `${key}-block-${num}`;
 const pathKey = (segments: string[]) => segments.map(encodeURIComponent).join('/');
 const udpTarget = (from: Sender, raw: RawRequest) => `${UDP}${from.port} ${from.address} ${hex(raw.token ?? new Uint8Array())}`;
-/** GET and FETCH change nothing, so they can run again for each block. */
-const isCommand = (r: RawRequest) => r.method !== 1 && r.method !== 5;
+/** GET and FETCH change nothing, so they can run again for each block. But a client can leave out the query of a FETCH there. */
+const runsAgain = (r: RawRequest) => r.method === 1 || (r.method === 5 && r.payload.length > 0);
 const block2 = (r: RawRequest) => r.options.find(([n]) => n === BLOCK2)?.[1].reduce((n, b) => n * 256 + b, 0);
-const later = (r: RawRequest) => isCommand(r) && (block2(r) ?? 0) >> 4 > 0;
+const later = (r: RawRequest) => !runsAgain(r) && (block2(r) ?? 0) >> 4 > 0;
 const blockSize = (r: RawRequest) => Math.min(BLOCK, 16 << ((block2(r) ?? 7) & 7));
 const random13 = () => crypto.getRandomValues(new Uint8Array(13));
 

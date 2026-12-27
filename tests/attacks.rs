@@ -760,3 +760,37 @@ fn a_busy_client_cannot_cause_a_second_run_for_others() {
         assert!(!run(1, 1, 0), "it ran again after {count} requests");
     }
 }
+
+/// A FETCH can run again and a command cannot, so many large answers to FETCH must not take the
+/// place of the answer to a command.
+#[test]
+fn answers_to_fetch_leave_room_for_those_to_commands() {
+    let config = Config {
+        verify_addresses: false,
+        ..Config::default()
+    };
+    let mut server = Endpoint::<u16>::new(config, 1);
+    let mut ask = |peer: u16, code, num| {
+        let block = BlockValue::new(num, false, 2).unwrap();
+        let mut m = Message::new(Type::Confirmable, code, num as u16)
+            .option(N::URI_PATH, b"x")
+            .option(N::BLOCK2, block.encode(&mut [0; 4]));
+        if num == 0 {
+            m = m.payload(b"question");
+        }
+        let bytes = match server.receive(peer, &m.to_vec().unwrap(), 0) {
+            Event::Send(bytes) => bytes,
+            Event::Request(id, _) => {
+                let r = Response::new(Code::CONTENT).payload(&[7; 2000]);
+                server.complete(id, &r, 0).unwrap().1
+            }
+            Event::None => panic!(),
+        };
+        Message::parse(&bytes).unwrap().code
+    };
+    for peer in 0..2000 {
+        assert_eq!(ask(peer, Code::FETCH, 0), Code::CONTENT);
+    }
+    assert_eq!(ask(5000, Code::POST, 0), Code::CONTENT);
+    assert_eq!(ask(5000, Code::POST, 1), Code::CONTENT);
+}

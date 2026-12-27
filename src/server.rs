@@ -521,9 +521,9 @@ pub(crate) type Checked = Result<Request, (ReplyContext, Response)>;
 pub(crate) fn without_state(request: Request) -> Checked {
     let context = &request.context;
     let upload = context.block1.is_some_and(|b| b.more() || b.num() > 0);
-    // A repeated POST could change state again, so only safe methods can continue.
+    // A repeated POST could change state again.
     let resume = context.block2.is_some_and(|b| b.num() > 0)
-        && !matches!(request.method, Code::GET | Code::FETCH);
+        && !request.method.can_run_again(&request.payload);
     if !upload && !resume {
         return Ok(request);
     }
