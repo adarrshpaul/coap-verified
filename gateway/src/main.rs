@@ -29,7 +29,7 @@ mod target;
 
 use std::collections::{HashMap, HashSet};
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::path::Path;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex};
@@ -57,7 +57,15 @@ enum Peer {
     Secure(SessionId),
 }
 
-/// Limits datagrams for each IP address: one second of burst, then `rate` each second.
+/// One client can use each address of its IPv6 network (/64), so such a network counts as one address.
+fn network(address: IpAddr) -> IpAddr {
+    match address.to_canonical() {
+        IpAddr::V6(a) => Ipv6Addr::from_bits(a.to_bits() & !u128::from(u64::MAX)).into(),
+        v4 => v4,
+    }
+}
+
+/// Limits datagrams for each [`network`]: one second of burst, then `rate` each second.
 struct RateLimit {
     rate: u32,
     seen: HashMap<IpAddr, (Instant, u32)>,
@@ -70,6 +78,7 @@ impl RateLimit {
         if self.rate == 0 {
             return true;
         }
+        let address = network(address);
         if self.seen.len() >= Self::MAX_ADDRESSES && !self.seen.contains_key(&address) {
             // Many false addresses. To forget all counts is better than to refuse new clients.
             self.seen.clear();
@@ -129,7 +138,7 @@ async fn resolve(names: Vec<String>, addresses: Arc<Mutex<Addresses>>) {
 }
 
 /// Counts the requests that wait for an answer. One source can have a quarter of the places, so a
-/// device with slow requests cannot stop the others. A source is a device name, or an IP address.
+/// device with slow requests cannot stop the others. A source is a device name, or a [`network`].
 struct InFlight {
     max: u64,
     all: u64,
@@ -422,7 +431,7 @@ impl Gateway {
                 };
                 let source = match (peer, &identity) {
                     (_, Some(name)) => format!("device {name}"),
-                    (Peer::Plain(from), None) => from.peer.ip().to_string(),
+                    (Peer::Plain(from), None) => network(from.peer.ip()).to_string(),
                     (Peer::Secure(session), None) => format!("{session:?}"),
                 };
                 if self.draining || !self.in_flight.start(&source) {
@@ -739,6 +748,13 @@ mod tests {
         assert_eq!(burst, [true, true, true, false, false]);
         assert!(l.allow(b, t), "clients do not share a limit");
         assert!(l.allow(a, t + Duration::from_secs(1)));
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        // One IPv6 client with a new address for each datagram.
+        let burst = (0..5).filter(|i| l.allow(ip(&format!("2001:db8::{i}")), t));
+        assert_eq!(burst.count(), 3);
+        assert!(l.allow(ip("2001:db8:0:1::1"), t), "a different network");
+        // A socket for both shows IPv4 clients in this form. They are not one network.
+        assert_eq!(network(ip("::ffff:1.1.1.1")), a);
         for i in 0..200_000u32 {
             l.allow(IpAddr::from(i.to_be_bytes()), t);
         }

@@ -131,6 +131,13 @@ impl Model {
             if let Some(id) = self.observers.iter().find(old).map(|(id, _)| *id) {
                 self.end_observer(id);
             }
+            // Also one that waits for its first answer.
+            if observe != Some(0) {
+                let same = |e: &&mut Exchange| e.peer == peer && e.token == m.token;
+                for e in self.exchanges.iter_mut().filter(same) {
+                    e.observe = false;
+                }
+            }
         }
         let busy = |e: &&Exchange| e.peer == peer && e.done.is_none();
         let full = self.exchanges.iter().filter(busy).count() >= self.config.max_per_peer;

@@ -25,6 +25,8 @@ export interface Sender {
   /** With the zone, if it is link-local: `fe80::1%en0`. */
   address: string;
   port: number;
+  /** With DTLS: a name for the session, which stays the same if the device gets a new address. */
+  session?: string;
 }
 
 /** An open observation. */

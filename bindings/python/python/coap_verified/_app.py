@@ -65,6 +65,13 @@ class Sender(NamedTuple):
     host: str
     port: int
     token: bytes
+    session: str = ""
+    """With DTLS: a name for the session, which stays the same if the device gets a new address."""
+
+    @property
+    def key(self) -> Tuple[str, bytes]:
+        """Names one observation."""
+        return self.session or f"{self.port} {self.host}", self.token
 
 
 @dataclass(frozen=True)
@@ -558,6 +565,10 @@ class UdpServer(asyncio.DatagramProtocol):
         self._endpoint = _core.UdpEndpoint(secrets.randbits(128), app._recognize, max_body, verify_addresses)
         self._timer: Optional[asyncio.TimerHandle] = None
         self._tasks: set = set()
+        # The paths that changed while a request to observe has no answer yet.
+        self._starting: List[List[List[str]]] = []
+        # For each notify that runs: the observers that already have a newer state.
+        self._notifying: List[set] = []
         self._transport: Any = None
         self._closed = False
         self._leave = app._attach(self)
@@ -599,20 +610,51 @@ class UdpServer(asyncio.DatagramProtocol):
         return Sender(*peer, token), None
 
     async def _run(self, id: int, raw: _core.RawRequest, sender: Sender, identity: Optional[str]) -> None:
-        code, options, payload = await self._app._dispatch(raw, identity, True, None, sender)
+        missed: List[List[str]] = []
+        if any(n == OBSERVE for n, _ in raw[3]):
+            self._starting.append(missed)
+        try:
+            code, options, payload = await self._app._dispatch(raw, identity, True, None, sender)
+        finally:
+            self._starting = [m for m in self._starting if m is not missed]
         sent = self._endpoint.complete(id, code, options, payload, _now())
         if sent:
             self._send(*sent)
         self._schedule()
+        if missed:
+            # The answer can have the state before the change.
+            started = [to for to in self.observers() if to.sender.key == sender.key]
+            for path in missed:
+                await self._tell(started, path)
 
     async def notify(self, path: str) -> None:
         """Runs the handler again for each client that observes ``path``, and sends the new
         state. The route must have the attribute ``obs=True``."""
         wanted = [s for s in path.split("/") if s]
-        for to in self.observers():
-            r = await self._app._changed(to, wanted)
-            if r:
+        for missed in self._starting:
+            missed.append(wanted)
+        await self._tell(self.observers(), wanted)
+
+    async def _tell(self, observers: List[Observed], path: List[str]) -> None:
+        """A handler can be slow. So an older notify must not send its state after a newer one."""
+        older, done = list(self._notifying), set()
+
+        async def one(to: Observed) -> None:
+            r = await self._app._changed(to, path)
+            if r and to.id not in done:
+                for ids in older:
+                    ids.add(to.id)
                 self.send(to, r)
+
+        self._notifying.append(done)
+        try:
+            all_ = await asyncio.gather(*(one(to) for to in observers), return_exceptions=True)
+            # An error of one observer, for example of its store, must not stop the others.
+            for failed in all_:
+                if isinstance(failed, BaseException):
+                    raise failed
+        finally:
+            self._notifying = [d for d in self._notifying if d is not done]
 
     def observers(self) -> List[Observed]:
         open_ = self._endpoint.observers()

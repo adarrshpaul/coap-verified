@@ -111,7 +111,7 @@ def _slot(key: str, num: int) -> str:
 
 
 def _udp_target(sender: Sender) -> str:
-    return f"{UDP}{sender.port} {sender.host} {sender.token.hex()}"
+    return f"{UDP}{sender.key[0]} {sender.token.hex()}"
 
 
 def _limited(observers: List[Dict[str, Any]]) -> List[Dict[str, Any]]:

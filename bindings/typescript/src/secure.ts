@@ -594,7 +594,7 @@ function limitedObservers(all: Observer[]): Observer[] {
 
 const slot = (key: string, num: number) => `${key}-block-${num}`;
 const pathKey = (segments: string[]) => segments.map(encodeURIComponent).join('/');
-const udpTarget = (from: Sender, raw: RawRequest) => `${UDP}${from.port} ${from.address} ${hex(raw.token ?? new Uint8Array())}`;
+const udpTarget = (from: Sender, raw: RawRequest) => `${UDP}${from.session ?? `${from.port} ${from.address}`} ${hex(raw.token ?? new Uint8Array())}`;
 /** GET and FETCH change nothing, so they can run again for each block. But a client can leave out the query of a FETCH there. */
 const runsAgain = (r: RawRequest) => r.method === 1 || (r.method === 5 && r.payload.length > 0);
 const block2 = (r: RawRequest) => r.options.find(([n]) => n === BLOCK2)?.[1].reduce((n, b) => n * 256 + b, 0);

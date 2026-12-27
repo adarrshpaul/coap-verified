@@ -141,12 +141,14 @@ export async function serveDtls(app: CoapApp, options: DtlsOptions = {}): Promis
   const sessions = new Map<string, { identity: string; from: Sender }>();
   let timer: ReturnType<typeof setTimeout> | undefined;
   let closed = false;
+  // Another server can have a session with the same number.
+  const name = crypto.randomUUID();
   const socket = createSocket(isIPv6(host) ? 'udp6' : 'udp4');
 
   const senderOf = (session: number): Sender => {
     const peer = (dtls.call('address', [session]) as string | null) ?? '0 ';
     const at = peer.indexOf(' ');
-    return { port: Number(peer.slice(0, at)), address: peer.slice(at + 1) };
+    return { port: Number(peer.slice(0, at)), address: peer.slice(at + 1), session: `${name} ${session}` };
   };
   const run = (name: string, ...args: unknown[]): void => {
     if (closed) return;

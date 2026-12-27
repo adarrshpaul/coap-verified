@@ -306,8 +306,8 @@ pub struct Endpoint<P> {
     finished_unverified: VecDeque<u64>,
     /// Number and bytes of all exchanges of addresses without proof.
     unverified: (usize, usize),
-    /// Number of requests in progress for each peer.
-    busy: BTreeMap<P, usize>,
+    /// The requests in progress of each peer.
+    busy: BTreeMap<P, BTreeSet<u64>>,
     outgoing: BTreeMap<u64, Outgoing<P>>,
     outgoing_by_mid: BTreeMap<(P, u16), u64>,
     /// Answers to multicast requests that wait for their random time.
@@ -537,6 +537,9 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
             if let Some(&id) = self.observer_by_token.get(&key) {
                 self.cancel(ObserverId(id));
             }
+            if request.context.observe != Some(0) {
+                self.cancel_waiting(&key.0, Some(&key.1));
+            }
         }
         let block1 = request.context.block1;
         let block2 = request.context.block2;
@@ -567,7 +570,7 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
         }
 
         // Before the last block ends the upload, because the client will try again.
-        let busy = self.busy.get(&peer).copied().unwrap_or(0) >= self.config.max_per_peer;
+        let busy = self.busy.get(&peer).map_or(0, BTreeSet::len) >= self.config.max_per_peer;
         if busy && !block1.is_some_and(BlockValue::more) {
             return Event::None;
         }
@@ -616,6 +619,30 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
             }
             // Every slot holds a request in progress. The client will try again.
             None => Event::None,
+        }
+    }
+
+    /// The client cancels, or is gone, before the first answer. Else the observation would start
+    /// after that. Without a token, this is for all requests of the peer.
+    fn cancel_waiting(&mut self, peer: &P, token: Option<&[u8]>) {
+        for id in self.busy.get(peer).into_iter().flatten() {
+            let Some(e) = self.exchanges.get_mut(id) else {
+                continue;
+            };
+            let State::Processing {
+                context, observe, ..
+            } = &mut e.state
+            else {
+                continue;
+            };
+            if token.is_none_or(|t| t == context.token()) {
+                let size = observe.take().as_ref().map_or(0, request_size);
+                e.size -= size;
+                self.exchange_bytes -= size;
+                if e.unverified {
+                    self.unverified.1 -= size;
+                }
+            }
         }
     }
 
@@ -773,7 +800,7 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
         if matches!(state, State::Done { .. }) {
             finished = true;
         } else {
-            *self.busy.entry(peer.clone()).or_default() += 1;
+            self.busy.entry(peer.clone()).or_default().insert(id);
         }
         self.by_mid.insert((peer.clone(), mid), id);
         self.exchange_bytes += size;
@@ -835,10 +862,10 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
     }
 
     /// One request of this peer is no longer in progress.
-    fn idle(&mut self, peer: &P) {
-        if let Some(n) = self.busy.get_mut(peer) {
-            *n -= 1;
-            if *n == 0 {
+    fn idle(&mut self, peer: &P, id: u64) {
+        if let Some(ids) = self.busy.get_mut(peer) {
+            ids.remove(&id);
+            if ids.is_empty() {
                 self.busy.remove(peer);
             }
         }
@@ -849,7 +876,7 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
             return;
         };
         if matches!(e.state, State::Processing { .. }) {
-            self.idle(&e.peer);
+            self.idle(&e.peer, id);
         }
         self.exchange_bytes -= e.size;
         if e.unverified {
@@ -987,7 +1014,7 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
             self.keep(key, response, unverified, now);
         }
         self.finish(id.0);
-        self.idle(&peer);
+        self.idle(&peer, id.0);
         if let Some(old) = replaced {
             self.cancel(ObserverId(old));
         }
@@ -1136,6 +1163,7 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
         for id in its {
             self.cancel(id);
         }
+        self.cancel_waiting(peer, None);
     }
 
     /// The peer proved its address earlier, or no proof is necessary.

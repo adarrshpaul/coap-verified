@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import uuid
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Callable, Dict, Mapping, Optional, Tuple, Union
 
@@ -150,6 +151,8 @@ class DtlsServer(UdpServer):
     ) -> None:
         self._dtls = Handle("dtls.server", settings, _now())
         self._sessions: Dict[int, Session] = {}
+        # Another server can have a session with the same number.
+        self._name = uuid.uuid4().hex
         self._on_connect = on_connect
         self._dtls_timer: Optional[asyncio.TimerHandle] = None
         super().__init__(app, max_body, True)
@@ -186,11 +189,11 @@ class DtlsServer(UdpServer):
         session = self._sessions.get(int(peer[0]))
         if session is None:
             return Sender("", 0, token), None
-        return Sender(session.sender.host, session.sender.port, token), session.identity
+        return session.sender._replace(token=token), session.identity
 
     def _sender_of(self, session: int) -> Sender:
         port, _, host = (self._dtls.call("address", session) or "0 ").partition(" ")
-        return Sender(host, int(port), b"")
+        return Sender(host, int(port), b"", f"{self._name} {session}")
 
     def _step(self, step: Dict[str, Any]) -> None:
         for to, data in step["send"]:

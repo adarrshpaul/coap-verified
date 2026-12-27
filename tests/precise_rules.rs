@@ -1018,3 +1018,58 @@ fn nobody_can_answer_a_request_that_waits_for_its_turn() {
     }
     assert_eq!(client.event(), None);
 }
+
+/// The client changed its mind before the first answer. Else the server keeps the observation, and
+/// over TCP nothing ends it before the connection does.
+#[test]
+fn a_cancelled_observation_does_not_start_later() {
+    let get = |observe, id| {
+        Message::new(Type::Confirmable, Code::GET, id)
+            .token(b"t")
+            .option_uint(N::OBSERVE, observe)
+    };
+    let config = Config {
+        max_observers: 5,
+        verify_addresses: false,
+        ..Config::default()
+    };
+    let mut e = Endpoint::<u8>::new(config, 1);
+    let Event::Request(first, _) = e.receive(1, &get(0, 1).to_vec().unwrap(), 0) else {
+        panic!("a request");
+    };
+    let Event::Request(second, _) = e.receive(1, &get(1, 2).to_vec().unwrap(), 0) else {
+        panic!("a request");
+    };
+    let state = Response::content(0, b"x").option(N::OBSERVE, &[]);
+    e.complete(first, &state, 0);
+    e.complete(second, &state, 0);
+    assert_eq!(e.observers().count(), 0);
+    // The same for a peer that is gone.
+    let Event::Request(third, _) = e.receive(1, &get(0, 3).to_vec().unwrap(), 0) else {
+        panic!("a request");
+    };
+    e.end_peer(&1);
+    e.complete(third, &state, 0);
+    assert_eq!(e.observers().count(), 0);
+
+    use coap_verified::connection::{Connection, ConnectionEvent, Limits};
+    let limits = Limits {
+        max_observers: 5,
+        ..Limits::default()
+    };
+    let [mut server, mut client] =
+        [(); 2].map(|()| Connection::new(Policy::default(), limits.clone()));
+    client.receive(&server.take_output());
+    assert_eq!(client.event(), None);
+    let id = client.request(get(0, 0)).unwrap();
+    client.cancel(id);
+    server.receive(&client.take_output());
+    while let Some(ConnectionEvent::Request(ticket, _)) = server.event() {
+        // Both requests are here before the first answer.
+        if let Some(ConnectionEvent::Request(other, _)) = server.event() {
+            server.respond(ticket, &state);
+            server.respond(other, &state);
+        }
+    }
+    assert_eq!(server.observers().count(), 0);
+}

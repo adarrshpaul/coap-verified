@@ -93,8 +93,7 @@ program must really save what `reserve` returns before it sends.
 | Our client floods a server | **Fixed**: one request without an answer at a time (NSTART, RFC 7252 section 4.7) | `the_client_does_not_flood_the_server` |
 
 Open: with a full table, the server forgets the oldest finished requests. Many proven clients together can fill it in
-247 seconds. Then a repeated POST can run again. Use DTLS and a rate limit. The rate limit of the gateway counts each
-IPv6 address, not each network.
+247 seconds. Then a repeated POST can run again. Use DTLS and a rate limit. The gateway counts an IPv6 network (/64) as one address.
 There is no PROBING_RATE limit. An observer that is gone is removed when the next notification fails.
 
 ## 8. Blocked messages and false certainty
