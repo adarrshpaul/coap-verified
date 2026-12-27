@@ -11,6 +11,10 @@
 - `Endpoint::end_peer`: ends the observations of a peer that is gone.
 
 ### Security
+- **Forged answers.** While a request of our client waited for the one before it, a datagram with a false sender address could
+  be its answer, and nobody had to guess a token. A proxy could store this answer for other clients.
+- Proxy: observations of the same resource with different Hop-Limits stayed at the server after all clients were gone, and a
+  2.03 could make the cache larger than its limit.
 - **A missing secret is an error.** `token: undefined` in TypeScript and `token=None` in Python opened the function to everyone,
   for example without the variable `COAP_TOKEN`. Leave the option out if you want no token.
 - **`revoke` of a device without keys is an error.** It did nothing and said nothing, so a device whose keys you deleted
