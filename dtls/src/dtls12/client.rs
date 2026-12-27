@@ -1598,7 +1598,7 @@ mod tests {
         let engine = Engine::new(
             config,
             AuthMode::Certificate {
-                certificate: cert.certificate,
+                certificate: cert.certificate.clone(),
                 private_key,
             },
         );

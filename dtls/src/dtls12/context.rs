@@ -661,7 +661,7 @@ mod tests {
             .load_private_key(&cert.private_key)
             .expect("parse key");
         AuthMode::Certificate {
-            certificate: cert.certificate,
+            certificate: cert.certificate.clone(),
             private_key,
         }
     }

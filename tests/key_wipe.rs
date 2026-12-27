@@ -243,7 +243,7 @@ fn freed_memory_has_no_keys() {
             use coap_verified::dtls::{
                 Certificate, ClientEvent, DtlsClient, DtlsServer, Limits, Roots,
             };
-            let roots = Roots::from_der(&[certificate.clone()]).unwrap();
+            let roots = Roots::from_der(std::slice::from_ref(&certificate)).unwrap();
             let own = Certificate::from_der(vec![certificate.clone()], &der).unwrap();
             let mut server = DtlsServer::new(Limits::default(), |_| None, 0)
                 .and_then(|s| s.with_certificate(&own, None))

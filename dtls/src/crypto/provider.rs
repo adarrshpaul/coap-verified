@@ -707,6 +707,7 @@ mod tests {
         crate::certificate::generate_self_signed_certificate_with(&provider, scheme)
             .expect("generate certificate")
             .certificate
+            .clone()
     }
 
     #[test]
