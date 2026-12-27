@@ -37,8 +37,8 @@ export interface Opened {
 interface Watch {
   opened: Opened;
   from: Sender;
-  /** The server has this observation. Before that, it can only be new. */
-  seen: boolean;
+  /** What the server calls this observation. Before it has one, the observation can only be new. */
+  outside?: Observed;
   since: number;
 }
 
@@ -47,6 +47,7 @@ export abstract class SealedApp extends CoapApp {
   override readonly encrypted: boolean = true;
   readonly #app: CoapApp;
   readonly #watches = new Map<string, Watch>();
+  readonly #byRequest = new WeakMap<RawRequest, Watch>();
   #lookAt = 64;
 
   constructor(app: CoapApp) {
@@ -80,7 +81,9 @@ export abstract class SealedApp extends CoapApp {
       if (watch && wanted && r.options.some(([n]) => n === OBSERVE)) {
         const key = keyOf(from, raw);
         this.#watches.get(key)?.opened.forget();
-        this.#watches.set(key, { opened, from, seen: false, since: Date.now() });
+        const added = { opened, from, since: Date.now() };
+        this.#watches.set(key, added);
+        this.#byRequest.set(opened.request, added);
         keep = true;
         // Without this, those that ended stay. Not each time: that is slow with many.
         if (this.#watches.size > this.#lookAt) {
@@ -100,8 +103,10 @@ export abstract class SealedApp extends CoapApp {
     const inner = this.#app.attach({
       observers: () => this.#open(host).map(([, w]) => observed(w)),
       send: (to, r) => {
-        const found = this.#open(host).find(([, w]) => w.opened.request === to.raw);
-        if (found) host.send(found[0], this.#seal(found[1], r));
+        // No search through all: that takes the square of the time for a message to each observer.
+        const watch = this.#byRequest.get(to.raw);
+        if (watch?.outside && this.#watches.get(keyOf(watch.from, watch.outside.raw)) === watch)
+          host.send(watch.outside, this.#seal(watch, r));
       },
     });
     return () => {
@@ -142,14 +147,14 @@ export abstract class SealedApp extends CoapApp {
       there.add(key);
       const watch = this.#watches.get(key);
       if (watch) {
-        watch.seen = true;
+        watch.outside = to;
         open.push([to, watch]);
       }
     }
     // With two servers for one app, only the last look at both can say that one is gone.
     if (this.hosts.size > 1) for (const h of this.hosts) for (const to of h.observers()) there.add(keyOf(to.from, to.raw));
     for (const [key, watch] of this.#watches) {
-      if (!there.has(key) && (watch.seen || Date.now() - watch.since > 10_000)) {
+      if (!there.has(key) && (watch.outside || Date.now() - watch.since > 10_000)) {
         this.#watches.delete(key);
         watch.opened.forget();
       }

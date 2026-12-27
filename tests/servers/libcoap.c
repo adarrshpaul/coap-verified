@@ -1,4 +1,4 @@
-/* The libcoap server for run.py: libcoap PORT */
+/* The libcoap server for run.py and scale.py: libcoap PORT [IDLE_SESSIONS] */
 #include <coap3/coap.h>
 #include <arpa/inet.h>
 #include <stdio.h>
@@ -29,7 +29,7 @@ static void count(coap_resource_t *r, coap_session_t *s, const coap_pdu_t *reque
 }
 
 int main(int argc, char **argv) {
-  if (argc != 2) return 2;
+  if (argc != 2 && argc != 3) return 2;
   coap_startup();
   coap_address_t address;
   coap_address_init(&address);
@@ -38,6 +38,7 @@ int main(int argc, char **argv) {
   address.addr.sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
   coap_context_t *context = coap_new_context(NULL);
   if (!context || !coap_new_endpoint(context, &address, COAP_PROTO_UDP)) return 1;
+  if (argc == 3) coap_context_set_max_idle_sessions(context, (unsigned)atoi(argv[2]));
   coap_resource_t *r = coap_resource_init(coap_make_str_const("temperature"), 0);
   coap_register_request_handler(r, COAP_REQUEST_GET, temperature);
   coap_add_resource(context, r);

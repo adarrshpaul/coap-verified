@@ -598,3 +598,29 @@ test('an encrypted server forgets observations that ended', async (t) => {
   }
   assert.ok(open < 80, `${open}`);
 });
+
+test('a message to each observer does not search through all', async () => {
+  class Fake extends SealedApp {
+    async open(request) {
+      return { request, client: 'c1', seal: (r) => r, forget() {} };
+    }
+  }
+  const [all, hosts] = [[], []];
+  let [looks, sent] = [0, 0];
+  class Inside extends CoapApp {
+    attach(host) {
+      hosts.push(host);
+      return super.attach(host);
+    }
+  }
+  const app = new Fake(new Inside().get('/s', () => 's', { obs: true }));
+  app.attach({ observers: () => (looks++, all), send: () => void sent++ });
+  for (let port = 0; port < 50; port++) {
+    const raw = { method: 1, path: ['s'], query: [], options: [[6, bytes('')]], payload: bytes(''), token: Uint8Array.of(1) };
+    const from = { address: 'a', port };
+    await app.dispatch(raw, undefined, true, undefined, from);
+    all.push({ raw, from });
+  }
+  for (const to of hosts[0].observers()) hosts[0].send(to, new CoapResponse('new'));
+  assert.deepEqual([sent, looks], [50, 1]);
+});

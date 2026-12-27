@@ -26,9 +26,28 @@ Does a repeated POST run again? RFC 7252 section 4.5 says that it should not.
 | libcoap 4.3.5b | **runs again** | **runs again** | **runs again** |
 | go-coap 3.10.0 | no, same answer | no, same answer | no, but no answer |
 
+## With more clients
+
+Measured on 2026-12-27 on the same computer, 3 rounds, with [`scale.py`](../tests/servers/scale.py). Processor time for one
+request in µs: the median, then the smallest and the largest.
+
+| Server | 64 clients | 1,000 clients | 4,000 clients | 10,000 clients | 20,000 clients |
+|---|---|---|---|---|---|
+| coap-verified | 7.0 (7.0–7.1) | 7.4 (7.2–7.4) | 7.7 (7.5–7.8) | 11.0 (9.4–11.2) | 14.9 (14.7–15.7) |
+| libcoap 4.3.5b | 5.9 (5.8–6.3) | 16.2 (16.2–16.4) | 41.3 (41.0–41.5) | 87.9 (87.7–88.2) | 246.2 (238.1–254.3) |
+| libcoap 4.3.5b, 100 idle sessions | 5.9 (5.8–6.0) | 7.1 (7.0–7.3) | 7.3 (7.3–7.4) | 10.4 (10.2–10.5) | 15.4 (15.2–15.5) |
+| no CoAP, one fixed answer | 4.3 (4.3–4.4) | 5.0 (5.0–5.0) | 5.5 (5.2–5.5) | 9.0 (8.5–9.0) | 11.3 (11.2–11.5) |
+
+- **With its default settings, libcoap gets slower with each client.** It keeps a session for each one for 5 minutes, and looks
+  at all of them again and again. At 20,000 clients we answered 7 times as many requests.
+- **One line changes that:** `coap_context_set_max_idle_sessions(context, 100)`. Then libcoap is as fast as we are, or faster.
+- The last two columns are slower for each server, also without CoAP: that is the operating system.
+- In one of the 60 runs, 64 requests to libcoap were lost at the same moment. We did not look for the cause.
+- Only on a Mac. On Linux, libcoap waits for packets in a different way, so the numbers can be very different.
+
 ## What it means
 
-- **libcoap is the fastest and needs the least memory.** It also does less: it does not remember requests, so your program
+- **With few clients, libcoap is the fastest and needs the least memory.** It also does less: it does not remember requests, so your program
   must do that for commands that must not run two times.
 - **coap-verified** is slower than libcoap and faster than go-coap. By default it remembers 10,000 requests and then forgets the
   oldest. The row "remembers all" has a limit of 1,000,000: about 200 MiB for these 256,000 requests.
@@ -52,6 +71,6 @@ Does a repeated POST run again? RFC 7252 section 4.5 says that it should not.
 tests/servers/build.sh 5
 ```
 
-You also need Go, cmake and a C compiler. It takes about a minute and a half. Close other programs first. It does not run in CI,
+You also need Go, cmake and a C compiler. It takes about a minute and a half. Then `tests/servers/scale.py` measures more clients. Close other programs first. It does not run in CI,
 because the speed of a shared computer changes too much. The programs are in [`tests/servers`](../tests/servers) and
 [`examples/compare_server.rs`](../examples/compare_server.rs).

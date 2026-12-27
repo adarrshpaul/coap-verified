@@ -744,3 +744,36 @@ async def test_an_encrypted_server_forgets_observations_that_ended(use):
             now[0] += 1
             await app._dispatch((1, ["s"], [], [(6, b"")], b""), None, True, None, Sender("a", 1, i.to_bytes(2, "big")))
     assert open_[0] < 80
+
+
+@scenario
+async def test_a_message_to_each_observer_does_not_search_through_all(use):
+    from coap_verified import _sealed
+    from coap_verified._app import Observed, Sender
+
+    class Fake(_sealed.SealedApp):
+        async def _open(self, raw):
+            return _sealed.Opened(raw, "c1", lambda r: r, lambda: None), None
+
+    class Server:
+        looks, sent, all = 0, 0, []
+
+        def observers(self):
+            self.looks += 1
+            return self.all
+
+        def send(self, to, response):
+            self.sent += 1
+
+    inside, server = App(), Server()
+    inside.get("/s", obs=True)(lambda _: "s")
+    app = Fake(inside)
+    app._attach(server)
+    for port in range(50):
+        raw, sender = (1, ["s"], [], [(6, b"")], b""), Sender("a", port, b"t")
+        await app._dispatch(raw, None, True, None, sender)
+        server.all.append(Observed(raw, sender, None))
+    (inner,) = inside._hosts
+    for to in inner.observers():
+        inner.send(to, (69, [], b"new"))
+    assert (server.sent, server.looks) == (50, 1)
