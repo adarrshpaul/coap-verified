@@ -1,6 +1,6 @@
 # CoAP libraries side by side
 
-Which library has what, so that you can choose. Checked on 2026-12-25 in the documentation and the source code of each
+Which library has what, so that you can choose. Checked on 2026-12-28 in the documentation and the source code of each
 project. If a cell about your library is wrong, please open an issue.
 
 - **Yes**: the project says so, or its source has it.
@@ -17,6 +17,7 @@ For our own column, **Yes** also needs a test. We did not test the features of t
 | Version | 0.3 | 4.3.5b | 0.4.18 | 4.0.0-M6 | 3.10.0 | 0.29.0, 0.13.3 | 4.5.1 |
 | Language | Rust; TypeScript and Python packages | C | Python | Java | Go | Rust | C |
 | On GitHub since | **October 2026** | 2015 | 2014 | 2015 | 2018 | 2015, 2019 | |
+| License | MIT or Apache-2.0 | BSD-2-Clause | MIT | EPL-2.0 or EDL-1.0 | Apache-2.0 | MIT; MIT or Apache-2.0 | Apache-2.0 |
 | In a package registry | npm only, version 0.2 | Yes | Yes | Yes | Yes | Yes | part of the system |
 | **Transport** | | | | | | | |
 | Microcontrollers | Part ¹ | Yes | – | No | – | Part ² | Yes |
@@ -32,6 +33,8 @@ For our own column, **Yes** also needs a test. We did not test the features of t
 | **Security** | | | | | | | |
 | DTLS | 1.2 and 1.3 ¹² | Yes, 1.3 with wolfSSL | Part | 1.2 | 1.2 and 1.3 | Part | Yes |
 | DTLS Connection ID (9146) | Yes ¹³ | Yes | – | Yes | Yes | – | Yes |
+| DTLS return routability check (9853) | No ¹⁵ | – | – | Part ¹⁶ | Yes | – | – |
+| DTLS with raw public keys (7250) | No | Yes | No | Yes | – | – | – |
 | OSCORE (8613) | Yes ¹⁴ | Yes ⁴ | Part | Yes | Yes | – | Yes |
 | New OSCORE keys after a restart (B.2) | Yes | Yes ⁴ | – | Yes | – | – | – |
 | Group OSCORE (10021) | Part | Yes | Part ⁵ | – | – | – | – |
@@ -65,6 +68,8 @@ For our own column, **Yes** also needs a test. We did not test the features of t
 13. In the library and in the gateway. Both are tested with Mbed TLS. With DTLS 1.3, we tested only our client with our
     server, because the other programs in our tests do not have it.
 14. With seven algorithms, and `Proxy-Uri`. No independent review.
+15. Until a device proves its new address with an Echo option, our server sends it only small answers.
+16. In a separate branch that the project calls experimental.
 
 ## Which one to use
 
@@ -82,6 +87,6 @@ TypeScript and Python do not have all parts of the Rust library. TCP, Q-Block, E
 [libcoap](https://github.com/obgm/libcoap) (README, ChangeLog, source at `38f5613`),
 [aiocoap](https://aiocoap.readthedocs.io/en/latest/) (feature list, state of OSCORE and EDHOC, source at `8a9ff35`),
 [Californium](https://github.com/eclipse-californium/californium) (READMEs, source at `f3be8e9`),
-[go-coap](https://github.com/plgd-dev/go-coap) (README, release notes, source at `45f7cab`),
+[go-coap](https://github.com/plgd-dev/go-coap) (README, release notes, source at `5b5c94d`),
 [coap-rs](https://github.com/Covertness/coap-rs) and [coap-lite](https://github.com/martindisch/coap-lite) (READMEs, source),
 [Zephyr](https://docs.zephyrproject.org/latest/services/connectivity/networking/api/coap.html) (documentation, source).

@@ -146,7 +146,7 @@ impl Client {
             .load_private_key(&certificate.private_key)
             .expect("Failed to parse client private key");
         let auth = AuthMode::Certificate {
-            certificate: certificate.certificate,
+            certificate: certificate.certificate.clone(),
             private_key,
         };
         let mut engine = Engine::new(config, auth);
@@ -1598,7 +1598,7 @@ mod tests {
         let engine = Engine::new(
             config,
             AuthMode::Certificate {
-                certificate: cert.certificate,
+                certificate: cert.certificate.clone(),
                 private_key,
             },
         );

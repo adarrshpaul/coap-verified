@@ -10,7 +10,7 @@ cargo-fuzz = true
 [workspace]
 
 [dependencies]
-coap-verified = { path = "..", features = ["group"] }
+coap-verified = { path = "..", features = ["group", "dtls"] }
 libfuzzer-sys = "0.4"
 
 [build-dependencies]
@@ -129,6 +129,13 @@ bench = false
 [[bin]]
 name = "ace"
 path = "fuzz_targets/ace.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dtls"
+path = "fuzz_targets/dtls.rs"
 test = false
 doc = false
 bench = false

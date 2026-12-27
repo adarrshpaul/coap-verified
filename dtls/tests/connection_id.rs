@@ -318,7 +318,10 @@ fn a_refused_certificate_ends_the_handshake_on_both_sides() {
 
 #[test]
 fn a_client_without_a_certificate_sends_an_empty_list() {
-    let key = generate_self_signed_certificate().unwrap().private_key;
+    let key = generate_self_signed_certificate()
+        .unwrap()
+        .private_key
+        .clone();
     for kind in ["1.2", "1.3"] {
         let now = Instant::now();
         let (config, check) = checked(false, vec![]);
@@ -360,7 +363,7 @@ fn a_server_without_a_certificate_refuses_every_client() {
         let good = || generate_self_signed_certificate().unwrap();
         let none = DtlsCertificate {
             certificate: Vec::new(),
-            private_key: good().private_key,
+            private_key: good().private_key.clone(),
         };
         let make = if kind == "1.2" {
             Dtls::new_12

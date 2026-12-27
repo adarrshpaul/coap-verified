@@ -20,6 +20,7 @@
 //! Block1 inside OSCORE: see [`Context::accept_blocks`]. A device that cannot save
 //! uses [`renew`](crate::renew). No independent expert has reviewed this module.
 
+use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::string::ToString;
 use alloc::vec;
@@ -130,20 +131,22 @@ pub trait Cipher: Sized {
 /// The default: crates of the RustCrypto project.
 pub struct SoftwareAes(Software);
 
+/// Each cipher has its own box. In the unused bytes of an enum with ciphers of different sizes, the
+/// compiler can leave a copy of a key, and nothing erases it.
 enum Software {
-    Ccm(Aead128),
+    Ccm(Box<Aead128>),
     #[cfg(feature = "algorithms")]
-    Ccm256(Ccm<aes::Aes256, U8, U13>),
+    Ccm256(Box<Ccm<aes::Aes256, U8, U13>>),
     #[cfg(feature = "algorithms")]
-    Ccm128Long(Ccm<Aes128, U16, U13>),
+    Ccm128Long(Box<Ccm<Aes128, U16, U13>>),
     #[cfg(feature = "algorithms")]
-    Ccm256Long(Ccm<aes::Aes256, U16, U13>),
+    Ccm256Long(Box<Ccm<aes::Aes256, U16, U13>>),
     #[cfg(feature = "algorithms")]
-    Gcm128(aes_gcm::Aes128Gcm),
+    Gcm128(Box<aes_gcm::Aes128Gcm>),
     #[cfg(feature = "algorithms")]
-    Gcm256(aes_gcm::Aes256Gcm),
+    Gcm256(Box<aes_gcm::Aes256Gcm>),
     #[cfg(feature = "algorithms")]
-    ChaCha(chacha20poly1305::ChaCha20Poly1305),
+    ChaCha(Box<chacha20poly1305::ChaCha20Poly1305>),
 }
 
 /// Runs `$run` with the cipher `$c`.
@@ -170,26 +173,36 @@ macro_rules! each {
 impl SoftwareAes {
     /// AES-CCM-16-64-128.
     pub fn ccm(key: &[u8; 16]) -> Self {
-        Self(Software::Ccm(Aead128::new(key.into())))
+        Self(Software::Ccm(Box::new(Aead128::new(key.into()))))
     }
 }
 
 impl Cipher for SoftwareAes {
     fn new(algorithm: Algorithm, key: &[u8]) -> Option<Self> {
         Some(Self(match algorithm {
-            Algorithm::AesCcm16_64_128 => Software::Ccm(Aead128::new_from_slice(key).ok()?),
+            Algorithm::AesCcm16_64_128 => {
+                Software::Ccm(Box::new(Aead128::new_from_slice(key).ok()?))
+            }
             #[cfg(feature = "algorithms")]
-            Algorithm::AesCcm16_64_256 => Software::Ccm256(Ccm::new_from_slice(key).ok()?),
+            Algorithm::AesCcm16_64_256 => {
+                Software::Ccm256(Box::new(Ccm::new_from_slice(key).ok()?))
+            }
             #[cfg(feature = "algorithms")]
-            Algorithm::AesCcm16_128_128 => Software::Ccm128Long(Ccm::new_from_slice(key).ok()?),
+            Algorithm::AesCcm16_128_128 => {
+                Software::Ccm128Long(Box::new(Ccm::new_from_slice(key).ok()?))
+            }
             #[cfg(feature = "algorithms")]
-            Algorithm::AesCcm16_128_256 => Software::Ccm256Long(Ccm::new_from_slice(key).ok()?),
+            Algorithm::AesCcm16_128_256 => {
+                Software::Ccm256Long(Box::new(Ccm::new_from_slice(key).ok()?))
+            }
             #[cfg(feature = "algorithms")]
-            Algorithm::A128Gcm => Software::Gcm128(KeyInit::new_from_slice(key).ok()?),
+            Algorithm::A128Gcm => Software::Gcm128(Box::new(KeyInit::new_from_slice(key).ok()?)),
             #[cfg(feature = "algorithms")]
-            Algorithm::A256Gcm => Software::Gcm256(KeyInit::new_from_slice(key).ok()?),
+            Algorithm::A256Gcm => Software::Gcm256(Box::new(KeyInit::new_from_slice(key).ok()?)),
             #[cfg(feature = "algorithms")]
-            Algorithm::ChaCha20Poly1305 => Software::ChaCha(KeyInit::new_from_slice(key).ok()?),
+            Algorithm::ChaCha20Poly1305 => {
+                Software::ChaCha(Box::new(KeyInit::new_from_slice(key).ok()?))
+            }
             #[cfg(not(feature = "algorithms"))]
             _ => return None,
         }))

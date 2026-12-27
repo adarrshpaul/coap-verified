@@ -12,6 +12,8 @@ const app = new CoapApp({ token: TOKEN })
   .get('/temperature', () => '22.3 C', { rt: 'temperature' })
   .get('/large', () => new Uint8Array(5000).fill(255))
   .post('/echo', (r) => r.payload)
+  .post('/text', (r) => void r.text())
+  .post('/json', (r) => void r.json())
   .post('/broken', () => { throw new Error('expected in this test'); })
   .post('/bad-code', () => new CoapResponse(null, { code: '0.01' }))
   .delete('/temperature', () => undefined);
@@ -56,6 +58,24 @@ test('handler errors do not reach the client', async (t) => {
   assert.equal(log.mock.callCount(), 2);
 });
 
+test('a bad payload is the fault of the client', async (t) => {
+  const log = t.mock.method(console, 'error', () => {});
+  // The Python package has the same table.
+  for (const [path, payload, code] of [
+    ['text', Uint8Array.of(0xff), '4.00'],
+    ['text', text('é'), '2.04'],
+    ['json', Uint8Array.of(0xff), '4.00'],
+    ['json', text('{'), '4.00'],
+    ['json', text('NaN'), '4.00'],
+    ['json', text('[-Infinity]'), '4.00'],
+    ['json', text('['.repeat(200_000)), '4.00'],
+    ['json', Uint8Array.of(0xef, 0xbb, 0xbf, 0x7b, 0x7d), '2.04'],
+  ]) {
+    assert.equal((await ask('0.02', path, { payload })).code, code, path);
+  }
+  assert.equal(log.mock.callCount(), 0);
+});
+
 test('protocol rules come from the core', async () => {
   assert.equal((await ask('0.01', 'temperature', { options: [[99, text('')]] })).code, '4.02');
   assert.deepEqual(await app.handle(Uint8Array.of(0x40, 0, 1, 2)), Uint8Array.of(0x70, 0, 1, 2));
@@ -68,7 +88,7 @@ test('protocol rules come from the core', async () => {
 test('discovery', async () => {
   const r = await ask('0.01', '.well-known/core');
   const body = new TextDecoder().decode(r.payload);
-  assert.equal(body, '</temperature>;rt="temperature",</large>,</echo>,</broken>,</bad-code>');
+  assert.equal(body, '</temperature>;rt="temperature",</large>,</echo>,</text>,</json>,</broken>,</bad-code>');
 });
 
 /** Each platform must give the same answer and refuse the same callers. */

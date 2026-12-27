@@ -6,7 +6,7 @@
 |---|---|---|
 | Before a commit, about a minute | format, lint, all Rust tests with fewer random cases | your computer: `scripts/check.sh` |
 | Each pull request | everything above, with a short fuzz run | [GitHub](../.github/workflows/ci.yml) |
-| Each night | 16 fuzz targets for 25 minutes in each of 2 modes, 1.2 million random conversations, as many networks and 120,000 simulated clusters | [GitHub](../.github/workflows/nightly.yml) |
+| Each night | 17 fuzz targets for 25 minutes in each of 2 modes, 1.2 million random conversations, as many networks and 120,000 simulated clusters | [GitHub](../.github/workflows/nightly.yml) |
 | Each Sunday | mutation testing of all lines | [GitHub](../.github/workflows/mutation.yml) |
 
 `scripts/check.sh clean` deletes the build output.
@@ -44,7 +44,7 @@
 | Floods, limits, bad uploads, expiry | [`network_scenarios`](../tests/network_scenarios.rs), [`server_rules`](../tests/server_rules.rs) |
 | The independent aiocoap client against seven server setups | [`tests/interop`](../tests/interop) |
 | The independent libcoap client with DTLS: wrong keys, false certificates, removed devices, loss, floods, shutdown | [`secure.py`](../tests/interop/secure.py) |
-| DTLS attacks: false addresses, replay, damaged records, handshake floods | gateway: [`dtls.rs`](../gateway/src/dtls.rs), library: [`dtls`](../tests/dtls.rs) |
+| DTLS attacks: false addresses, replay, damaged records, handshake floods | gateway: [`dtls.rs`](../gateway/src/dtls.rs), library: [`dtls`](../tests/dtls.rs), and with random attacks [`dtls`](../fuzz/fuzz_targets/dtls.rs) |
 | DTLS of the library with libcoap, as client and as server, in three languages | [`dtls.py`](../tests/interop/dtls.py) |
 | Certificates: DTLS 1.2 and 1.3 with OpenSSL and libcoap, false servers and false devices, in three languages | [`dtls_certificates.py`](../tests/interop/dtls_certificates.py), [`dtls_certificates`](../tests/dtls_certificates.rs) |
 | DTLS in TypeScript and Python: refused settings, a new address, removed devices, restarts | [`dtls.test.mjs`](../bindings/typescript/test/dtls.test.mjs), [`test_dtls.py`](../bindings/python/tests/test_dtls.py) |

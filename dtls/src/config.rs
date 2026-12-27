@@ -1,6 +1,6 @@
 use std::fmt;
 use std::panic::{RefUnwindSafe, UnwindSafe};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use crate::crypto::{CryptoProvider, SupportedDtls12CipherSuite};
@@ -660,6 +660,7 @@ impl ConfigBuilder {
             }
         }
 
+        let is_custom = self.crypto_provider.is_some();
         let crypto_provider = self
             .crypto_provider
             .or_else(CryptoProvider::resolve_default);
@@ -670,8 +671,14 @@ impl ConfigBuilder {
              or enable the 'aws-lc-rs' or 'rust-crypto' feature.",
         );
 
-        // Always validate the crypto provider
-        crypto_provider.validate()?;
+        // The built-in provider is always the same, and the test takes longer than many handshakes.
+        static BUILT_IN_IS_VALID: OnceLock<()> = OnceLock::new();
+        if is_custom || CryptoProvider::get_default().is_some() {
+            crypto_provider.validate()?;
+        } else if BUILT_IN_IS_VALID.get().is_none() {
+            crypto_provider.validate()?;
+            let _ = BUILT_IN_IS_VALID.set(());
+        }
 
         // Validate MTU: must be large enough for DTLS record + handshake headers
         if self.mtu < 64 {
@@ -854,6 +861,25 @@ impl fmt::Debug for ConfigBuilder {
 #[cfg(all(test, any(feature = "aws-lc-rs", feature = "rust-crypto")))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_built_in_provider_is_tested_one_time() {
+        let time = |custom: bool| {
+            let start = std::time::Instant::now();
+            for _ in 0..20 {
+                let builder = Config::builder();
+                let builder = match CryptoProvider::resolve_default() {
+                    Some(provider) if custom => builder.with_crypto_provider(provider),
+                    _ => builder,
+                };
+                builder.build().unwrap();
+            }
+            start.elapsed()
+        };
+        time(false);
+        let (built_in, custom) = (time(false), time(true));
+        assert!(built_in * 5 < custom, "{built_in:?}, custom: {custom:?}");
+    }
 
     #[test]
     fn duplicate_srtp_profile_lists_are_rejected() {

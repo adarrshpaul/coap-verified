@@ -118,7 +118,7 @@ pub fn hkdf_expand(
 
     out.clear();
     for i in 1..=n {
-        let mut input = Vec::with_capacity(t_prev_len + info.len() + 1);
+        let mut input = zeroize::Zeroizing::new(Vec::with_capacity(t_prev_len + info.len() + 1));
         input.extend_from_slice(&t_prev[..t_prev_len]);
         input.extend_from_slice(info);
         input.push(i as u8);
