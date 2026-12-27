@@ -689,3 +689,40 @@ fn a_payload_without_a_meaning_is_ignored_inside_oscore() {
         assert_eq!(answer.payload.is_empty(), none, "{code}");
     }
 }
+
+/// A client that asks for the next block of an answer must not start the command again.
+#[test]
+fn an_answer_to_a_command_is_one_message() {
+    for (method, whole) in [
+        (Code::GET, false),
+        (Code::FETCH, false),
+        (Code::POST, true),
+        (Code::PUT, true),
+        (Code::DELETE, true),
+    ] {
+        for uploads in [false, true] {
+            let (mut device, mut server) = (client(), server());
+            if uploads {
+                server.accept_blocks();
+            }
+            let ask = |mid, block: &[u8]| {
+                Message::new(Type::Confirmable, method, mid)
+                    .option(N::URI_PATH, b"a")
+                    .option(N::BLOCK2, block)
+            };
+            let (m, mut mine) = device.protect_request(&ask(1, &[5])).unwrap();
+            let (_, mut binding) = server.open(&sent(&m), &Policy::default()).unwrap();
+            let reply = server.seal(&mut binding, &Response::content(0, &[7; 3000]));
+            let m = device
+                .unprotect_response(&mut mine, &received(&reply))
+                .unwrap();
+            let size = if whole { 3000 } else { 512 };
+            assert_eq!(m.payload.len(), size, "{method:?}");
+            assert_eq!(values(&m.options, N::BLOCK2).is_empty(), whole);
+
+            let (m, _) = device.protect_request(&ask(2, &[1 << 4 | 5])).unwrap();
+            let next = server.open(&sent(&m), &Policy::default());
+            assert_eq!(next.is_err(), whole, "{method:?}");
+        }
+    }
+}

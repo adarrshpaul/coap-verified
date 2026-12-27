@@ -109,6 +109,29 @@ test('SecureApp and a client that keeps its numbers', async (t) => {
   assert.equal((await plain.get('/who')).code, '4.01');
 });
 
+test('a command with a large answer runs one time, also with encryption', async (t) => {
+  const use = closer(t);
+  let runs = 0;
+  const app = new CoapApp().post('/report', (r) => (runs++, LARGE.slice(0, Number(r.text()))));
+  const keys = () => ({ name: 'client-1', masterSecret: secret() });
+  let number = 0;
+  const store = { load: () => number, save: (n) => void (number = n) };
+  const apps = [
+    [new SecureApp(app, { keys, store: memoryStore() }), store],
+    [new RenewApp(app, { keys }), 'renew'],
+  ];
+  for (const [secure, numbers] of apps) {
+    const server = use(await serveUdp(secure, { port: 0 }));
+    const client = use(await connect(`coap://127.0.0.1:${server.port}`, { keys: { masterSecret: secret(), clientId: bytes('c1'), numbers } }));
+    for (const size of [512, 513, LARGE.length]) {
+      runs = 0;
+      const r = await client.post('/report', `${size}`);
+      assert.deepEqual([r.code, runs], ['2.04', 1]);
+      assert.deepEqual(r.payload, LARGE.slice(0, size));
+    }
+  }
+});
+
 test('each algorithm works, and both sides must have the same one', async (t) => {
   const use = closer(t);
   const { app } = lamp();

@@ -11,6 +11,9 @@
 - `Endpoint::end_peer`: ends the observations of a peer that is gone.
 
 ### Fixed
+- An encrypted command (OSCORE) with an answer above 512 bytes ran again for each block that a client asked for, and our own
+  clients reported an error after it ran. Now the answer is one message, and the outer server makes the blocks. `SecureApp`
+  keeps answers up to 600 bytes: a later copy of a command with a larger one gets 5.03.
 - The feature `dtls` stopped the program if it ran in the first second after the clock started, for example in Node.
 - `senml` in JSON changed integers outside the range of `i64` to floating-point numbers, in fields that RFC 8428 does not
   define. Now it keeps all integers that CBOR can write.

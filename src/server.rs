@@ -83,6 +83,10 @@ pub struct ReplyContext {
     pub(crate) block2: Option<BlockValue>,
     /// The request went to many servers.
     pub(crate) multicast: bool,
+    /// The method can change something, so nobody can ask again for the next block of an encrypted
+    /// response. It is one message, and the outer server makes the blocks.
+    #[cfg(feature = "oscore")]
+    pub(crate) whole: bool,
 }
 
 /// A valid request.
@@ -242,6 +246,8 @@ impl ReplyContext {
             block1: None,
             block2: None,
             multicast: false,
+            #[cfg(feature = "oscore")]
+            whole: false,
         }
     }
 

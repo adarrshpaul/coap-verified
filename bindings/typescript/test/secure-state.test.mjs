@@ -298,3 +298,20 @@ test('a large answer goes out in blocks that fit', async () => {
   }
   assert.deepEqual(new Uint8Array(Buffer.concat(parts)), all);
 });
+
+test('a large answer to a command does not fill the store, and the command runs one time', async () => {
+  let runs = 0;
+  let largest = 0;
+  const inner = memoryStore();
+  const store = { ...inner, save: (k, data, v) => ((largest = Math.max(largest, data.length)), inner.save(k, data, v)) };
+  const app = new SecureApp(new CoapApp().post('/log', () => (runs++, body(50_000))), { keys, store });
+  const door = device();
+  const ask = (r) => app.answer({ kind: 'request', method: 2, path: [], query: [], ...decode(r.bytes) });
+  const r = door.make('log', { code: '0.02' });
+  assert.ok((await ask(r)).payload.length > 50_000);
+  assert.equal((await ask(r)).code, 0xa3);
+  const next = door.make('log', { code: '0.02', options: [[BLOCK2, Uint8Array.of((1 << 4) | 5)]] });
+  assert.equal(door.read(next, await app.handle(next.bytes)).code, '4.02');
+  assert.equal(runs, 1);
+  assert.ok(largest < 20_000, `${largest}`);
+});

@@ -834,12 +834,16 @@ pub(crate) fn join_request(
             .filter(|(n, _)| !is_outer(*n) && (*n != N::OBSERVE || outer_observe)),
     );
     options.sort_by_key(|(n, _)| *n);
-    check_request(method, options, &payload, request.context.inner(), policy).and_then(|r| {
-        if uploads {
-            Ok(r)
-        } else {
-            without_state(r)
+    check_request(method, options, &payload, request.context.inner(), policy).and_then(|mut r| {
+        let next = r.context.block2.is_some_and(|b| b.num() > 0);
+        r.context.whole = !matches!(method, Code::GET | Code::FETCH);
+        if !uploads || r.context.whole && next {
+            r = without_state(r)?;
         }
+        if r.context.whole {
+            r.context.block2 = None;
+        }
+        Ok(r)
     })
 }
 
@@ -885,7 +889,7 @@ pub(crate) fn split_response(
 ) -> Result<(Vec<u8>, bool), OscoreError> {
     let policy = Policy {
         recognize: Vec::new(),
-        block_szx: Some(INNER_SZX),
+        block_szx: reply.is_none_or(|c| !c.whole).then_some(INNER_SZX),
         ..Policy::default()
     };
     let mut inner = match reply {

@@ -124,12 +124,19 @@ type Step =
   | { kind: 'last'; body: Uint8Array };
 
 const KEEP = 4;
+/** Bytes. Larger answers would make the record too large for some stores. */
+const MAX_KEPT = 600;
 const MAX_BLOCKS = 128;
 const MAX_OBSERVERS = 8;
 
 const hex = (b: Uint8Array) => Array.from(b, (x) => x.toString(16).padStart(2, '0')).join('');
 const bytes = (s: string) => Uint8Array.from(s.match(/../g) ?? [], (x) => parseInt(x, 16));
 const text = (code: number) => `${code >> 5}.${String(code & 31).padStart(2, '0')}`;
+const refuse = (code: number, message: string): PlainResponse => ({
+  code,
+  options: [[14, new Uint8Array()]],
+  payload: new TextEncoder().encode(message),
+});
 const sleep = (ms: number) => new Promise((done) => setTimeout(done, ms));
 const plain = (r: PlainResponse) => new CoapResponse(r.payload, { code: text(r.code), options: r.options });
 
@@ -182,11 +189,6 @@ export class SecureApp extends CoapApp {
    * connection ID. The device can observe only if there is a `target` and the option `push`.
    */
   async answer(raw: RawRequest, target?: string): Promise<PlainResponse> {
-    const refuse = (code: number, message: string): PlainResponse => ({
-      code,
-      options: [[14, new Uint8Array()]],
-      payload: new TextEncoder().encode(message),
-    });
     const sender = senderOf(raw);
     if (!sender) return refuse(0x81, 'use OSCORE');
     const device = await this.#options.keys(sender.kid, sender.kidContext);
@@ -434,13 +436,16 @@ export class SecureApp extends CoapApp {
     return false;
   }
 
-  /** Keeps the answer for a repeated request. The answer also goes out if this fails. */
+  /**
+   * Keeps the answer for a repeated request. The answer also goes out if this fails. A repetition of
+   * a request with a large answer gets 5.03, and does not run again.
+   */
   async #keep(key: string, id: string, answer: PlainResponse, notObserved?: string): Promise<PlainResponse> {
     try {
       await change(this.#options.store, key, (record) => {
         const entry = record?.requests.find((r) => r.id === id);
         if (!record || !entry) return undefined;
-        entry.answer = packed(answer);
+        entry.answer = packed(answer.payload.length > MAX_KEPT ? refuse(0xa3, 'the result is too large to repeat') : answer);
         if (notObserved !== undefined) {
           record.observers = record.observers?.filter((o) => o.target !== notObserved) ?? [];
         }

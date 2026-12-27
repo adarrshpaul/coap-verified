@@ -26,6 +26,8 @@ log = logging.getLogger("coap_verified")
 Record = Dict[str, Any]
 OSCORE, OBSERVE, BLOCK1, SIZE1 = 9, 6, 27, 60
 KEEP = 4
+# Bytes. Larger answers would make the record too large for some stores.
+MAX_KEPT = 600
 MAX_BLOCKS = 128
 MAX_OBSERVERS = 8
 
@@ -401,13 +403,17 @@ class SecureApp(App):
     async def _keep(
         self, key: str, id: str, answer: RawResponse, not_observed: Optional[str] = None
     ) -> RawResponse:
-        """Keeps the answer for a repeated request. The answer also goes out if this fails."""
+        """Keeps the answer for a repeated request. The answer also goes out if this fails.
+
+        A repetition of a request with a large answer gets 5.03, and does not run again.
+        """
 
         def edit(record: Optional[Record]) -> Optional[Record]:
             entry = next((r for r in record["requests"] if r["id"] == id), None) if record else None
             if not record or not entry:
                 return None
-            entry["answer"] = _pack(answer)
+            large = len(answer[2]) > MAX_KEPT
+            entry["answer"] = _pack(_refusal(0xA3, "the result is too large to repeat") if large else answer)
             if not_observed is not None:
                 record["observers"] = [o for o in record.get("observers", []) if o["target"] != not_observed]
             return record

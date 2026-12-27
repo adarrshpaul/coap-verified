@@ -173,6 +173,20 @@ async def test_secure_app_and_a_client_that_keeps_its_numbers(use):
 
 
 @scenario
+async def test_a_command_with_a_large_answer_runs_one_time(use):
+    runs, app, body = [], App(), bytes(i & 255 for i in range(5000))
+    app.post("/report")(lambda r: (runs.append(1), body[: int(r.text())])[1])
+    find = lambda kid, context=None: DeviceKeys("client-1", SECRET)
+    for secure, numbers in (SecureApp(app, keys=find, store=MemoryStore()), Numbers()), (RenewApp(app, keys=find), "renew"):
+        server = use(await secure.serve_udp(port=0))
+        client = use(await connect(f"coap://127.0.0.1:{server.port}", keys=ClientKeys(SECRET, b"c1", numbers)))
+        for size in (512, 513, 5000):
+            runs.clear()
+            r = await client.post("/report", str(size))
+            assert (r.code, r.payload, len(runs)) == ("2.04", body[:size], 1)
+
+
+@scenario
 async def test_each_algorithm_and_both_sides_must_have_the_same_one(use):
     app, device = Lamp().app, [None]
     find = lambda kid, context=None: device[0] if kid == b"\1" else None
