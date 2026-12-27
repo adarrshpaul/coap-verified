@@ -10,6 +10,16 @@
 - CoAP over TLS: an example with rustls, tested with aiocoap and libcoap.
 - `Endpoint::end_peer`: ends the observations of a peer that is gone.
 
+### Security
+- **A missing secret is an error.** `token: undefined` in TypeScript and `token=None` in Python opened the function to everyone,
+  for example without the variable `COAP_TOKEN`. Leave the option out if you want no token.
+- **`revoke` of a device without keys is an error.** It did nothing and said nothing, so a device whose keys you deleted
+  first could go on while a server had them in memory. Revoke first, then delete the keys.
+- Gateway: one device or IP address gets a quarter of `COAP_MAX_IN_FLIGHT`. Before, one with slow requests could take all.
+- `Endpoint`: if the store for large answers is full, the oldest one goes. Before, new clients got 4.08 after their command ran.
+- `RenewApp` and `TokenApp` with `serveUdp` or `serve_udp`: each observation that ended stayed in memory until the end of the
+  program.
+
 ### Fixed
 - An encrypted command (OSCORE) with an answer above 512 bytes ran again for each block that a client asked for, and our own
   clients reported an error after it ran. Now servers keep the last 8 large answers, and give the other blocks from there.

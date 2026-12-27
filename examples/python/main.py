@@ -14,7 +14,8 @@ import time
 
 from coap_verified import App
 
-app = App(token=os.environ.get("COAP_TOKEN"))
+# As a UDP server, it has no HTTP callers.
+app = App() if __name__ == "__main__" else App(token=os.environ["COAP_TOKEN"])
 
 
 @app.get("/temperature", rt="temperature")

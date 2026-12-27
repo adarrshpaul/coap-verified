@@ -397,6 +397,14 @@ async def test_an_observation_goes_on_after_the_server_starts_again(use):
     await values.aclose()
 
 
+def test_a_missing_secret_does_not_open_the_function():
+    for token in (None, ""):
+        with pytest.raises(ValueError):
+            App(token=token)
+    with pytest.raises(LookupError):
+        asyncio.run(SecureApp(App(), keys=lambda *_: None, store=MemoryStore()).revoke(b"x"))
+
+
 def test_bad_json_is_a_fault_of_the_client_and_each_link_attribute_comes_one_time():
     app = App()
     app.post("/a", rt="x", title="A")(lambda r: r.json())
@@ -702,3 +710,37 @@ def test_a_directory_in_a_function_says_that_it_cannot_work():
     reply = asyncio.run(ResourceDirectory().handle(encode(0, 1, 1, b"", [(11, b"rd-lookup"), (11, b"ep")], b"")))
     assert decode(reply)[1] == 0xA1
     assert Response._of((0xA1, [], b"")).code == "5.01"
+
+
+@scenario
+async def test_an_encrypted_server_forgets_observations_that_ended(use):
+    from types import SimpleNamespace
+
+    from coap_verified import _sealed
+    from coap_verified._app import Sender
+
+    now, open_ = [0.0], [0]
+
+    class Fake(_sealed.SealedApp):
+        async def _open(self, raw):
+            open_[0] += 1
+
+            def forget():
+                open_[0] -= 1
+
+            return _sealed.Opened(raw, "c1", lambda r: r, forget), None
+
+    inside = App()
+    inside.get("/s", obs=True)(lambda _: "s")
+    app = Fake(inside)
+    # The server ended each observation at once, and nobody calls notify.
+    class Server:
+        def observers(self):
+            return []
+
+    app._attach(Server())
+    with patch.object(_sealed, "time", SimpleNamespace(monotonic=lambda: now[0])):
+        for i in range(1000):
+            now[0] += 1
+            await app._dispatch((1, ["s"], [], [(6, b"")], b""), None, True, None, Sender("a", 1, i.to_bytes(2, "big")))
+    assert open_[0] < 80

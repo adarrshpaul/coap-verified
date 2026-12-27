@@ -76,6 +76,11 @@ test('UDP does not amplify', async () => {
   }
 });
 
+test('a missing secret does not open the function', () => {
+  for (const token of [undefined, null, '']) assert.throws(() => new CoapApp({ token }), /token is empty/);
+  new CoapApp({});
+});
+
 test('a body above the limit is not read to its end', async () => {
   let given = 0;
   const body = new ReadableStream({ pull: (c) => (given++ < 100 ? c.enqueue(new Uint8Array(1024 * 1024)) : c.close()) });

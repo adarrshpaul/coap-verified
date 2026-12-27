@@ -128,6 +128,44 @@ async fn resolve(names: Vec<String>, addresses: Arc<Mutex<Addresses>>) {
     }
 }
 
+/// Counts the requests that wait for an answer. One source can have a quarter of the places, so a
+/// device with slow requests cannot stop the others. A source is a device name, or an IP address.
+struct InFlight {
+    max: u64,
+    all: u64,
+    sources: HashMap<String, u64>,
+}
+
+impl InFlight {
+    fn new(max: u64) -> Self {
+        Self {
+            max,
+            all: 0,
+            sources: HashMap::new(),
+        }
+    }
+
+    fn start(&mut self, source: &str) -> bool {
+        let own = self.sources.get(source).copied().unwrap_or(0);
+        if self.all >= self.max || own >= (self.max / 4).max(1) {
+            return false;
+        }
+        self.all += 1;
+        self.sources.insert(source.into(), own + 1);
+        true
+    }
+
+    fn end(&mut self, source: &str) {
+        self.all -= 1;
+        if let Some(own) = self.sources.get_mut(source) {
+            *own -= 1;
+            if *own == 0 {
+                self.sources.remove(source);
+            }
+        }
+    }
+}
+
 struct Gateway {
     plain: Option<UdpSocket>,
     secure: Option<UdpSocket>,
@@ -137,9 +175,8 @@ struct Gateway {
     limit: RateLimit,
     targets: Arc<Targets>,
     metrics: Arc<Metrics>,
-    done: mpsc::UnboundedSender<(ExchangeId, Response, Duration)>,
-    max_in_flight: u64,
-    in_flight: u64,
+    done: mpsc::UnboundedSender<(ExchangeId, Response, Duration, String)>,
+    in_flight: InFlight,
     draining: bool,
 }
 
@@ -378,21 +415,26 @@ impl Gateway {
         match event {
             Event::None => {}
             Event::Send(reply) => self.send(peer, &reply).await,
-            Event::Request(id, _) if self.draining || self.in_flight >= self.max_in_flight => {
-                self.metrics.overloaded.fetch_add(1, Relaxed);
-                self.complete(id, &target::busy()).await;
-            }
             Event::Request(id, request) => {
-                self.in_flight += 1;
                 let identity = match (peer, &self.dtls) {
                     (Peer::Secure(session), Some(d)) => d.identity(session).map(String::from),
                     _ => None,
                 };
+                let source = match (peer, &identity) {
+                    (_, Some(name)) => format!("device {name}"),
+                    (Peer::Plain(from), None) => from.peer.ip().to_string(),
+                    (Peer::Secure(session), None) => format!("{session:?}"),
+                };
+                if self.draining || !self.in_flight.start(&source) {
+                    self.metrics.overloaded.fetch_add(1, Relaxed);
+                    self.complete(id, &target::busy()).await;
+                    return;
+                }
                 let (targets, done) = (self.targets.clone(), self.done.clone());
                 tokio::spawn(async move {
                     let start = Instant::now();
                     let response = targets.call(&request, identity.as_deref()).await;
-                    let _ = done.send((id, response, start.elapsed()));
+                    let _ = done.send((id, response, start.elapsed(), source));
                 });
             }
         }
@@ -430,7 +472,7 @@ impl Gateway {
     fn publish(&self) {
         let m = &self.metrics;
         m.beat();
-        m.in_flight.store(self.in_flight, Relaxed);
+        m.in_flight.store(self.in_flight.all, Relaxed);
         m.exchanges.store(self.endpoint.len() as u64, Relaxed);
         let sessions = self.dtls.as_ref().map_or(0, Dtls::len);
         m.sessions.store(sessions as u64, Relaxed);
@@ -550,8 +592,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         targets: Arc::new(targets),
         metrics: metrics.clone(),
         done,
-        max_in_flight: settings.max_in_flight as u64,
-        in_flight: 0,
+        in_flight: InFlight::new(settings.max_in_flight as u64),
         draining: false,
     };
     metrics.ready.store(true, Relaxed);
@@ -591,8 +632,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
             }
-            Some((id, response, latency)) = results.recv() => {
-                gateway.in_flight -= 1;
+            Some((id, response, latency, source)) = results.recv() => {
+                gateway.in_flight.end(&source);
                 metrics.response(response.code.class, latency);
                 gateway.complete(id, &response).await;
             }
@@ -631,7 +672,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             r = &mut stop, if stop_at.is_none() => {
                 r?;
-                println!("stopping: {} requests in progress", gateway.in_flight);
+                println!("stopping: {} requests in progress", gateway.in_flight.all);
                 metrics.ready.store(false, Relaxed);
                 gateway.draining = true;
                 stop_at = Some(Instant::now() + settings.drain);
@@ -639,7 +680,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         gateway.timers().await;
         gateway.publish();
-        if gateway.in_flight > 0 {
+        if gateway.in_flight.all > 0 {
             last_busy = Instant::now();
         }
         let linger = |g: &Gateway| {
@@ -649,7 +690,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 LINGER
             }
         };
-        let idle = gateway.in_flight == 0;
+        let idle = gateway.in_flight.all == 0;
         if stop_at.is_some_and(|at| {
             idle && last_busy.elapsed() >= linger(&gateway) || Instant::now() >= at
         }) {
@@ -668,6 +709,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_source_cannot_take_all_places() {
+        let mut f = InFlight::new(8);
+        assert_eq!((0..5).filter(|_| f.start("a")).count(), 2);
+        assert!(f.start("b"), "others go on");
+        f.end("a");
+        assert!(f.start("a") && !f.start("a"));
+        for source in ["b", "c", "c", "d", "d"] {
+            assert!(f.start(source));
+        }
+        assert!(!f.start("e"), "8 in all");
+        for source in ["a", "a", "b", "b", "c", "c", "d", "d"] {
+            f.end(source);
+        }
+        assert!(f.all == 0 && f.sources.is_empty());
+    }
 
     #[test]
     fn rate_limit() {

@@ -10,6 +10,7 @@ import * as dns from '../dist/dns.js';
 import { CoapApp, CoapResponse, SecureApp, memoryStore } from '../dist/index.js';
 import { serveProxy } from '../dist/proxy.js';
 import { RenewApp } from '../dist/renew.js';
+import { SealedApp } from '../dist/sealed.js';
 import { serveUdp } from '../dist/udp.js';
 
 const LARGE = Uint8Array.from({ length: 20_000 }, (_, i) => (i * 7) % 251);
@@ -576,4 +577,24 @@ test('an error of the network does not stop the client', async (t) => {
   await sleep(300);
   use(await serveUdp(lamp().app, { port }));
   assert.equal((await answer).code, '2.05', 'the repetition arrives');
+});
+
+test('an encrypted server forgets observations that ended', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'] });
+  let open = 0;
+  class Fake extends SealedApp {
+    async open(request) {
+      open++;
+      return { request, client: 'c1', seal: (r) => r, forget: () => void open-- };
+    }
+  }
+  const app = new Fake(new CoapApp().get('/s', () => 's', { obs: true }));
+  // The server ended each observation at once, and nobody calls notify.
+  app.attach({ observers: () => [], send() {} });
+  for (let i = 0; i < 1000; i++) {
+    t.mock.timers.tick(1000);
+    const raw = { method: 1, path: ['s'], query: [], options: [[6, bytes('')]], payload: bytes(''), token: Uint8Array.of(i >> 8, i) };
+    await app.dispatch(raw, undefined, true, undefined, { address: 'a', port: 1 });
+  }
+  assert.ok(open < 80, `${open}`);
 });
