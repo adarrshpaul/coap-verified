@@ -45,6 +45,8 @@
   an upload looked like a success. All three are `Failed` now.
 - `Connection`: the last block of a body can be larger than the block size, as over UDP. The last block of an upload never
   gets an older answer.
+- `RenewApp` and `TokenApp` around an app that sends its own updates, for example a `ResourceDirectory`: with 2,000 observers,
+  one change stopped the server for about a second. The time grew with the square of their number.
 - OSCORE: nobody can observe a command, and the answer to a request that did not ask to observe is never a notification.
 - `Client`: a message that nobody asked for could make it refuse a real answer with the same message ID for 4 minutes.
 - The feature `dtls` stopped the program if it ran in the first second after the clock started, for example in Node.

@@ -36,6 +36,7 @@
 | A simple server as the reference, random networks with small limits, simulated months with crashes | [`model`](../tests/model.rs), [`scenarios`](../tests/scenarios.rs), [`simulation`](../tests/simulation.rs) |
 | Both of our servers send the same bytes in random conversations | [`fixed`](../tests/fixed.rs) |
 | Each server (UDP, without a heap, TCP, WebSocket, one datagram, Q-Block, encrypted) does the same for each method with each pair of options and blocks. The test lists the permitted differences. A new server belongs there | [`servers_agree`](../tests/servers_agree.rs) |
+| Two requests that mean the same get the same bytes: one also has options that the server must ignore | [`twins`](../tests/twins.rs) |
 | Each client (UDP, TCP, Q-Block) does the same for each kind of answer with each pair of options | [`clients_agree`](../tests/clients_agree.rs) |
 | Clock jumps, largest block numbers, wrong UTF-8 | [`pockets`](../tests/pockets.rs) |
 | CoAP over TCP: streams cut at any byte, bodies up to 40 kB in both directions, peers that never read | [`connection`](../tests/connection.rs) |
