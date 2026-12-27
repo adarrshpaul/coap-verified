@@ -30,8 +30,8 @@ class _Watch:
     opened: Opened
     sender: Sender
     since: float
-    seen: bool = False
-    """The server has this observation. Before that, it can only be new."""
+    outside: Optional[Observed] = None
+    """What the server calls this observation. Before it has one, the observation can only be new."""
 
     def observed(self) -> Observed:
         return Observed(self.opened.request, self.sender, self.opened.client)
@@ -50,10 +50,10 @@ class _Inner:
         return [watch.observed() for _, watch in self._outer._open_watches(self._host)]
 
     def send(self, to: Observed, response: RawResponse) -> None:
-        for outside, watch in self._outer._open_watches(self._host):
-            if watch.opened.request is to.raw:
-                self._host.send(outside, watch.seal(response))
-                return
+        # No search through all: that takes the square of the time for a message to each observer.
+        watch = self._outer._watches.get(to.sender)
+        if watch and watch.outside and watch.opened.request is to.raw:
+            self._host.send(watch.outside, watch.seal(response))
 
 
 class SealedApp(App):
@@ -134,13 +134,13 @@ class SealedApp(App):
             there.add(to.sender)
             watch = self._watches.get(to.sender)
             if watch:
-                watch.seen = True
+                watch.outside = to
                 open_.append((to, watch))
         # With two servers for one app, only the last look at both can say that one is gone.
         if len(self._hosts) > 1:
             there.update(to.sender for h in self._hosts for to in h.observers())
         for sender, watch in list(self._watches.items()):
-            if sender not in there and (watch.seen or time.monotonic() - watch.since > 10):
+            if sender not in there and (watch.outside or time.monotonic() - watch.since > 10):
                 del self._watches[sender]
                 watch.opened.forget()
         return open_
