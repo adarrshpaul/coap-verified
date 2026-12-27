@@ -45,6 +45,11 @@ fn audit(e: &Endpoint<u8>) {
     for (place, id) in &e.finished {
         assert_eq!(e.exchanges[id].place, Some(*place));
     }
+    let false_ones = |x: &&Exchange<u8>| x.unverified && matches!(x.state, State::Done { .. });
+    assert_eq!(
+        e.finished_unverified.len(),
+        all().filter(false_ones).count()
+    );
     let mut finished = 0;
     for (peer, (places, bytes)) in &e.finished_of {
         let real = sum(&mut all().filter(done).filter(|x| x.peer == *peer));

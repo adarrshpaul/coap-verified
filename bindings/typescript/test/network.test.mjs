@@ -747,3 +747,26 @@ test('an observation that is replaced while its handler runs sends nothing with 
   go();
   assert.equal(await late, undefined);
 });
+
+test('a store that fails gives an answer, and the device can go on after that', async (t) => {
+  const use = closer(t);
+  t.mock.method(console, 'error', () => {});
+  const store = memoryStore();
+  let down = false;
+  const load = async (key) => {
+    if (down) throw new Error('no store');
+    return store.load(key);
+  };
+  const keys = () => ({ name: 'c1', masterSecret: secret() });
+  const app = new SecureApp(new CoapApp().get('/t', () => 'x'), { keys, store: { ...store, load } });
+  const server = use(await serveUdp(app, { port: 0, verifyAddresses: false }));
+  let n = 0;
+  const numbers = { load: () => n, save: (v) => void (n = v) };
+  const client = use(await connect(`coap://127.0.0.1:${server.port}`, { keys: { masterSecret: secret(), clientId: bytes('c1'), numbers } }));
+  await client.get('/t');
+  down = true;
+  // More than one device can have open at the same time.
+  for (let i = 0; i < 80; i++) await assert.rejects(client.get('/t'), /unprotected \(5\.00\)/);
+  down = false;
+  assert.equal((await client.get('/t')).text(), 'x');
+});

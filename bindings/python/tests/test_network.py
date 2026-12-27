@@ -926,3 +926,28 @@ async def test_an_observation_that_is_replaced_while_its_handler_runs_sends_noth
     await app._dispatch(raw, None, True, None, sender)
     go.set()
     assert await late is None
+
+
+@scenario
+async def test_a_store_that_fails_gives_an_answer_and_the_device_can_go_on_after_that(use):
+    down = []
+
+    class Store(MemoryStore):
+        def load(self, key):
+            if down:
+                raise RuntimeError("no store")
+            return super().load(key)
+
+    app = App()
+    app.get("/t")(lambda _: "x")
+    served = SecureApp(app, keys=lambda *_: DeviceKeys("c1", SECRET), store=Store())
+    server = use(await served.serve_udp(port=0, verify_addresses=False))
+    client = use(await connect(f"coap://127.0.0.1:{server.port}", keys=ClientKeys(SECRET, b"c1", Numbers())))
+    await client.get("/t")
+    down.append(1)
+    # More than one device can have open at the same time.
+    for _ in range(80):
+        with pytest.raises(RequestError, match=r"unprotected.*5\.00"):
+            await client.get("/t")
+    down.clear()
+    assert (await client.get("/t")).text() == "x"

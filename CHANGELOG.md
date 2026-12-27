@@ -29,6 +29,9 @@
   feature `algorithms`. Now they are erased.
 
 ### Fixed
+- An error in `SecureApp` outside your handler, for example a store that does not answer, gave the client no answer, and each such
+  request kept its place for 4 minutes. With 64 of them, the device was locked out. Now it gets 5.00 at once, also over WebSocket.
+- `Endpoint` with a full table forgets GET and FETCH before commands. Before, 10,000 reads made a repeated POST run again.
 - An observation that the client cancelled before the first answer began after that answer. Over TCP it stayed until the end of
   the connection. The same happened for a DTLS peer that was gone before the answer.
 - `notify` in TypeScript and Python with a slow handler: an observer could keep an old state, if the resource changed before

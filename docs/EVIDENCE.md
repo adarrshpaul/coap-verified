@@ -112,6 +112,8 @@ repaired since the fourth round are in the [changelog](../CHANGELOG.md).
 | `notify` in TypeScript and Python with a slow handler: an observer could keep an old state. | test with slow handlers |
 | `notify` in Python: an error of one observer, for example of its store, stopped the notification of all others. | test with a store that fails |
 | With encryption (OSCORE) inside DTLS, an observation got no more notifications after the device got a new address. | test that joins both |
+| **If the store of `SecureApp` failed for a moment, the server gave no answer, and each request kept its place for 4 minutes.** A busy device got nothing in that time, also after the store worked again. | test with a store that fails |
+| Many GETs made the server forget a command, which then ran again if it was repeated. Our comparison of servers showed this, and we had only written it down. | reading our own list of open faults |
 | The gateway counted each IPv6 address, so one client with a /64 network had no real limit. We knew this one, it was in SECURITY.md. | reading |
 
 ## What the proofs cover

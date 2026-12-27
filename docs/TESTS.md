@@ -28,7 +28,7 @@
 | Random and damaged messages, compared field by field with the `coap-lite` parser | [`codec_properties`](../tests/codec_properties.rs) |
 | Server side of 28 scenarios from the ETSI CoAP#4 list, our own reading | [`etsi_scenarios`](../tests/etsi_scenarios.rs) |
 | Simulated networks with 25% loss, duplicates and reordering: a request never runs two times | [`network_scenarios`](../tests/network_scenarios.rs) |
-| 31 attacks with well-formed messages | [`attacks`](../tests/attacks.rs) |
+| 32 attacks with well-formed messages | [`attacks`](../tests/attacks.rs) |
 | Our parser and libcoap with the same random bytes; random sequences for the server and the client | [`fuzz`](../fuzz) |
 | Proofs for all inputs of a limited size | [`proofs.rs`](../src/proofs.rs) |
 | The heap during 8 attacks | [`memory_limits`](../tests/memory_limits.rs) |

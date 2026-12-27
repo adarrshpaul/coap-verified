@@ -14,7 +14,7 @@
 //!
 //! All memory has a limit. Call [`Endpoint::poll`] when [`Endpoint::next_deadline`] passes.
 
-use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 use core::hash::Hash;
 
@@ -140,6 +140,10 @@ enum State {
     },
 }
 
+/// A GET or FETCH (`false`) changes nothing if it runs again, so it is forgotten before a command.
+/// Then the order in which they finished.
+type Place = (bool, u64);
+
 struct Exchange<P> {
     peer: P,
     mid: u16,
@@ -154,8 +158,8 @@ struct Exchange<P> {
     wants_proof: bool,
     /// Bytes that the sender chose. Part of `exchange_bytes`.
     size: usize,
-    /// The key in `finished`.
-    place: Option<u64>,
+    /// The key in `finished` or `finished_unverified`.
+    place: Option<Place>,
 }
 
 struct Outgoing<P> {
@@ -299,11 +303,11 @@ pub struct Endpoint<P> {
     exchange_bytes: usize,
     observer_bytes: usize,
     by_mid: BTreeMap<(P, u16), u64>,
-    finished: BTreeMap<u64, u64>,
+    finished: BTreeMap<Place, u64>,
     /// The same requests by client: their places in `finished`, and their bytes.
-    finished_of: BTreeMap<P, (BTreeSet<u64>, usize)>,
+    finished_of: BTreeMap<P, (BTreeSet<Place>, usize)>,
     /// The same for requests from addresses without proof. These are forgotten first.
-    finished_unverified: VecDeque<u64>,
+    finished_unverified: BTreeMap<Place, u64>,
     /// Number and bytes of all exchanges of addresses without proof.
     unverified: (usize, usize),
     /// The requests in progress of each peer.
@@ -345,7 +349,7 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
             by_mid: BTreeMap::new(),
             finished: BTreeMap::new(),
             finished_of: BTreeMap::new(),
-            finished_unverified: VecDeque::new(),
+            finished_unverified: BTreeMap::new(),
             unverified: (0, 0),
             busy: BTreeMap::new(),
             outgoing: BTreeMap::new(),
@@ -776,11 +780,11 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
             && (self.unverified.0 >= max.div_ceil(2)
                 || self.unverified.0 > 0 && self.unverified.1 + size > max_bytes / 2)
         {
-            let oldest = self.finished_unverified.pop_front()?;
+            let (_, oldest) = self.finished_unverified.pop_first()?;
             self.forget(oldest);
         }
         while self.exchanges.len() >= max || self.exchange_bytes + size > max_bytes {
-            let oldest = self.finished_unverified.pop_front();
+            let oldest = self.finished_unverified.pop_first().map(|(_, id)| id);
             let oldest = oldest.or_else(|| self.oldest_finished(&peer))?;
             self.forget(oldest);
         }
@@ -824,7 +828,7 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
             },
         );
         if finished {
-            self.finish(id);
+            self.finish(id, true);
         }
         Some(id)
     }
@@ -844,17 +848,17 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
         }
     }
 
-    fn finish(&mut self, id: u64) {
+    fn finish(&mut self, id: u64, command: bool) {
         let Some(e) = self.exchanges.get_mut(&id) else {
             return;
         };
-        if e.unverified {
-            self.finished_unverified.push_back(id);
-            return;
-        }
-        let place = self.next_place;
+        let place = (command, self.next_place);
         self.next_place += 1;
         e.place = Some(place);
+        if e.unverified {
+            self.finished_unverified.insert(place, id);
+            return;
+        }
         self.finished.insert(place, id);
         let (places, bytes) = self.finished_of.entry(e.peer.clone()).or_default();
         places.insert(place);
@@ -884,8 +888,9 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
             self.unverified.1 -= e.size;
         }
         if let Some(place) = e.place {
-            self.finished.remove(&place);
-            if let Some((places, bytes)) = self.finished_of.get_mut(&e.peer) {
+            self.finished_unverified.remove(&place);
+            let own = self.finished.remove(&place).is_some();
+            if let Some((places, bytes)) = self.finished_of.get_mut(&e.peer).filter(|_| own) {
                 places.remove(&place);
                 *bytes -= e.size;
                 if places.is_empty() {
@@ -1010,10 +1015,12 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
         exchange.state = State::Done { reply };
         // Only a GET can always run again for each block.
         let key = exchange.store_as.take();
+        let safe = |k: &TransferKey<P>| matches!(k.1, Code::GET | Code::FETCH);
+        let command = !key.as_ref().is_some_and(safe);
         if let Some(key) = key.filter(|k| cut && k.1 != Code::GET) {
             self.keep(key, response, unverified, now);
         }
-        self.finish(id.0);
+        self.finish(id.0, command);
         self.idle(&peer, id.0);
         if let Some(old) = replaced {
             self.cancel(ObserverId(old));
@@ -1260,14 +1267,6 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
         self.uploads.expire(now);
         self.responses.expire(now);
         self.fetched.expire(now);
-        // Finished IDs whose exchange has expired are at the front.
-        let queue = &mut self.finished_unverified;
-        while queue
-            .front()
-            .is_some_and(|id| !self.exchanges.contains_key(id))
-        {
-            queue.pop_front();
-        }
         out
     }
 

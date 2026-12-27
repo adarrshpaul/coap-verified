@@ -615,6 +615,10 @@ class UdpServer(asyncio.DatagramProtocol):
             self._starting.append(missed)
         try:
             code, options, payload = await self._app._dispatch(raw, identity, True, None, sender)
+        except Exception:
+            # For example a store that does not answer. A request without an answer keeps its place for 4 minutes.
+            log.exception("CoAP request failed")
+            code, options, payload = Response(code="5.00")._raw()
         finally:
             self._starting = [m for m in self._starting if m is not missed]
         sent = self._endpoint.complete(id, code, options, payload, _now())

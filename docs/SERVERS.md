@@ -6,23 +6,23 @@ Before a measurement, the script checks that all servers give the same answer, b
 ## Result
 
 Measured on 2026-12-27 at commit `cb96523`, on an Apple computer (Darwin arm64, 10 processors), with 5 rounds. Each number
-is the median, then the smallest and the largest.
+is the median, then the smallest and the largest. A name with a comma is the same library with one setting changed: "go-coap, one
+core" is go-coap on one processor. All other rows have the default settings.
 
 | Server | Requests per second, 64 clients | Processor time for one request, µs | Median answer time, one client, µs | 99% below, µs | Memory after 256,000 requests, MiB | Memory after 4,000 clients, MiB | Lost or wrong |
 |---|---|---|---|---|---|---|---|
 | coap-verified | 146,558 (142,740–153,381) | 6.7 (6.5–7.0) | 16.0 (16.0–16.0) | 24.0 (23.0–50.0) | 6.1 (6.1–6.1) | 5.2 (5.2–5.3) | 0 |
-| coap-verified, remembers all | 153,723 (151,877–156,183) | 6.5 (6.4–6.6) | 15.0 (15.0–19.0) | 23.0 (23.0–29.0) | 210.5 (210.4–210.5) | 5.2 (5.2–5.3) | 0 |
 | libcoap 4.3.5b | 178,482 (176,547–178,846) | 5.6 (5.6–5.6) | 14.0 (14.0–17.0) | 22.0 (21.0–34.0) | 1.7 (1.7–1.7) | 4.7 (4.7–4.7) | 0 |
 | go-coap 3.10.0, one core | 69,024 (68,692–69,048) | 14.5 (14.5–14.5) | 23.0 (22.0–23.0) | 44.0 (44.0–45.0) | 56.8 (56.4–57.3) | 94.2 (93.7–98.3) | 0 |
 | go-coap 3.10.0 | 106,494 (105,254–107,410) | 38.4 (37.7–38.5) | 28.0 (27.0–28.0) | 36.0 (36.0–37.0) | 54.2 (53.7–54.8) | 89.5 (88.2–99.2) | 0 |
 | no CoAP, one fixed answer | 238,529 (235,631–240,978) | 4.1 (4.1–4.1) | 12.0 (12.0–16.0) | 19.0 (19.0–28.0) | 1.4 (1.4–1.4) | 1.4 (1.4–1.4) | 0 |
 
-Does a repeated POST run again? RFC 7252 section 4.5 says that it should not.
+Does a repeated POST run again? RFC 7252 section 4.5 says that it should not. The other requests here are GETs. We
+measured coap-verified again on 2026-12-28, after a repair: before, the POST ran again after 20,000 GETs. The speed did not change.
 
 | Server | at once | after 100 other requests | after 20,000 other requests |
 |---|---|---|---|
-| coap-verified | no, same answer | no, same answer | **runs again** |
-| coap-verified, remembers all | no, same answer | no, same answer | no, same answer |
+| coap-verified | no, same answer | no, same answer | no, same answer |
 | libcoap 4.3.5b | **runs again** | **runs again** | **runs again** |
 | go-coap 3.10.0 | no, same answer | no, same answer | no, but no answer |
 
@@ -49,8 +49,11 @@ request in µs: the median, then the smallest and the largest.
 
 - **With few clients, libcoap is the fastest and needs the least memory.** It also does less: it does not remember requests, so your program
   must do that for commands that must not run two times.
-- **coap-verified** is slower than libcoap and faster than go-coap. By default it remembers 10,000 requests and then forgets the
-  oldest. The row "remembers all" has a limit of 1,000,000: about 200 MiB for these 256,000 requests.
+- **coap-verified** is slower than libcoap and faster than go-coap. It remembers each request for about 4 minutes, so that a
+  repeated command does not run again. This list has a limit, `max_exchanges` in `endpoint::Config`: 10,000 requests. If it is
+  full, the oldest ones go, reads (GET, FETCH) before commands. So a repeated command can run again only after 10,000 other
+  **commands** in 4 minutes, or 5,000 if the clients did not prove their address (Echo or DTLS). If your server gets more, set a higher limit. It costs memory: with 1,000,000, the server used 210
+  MiB after 256,000 requests, and not 6 MiB. The speed was about the same.
 - **go-coap** uses several processors. More requests per second then cost more processor time for each one. The row "one
   core" has `GOMAXPROCS=1`. When it has no space for an answer, it still knows the request and does not run it again.
 - **Most of the time is not CoAP.** A program that knows only one answer needs 4.1 µs for each request. That is the

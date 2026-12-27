@@ -92,8 +92,8 @@ program must really save what `reserve` returns before it sends.
 | A server asks our client for a proof without end | **Fixed**: 4 times at most | `endless_challenges_end` |
 | Our client floods a server | **Fixed**: one request without an answer at a time (NSTART, RFC 7252 section 4.7) | `the_client_does_not_flood_the_server` |
 
-Open: with a full table, the server forgets the oldest finished requests. Many proven clients together can fill it in
-247 seconds. Then a repeated POST can run again. Use DTLS and a rate limit. The gateway counts an IPv6 network (/64) as one address.
+Open: with a full table, the server forgets the oldest finished requests, first those that only read (GET, FETCH). Many proven
+clients together can fill it with commands in 247 seconds. Then a repeated POST can run again. Use DTLS and a rate limit. The gateway counts an IPv6 network (/64) as one address.
 There is no PROBING_RATE limit. An observer that is gone is removed when the next notification fails.
 
 ## 8. Blocked messages and false certainty
@@ -176,6 +176,8 @@ We found these with load tests, and by comparing the open connections of a serve
 | A function starts without its secret, and then everyone can call it over HTTP | **Fixed**: it does not start | `security.test.mjs`, `test_network.py` |
 | `revoke` after the keys of a device are deleted does nothing, and says nothing | **Fixed**: it is an error. Revoke first, then delete the keys | `secure-state.test.mjs` |
 | One source with slow requests takes all places of the gateway | **Fixed**: a quarter at most. **Open**: somebody with many addresses, if you use `COAP_LISTEN` without encryption | `one_source_cannot_take_all_places` |
+| Many reads fill the table, so that a repeated command runs again | **Fixed**: a GET or FETCH is forgotten before any command | `many_reads_cannot_cause_a_second_run_of_a_command` |
+| The store of `SecureApp` fails for a moment, and each device that asked then gets no answer for 4 minutes | **Fixed**: 5.00 at once, and the next request works | `network.test.mjs`, `test_network.py` |
 | Many new clients with large answers: the next ones get 4.08 after their command ran | **Fixed**: the oldest answer goes, not the newest | `many_new_clients_each_get_their_large_answer` |
 | A client with a valid key observes and goes away, again and again, and the memory grows (`RenewApp`, `TokenApp`) | **Fixed** | `network.test.mjs`, `test_network.py` |
 

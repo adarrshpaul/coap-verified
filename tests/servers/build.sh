@@ -1,5 +1,6 @@
 #!/bin/sh
 # Builds a server with each library and measures them: tests/servers/build.sh [ROUNDS] [OUT]
+# `compare_server PORT 1000000` is our server with a higher limit of remembered requests.
 # Needs a C compiler, cmake, git and Go. All versions are fixed. Close other programs first.
 set -eu
 cd "$(dirname "$0")/../.."
@@ -16,7 +17,6 @@ cargo build --release --example compare_server
 ours=target/release/examples/compare_server
 python3 tests/servers/run.py --rounds "${1:-3}" --load "$bin/load" --out "${2:-$bin/result.md}" \
     "coap-verified=$ours PORT" \
-    "coap-verified, remembers all=$ours PORT 1000000" \
     "libcoap 4.3.5b=$bin/libcoap PORT" \
     "go-coap 3.10.0, one core=GOMAXPROCS=1 $bin/go-coap PORT" \
     "go-coap 3.10.0=$bin/go-coap PORT" \

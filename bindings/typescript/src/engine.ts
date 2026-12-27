@@ -1,5 +1,5 @@
 import * as core from '#wasm';
-import type { CoapApp, CoapResponse, Observed, RawRequest, Sender } from './app.js';
+import { CoapResponse, type CoapApp, type Observed, type RawRequest, type Sender } from './app.js';
 import { parseCode } from './message.js';
 
 interface Datagram {
@@ -153,6 +153,10 @@ export class Engine {
     let r: CoapResponse;
     try {
       r = await this.#app.dispatch(raw, this.#identity(raw.peer), true, undefined, from);
+    } catch (error) {
+      // For example a store that does not answer. A request without an answer keeps its place for 4 minutes.
+      console.error('CoAP request failed', error);
+      r = new CoapResponse(null, { code: '5.00' });
     } finally {
       this.#starting.delete(missed);
     }

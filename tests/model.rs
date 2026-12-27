@@ -38,6 +38,8 @@ struct Exchange {
     expires: u64,
     /// `None`: in progress. `Some(None)`: finished without a stored answer.
     done: Option<Option<Vec<u8>>>,
+    /// Not a GET or FETCH. Those are forgotten first.
+    command: bool,
     acked: bool,
     id: Option<ExchangeId>,
 }
@@ -90,9 +92,16 @@ impl Model {
             // A client with a quarter of the places loses its own oldest request.
             let own = |k: &(u8, u16)| k.0 == e.peer;
             let many = self.finished.iter().filter(|k| own(k)).count() * 4;
-            let first = self.finished.iter().position(own);
-            let fair = first.filter(|_| many >= self.config.max_exchanges);
-            let key = self.finished.remove(fair.unwrap_or(0));
+            let fair = many >= self.config.max_exchanges;
+            let command = |k: &(u8, u16)| {
+                let mut all = self.exchanges.iter();
+                all.any(|e| (e.peer, e.mid) == *k && e.command)
+            };
+            let places = 0..self.finished.len();
+            let place = places
+                .filter(|i| !fair || own(&self.finished[*i]))
+                .min_by_key(|i| command(&self.finished[*i]));
+            let key = self.finished.remove(place.unwrap());
             self.exchanges.retain(|e| (e.peer, e.mid) != key);
         }
         if e.done.is_some() {
@@ -163,6 +172,7 @@ impl Model {
             token: m.token.clone(),
             observe: observe == Some(0) && m.code == Code::GET,
             expires: now + if confirmable { 247_000 } else { 145_000 },
+            command: quick.is_some() || !matches!(m.code, Code::GET | Code::FETCH),
             done: quick.map(|_| None),
             acked: false,
             id: None,
