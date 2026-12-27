@@ -93,8 +93,13 @@ export class CoapRequest {
     return new TextDecoder().decode(this.payload);
   }
 
+  /** If the payload is not JSON, the client gets 4.00 (Bad Request). */
   json(): unknown {
-    return JSON.parse(this.text());
+    try {
+      return JSON.parse(this.text());
+    } catch {
+      throw new ContentError('the payload is not JSON', '4.00');
+    }
   }
 }
 
@@ -218,6 +223,30 @@ function checked(r: CoapResponse): CoapResponse {
   return r;
 }
 
+async function* chunksOf(body: ReadableStream<Uint8Array> | null): AsyncGenerator<Uint8Array> {
+  const reader = body?.getReader();
+  try {
+    for (let r; reader && !(r = await reader.read()).done; ) yield r.value;
+  } finally {
+    // The rest of a body that is too large.
+    await reader?.cancel();
+  }
+}
+
+/** Joins the chunks. `undefined`: more than the limit. */
+async function limited(chunks: AsyncIterable<Uint8Array>): Promise<Uint8Array | undefined> {
+  const all: Uint8Array[] = [];
+  let size = 0;
+  for await (const chunk of chunks) {
+    size += chunk.length;
+    if (size > MAX_HTTP_BODY) return undefined;
+    all.push(chunk);
+  }
+  const body = new Uint8Array(size);
+  all.reduce((at, chunk) => (body.set(chunk, at), at + chunk.length), 0);
+  return body;
+}
+
 /** Compares in a time that does not depend on the position of the first difference. */
 function sameSecret(a: string, b: string): boolean {
   const [x, y] = [new TextEncoder().encode(a), new TextEncoder().encode(b)];
@@ -282,17 +311,22 @@ export class CoapApp {
   }
 
   #links(): CoapResponse {
-    const links = new Map<string, string>();
+    const links = new Map<string, Attributes>();
     for (const { pattern, attributes } of this.#routes) {
       if (pattern.some((s) => s.startsWith(':'))) continue;
       const path = `/${pattern.join('/')}`;
-      const text = Object.entries(attributes)
-        .filter(([, v]) => v === true || !/["\\]/.test(v))
-        .map(([k, v]) => (v === true ? `;${k}` : `;${k}="${v}"`))
-        .join('');
-      links.set(path, (links.get(path) ?? '') + text);
+      const all = links.get(path) ?? {};
+      links.set(path, all);
+      for (const [k, v] of Object.entries(attributes)) {
+        if (v !== true && /["\\]/.test(v)) continue;
+        // Each one only one time, and these are lists (RFC 6690 section 3).
+        const old = all[k];
+        const list = ['rt', 'if', 'ct'].includes(k) && typeof old === 'string' && typeof v === 'string';
+        all[k] = list ? [...new Set([...old.split(' '), ...v.split(' ')])].join(' ') : (old ?? v);
+      }
     }
-    const body = [...links].map(([path, text]) => `<${path}>${text}`).join(',');
+    const text = (all: Attributes) => Object.entries(all).map(([k, v]) => (v === true ? `;${k}` : `;${k}="${v}"`));
+    const body = [...links].map(([path, all]) => `<${path}>${text(all).join('')}`).join(',');
     return new CoapResponse(body, { contentFormat: ContentFormat.LinkFormat });
   }
 
@@ -384,6 +418,7 @@ export class CoapApp {
     const empty = new Uint8Array();
     if (!this.#allowed(header('authorization'), env)) return { status: 401, body: empty };
     if (method !== 'POST') return { status: 405, body: empty };
+    if (Number(header('content-length')) > MAX_HTTP_BODY) return { status: 413, body: empty };
     const message = await read();
     if (!message || message.length > MAX_HTTP_BODY) return { status: 413, body: empty };
     const identity = this.#token === undefined ? undefined : header('coap-identity') || undefined;
@@ -397,7 +432,7 @@ export class CoapApp {
     if (request.headers.get('upgrade')?.toLowerCase() === 'websocket') {
       return this.upgrade(request, this.#allowed(authorization, env));
     }
-    const read = async () => new Uint8Array(await request.arrayBuffer());
+    const read = () => limited(chunksOf(request.body));
     const { status, body } = await this.#http(request.method, (name) => request.headers.get(name), read, env);
     return new Response(status === 200 ? (body as BodyInit) : null, { status, headers: BINARY });
   };
@@ -473,14 +508,7 @@ export class CoapApp {
     const read = async () => {
       // functions-framework reads the stream first and keeps the bytes here.
       if (request.rawBody) return new Uint8Array(request.rawBody);
-      const chunks: Uint8Array[] = [];
-      let size = 0;
-      for await (const chunk of request) {
-        size += chunk.length;
-        if (size > MAX_HTTP_BODY) return undefined;
-        chunks.push(chunk);
-      }
-      return new Uint8Array(Buffer.concat(chunks));
+      return limited(request);
     };
     const header = (name: string) => {
       const value = request.headers[name];

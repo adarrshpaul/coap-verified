@@ -113,6 +113,42 @@ fn a_recorded_request_never_runs_again() {
     exchange(&mut c, &mut s, &mut r);
 }
 
+/// A new client can send several requests before the first answer. Each one runs one time.
+#[test]
+fn many_first_requests() {
+    let mut r = Random(0);
+    let (mut c, mut s) = (r.client(), r.server());
+    let texts = [b"0", b"1", b"2", b"3"];
+    let mut open: Vec<_> = texts
+        .map(|t| (t, c.protect_request(&post(t)).unwrap()))
+        .into();
+    let mut ran = Vec::new();
+    for _ in 0..2 {
+        let sent = core::mem::take(&mut open);
+        let answers: Vec<_> = sent
+            .iter()
+            .map(
+                |(t, (m, _))| match s.open(&received(m), &policy(), r.next()) {
+                    Ok((inner, mut bound)) => {
+                        ran.push(inner.payload.clone());
+                        s.seal(&mut bound, &Response::content(0, *t)).unwrap()
+                    }
+                    Err(refusal) => refusal,
+                },
+            )
+            .collect();
+        for ((t, (_, mut binding)), answer) in sent.into_iter().zip(answers) {
+            match c.unprotect_response(&mut binding, &answer.into(), r.next()) {
+                Ok(Answer::Response(m)) => assert_eq!(m.payload, t),
+                Ok(Answer::SendAgain) => open.push((t, c.protect_request(&post(t)).unwrap())),
+                Err(e) => panic!("{e:?}"),
+            }
+        }
+    }
+    assert!(open.is_empty());
+    assert_eq!(ran, texts);
+}
+
 /// Else, two different responses could get one nonce.
 #[test]
 fn old_bindings_do_not_get_new_keys() {
@@ -122,13 +158,13 @@ fn old_bindings_do_not_get_new_keys() {
     let news = Response::content(0, b"1").option(N::OBSERVE, &[]);
     assert!(s.seal(&mut bound, &news).is_some());
     let (_, mut before) = c.protect_request(&post(b"")).unwrap();
-    s = {
+    // A response to a request from before the last keys can still come, but not one from earlier.
+    for _ in 0..2 {
         let mut c2 = r.client();
         exchange(&mut c2, &mut s, &mut r);
-        s
-    };
-    assert_eq!(s.seal(&mut bound, &news), None);
-    exchange(&mut c, &mut s, &mut r);
+        assert_eq!(s.seal(&mut bound, &news), None);
+        exchange(&mut c, &mut s, &mut r);
+    }
     let e = c.unprotect_response(&mut before, &news.into(), r.next());
     assert_eq!(e, Err(OscoreError::UnknownContext));
 }

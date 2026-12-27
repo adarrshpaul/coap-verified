@@ -4,7 +4,7 @@ import { CoapApp, SecureApp, decode, memoryStore } from '../../typescript/dist/i
 
 const store = memoryStore();
 const keys = () => ({ name: 'front-door', masterSecret: Uint8Array.from({ length: 16 }, (_, i) => i + 1) });
-const inner = new CoapApp().put('/lock', () => { throw new Error('the last block goes to Python'); }).get('/lamp é', () => 'from node', { obs: true });
+const inner = new CoapApp().put('/lock', () => { throw new Error('the last block goes to Python'); }).post('/log', () => 'n'.repeat(1000)).get('/lamp é', () => 'from node', { obs: true });
 const app = new SecureApp(inner, { keys, store, push: () => true });
 const operations = {
   load: ({ key }) => store.load(key),

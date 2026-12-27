@@ -109,27 +109,137 @@ test('SecureApp and a client that keeps its numbers', async (t) => {
   assert.equal((await plain.get('/who')).code, '4.01');
 });
 
-test('a command with a large answer runs one time, also with encryption', async (t) => {
-  const use = closer(t);
-  let runs = 0;
-  const app = new CoapApp().post('/report', (r) => (runs++, LARGE.slice(0, Number(r.text()))));
-  const keys = () => ({ name: 'client-1', masterSecret: secret() });
-  let number = 0;
-  const store = { load: () => number, save: (n) => void (number = n) };
+/** Each app that encrypts by itself, and a client for it. */
+async function encrypted(use, app) {
+  const keys = (kid) => ({ name: Buffer.from(kid).toString(), masterSecret: secret() });
   const apps = [
-    [new SecureApp(app, { keys, store: memoryStore() }), store],
-    [new RenewApp(app, { keys }), 'renew'],
+    [new SecureApp(app, { keys, store: memoryStore() }), () => { let n = 0; return { load: () => n, save: (v) => void (n = v) }; }],
+    [new RenewApp(app, { keys }), () => 'renew'],
   ];
+  const all = [];
   for (const [secure, numbers] of apps) {
     const server = use(await serveUdp(secure, { port: 0 }));
-    const client = use(await connect(`coap://127.0.0.1:${server.port}`, { keys: { masterSecret: secret(), clientId: bytes('c1'), numbers } }));
-    for (const size of [512, 513, LARGE.length]) {
+    const client = async (id) =>
+      use(await connect(`coap://127.0.0.1:${server.port}`, { keys: { masterSecret: secret(), clientId: bytes(id), numbers: numbers() } }));
+    all.push({ name: secure.constructor.name, server, client });
+  }
+  return all;
+}
+
+// Around each limit: one block inside, one block outside, a kept answer, and many blocks.
+const SIZES = [0, 1, 511, 512, 513, 900, 1000, 1023, 1024, 1025, 1100, 7900, 8100, LARGE.length];
+
+test('encrypted bodies of each size, in both directions, and each command runs one time', async (t) => {
+  let runs = 0;
+  const app = new CoapApp();
+  const answer = (r) => (runs++, LARGE.slice(0, Number(r.query.n)));
+  for (const method of ['GET', 'POST', 'PUT', 'DELETE']) app.route(method, '/down', answer);
+  app.put('/up', (r) => (runs++, r.payload));
+  for (const { name, client } of await encrypted(closer(t), app)) {
+    const c = await client('c1');
+    for (const n of SIZES) {
+      for (const method of ['GET', 'POST', 'PUT', 'DELETE']) {
+        runs = 0;
+        const r = await c.request(method, `/down?n=${n}`, { signal: AbortSignal.timeout(5000) });
+        assert.deepEqual(r.payload, LARGE.slice(0, n), `${name} ${method} ${n}`);
+        if (method !== 'GET') assert.equal(runs, 1, `${name} ${method} ${n}`);
+      }
       runs = 0;
-      const r = await client.post('/report', `${size}`);
-      assert.deepEqual([r.code, runs], ['2.04', 1]);
-      assert.deepEqual(r.payload, LARGE.slice(0, size));
+      const r = await c.put('/up', LARGE.slice(0, n), { signal: AbortSignal.timeout(5000) });
+      assert.deepEqual([r.payload, runs], [LARGE.slice(0, n), 1], `${name} upload ${n}`);
     }
   }
+});
+
+test('many encrypted commands at the same time, from a new client', async (t) => {
+  let runs = 0;
+  const app = new CoapApp().post('/cmd/:i', (r) => (runs++, r.params.i.padEnd(1500, '.')));
+  for (const { name, client } of await encrypted(closer(t), app)) {
+    runs = 0;
+    const c = await client('c1');
+    const all = await Promise.all(Array.from({ length: 8 }, (_, i) => c.post(`/cmd/${i}`)));
+    assert.deepEqual(all.map((r) => r.text()), Array.from({ length: 8 }, (_, i) => `${i}`.padEnd(1500, '.')), name);
+    assert.equal(runs, 8, name);
+  }
+});
+
+test('observation through each app that encrypts', async (t) => {
+  const { app, state } = lamp();
+  for (const { client, server } of await encrypted(closer(t), app)) {
+    state.value = 'off';
+    const values = (await client('c1')).observe('/lamp');
+    await next(values, 'off');
+    for (const v of ['on', 'dim']) {
+      state.value = v;
+      await server.notify('/lamp');
+      assert.equal((await next(values, v)).done, false);
+    }
+    await values.return();
+  }
+});
+
+test('four devices in one: large answers at the same time do not push each other out', async (t) => {
+  let runs = 0;
+  const app = new CoapApp().post('/r/:i/:n', (r) => (runs++, r.params.i.padEnd(Number(r.params.n), '.')));
+  for (const { name, client } of await encrypted(closer(t), app)) {
+    runs = 0;
+    const c = await client('c1');
+    const worker = async (w) => {
+      for (let i = 0; i < 12; i++) {
+        const n = [1500, 10, 7900][i % 3];
+        assert.equal((await c.post(`/r/${w}-${i}/${n}`)).text(), `${w}-${i}`.padEnd(n, '.'), name);
+      }
+    };
+    await Promise.all([0, 1, 2, 3].map(worker));
+    assert.equal(runs, 48, name);
+  }
+});
+
+test('observations that end do not fill the store', async (t) => {
+  const use = closer(t);
+  const store = memoryStore();
+  let record = '';
+  const seen = { ...store, save: (k, data, v) => ((record = data), store.save(k, data, v)) };
+  let state = '0';
+  const app = new CoapApp().get('/t', () => state, { obs: true });
+  const server = use(await serveUdp(new SecureApp(app, { keys: () => ({ name: 'c1', masterSecret: secret() }), store: seen }), { port: 0 }));
+  let n = 0;
+  const numbers = { load: () => n, save: (v) => void (n = v) };
+  const client = use(await connect(`coap://127.0.0.1:${server.port}`, { keys: { masterSecret: secret(), clientId: bytes('c1'), numbers } }));
+  for (let i = 0; i < 3; i++) {
+    const old = client.observe('/t');
+    await next(old, '0');
+    await old.return();
+  }
+  const values = client.observe('/t');
+  await next(values, '0');
+  state = 'new';
+  await server.notify('/t');
+  await next(values, 'new');
+  // The first request of a new address stays: the server refused it, to see a proof of the address.
+  assert.equal(JSON.parse(record).observers.length, 2);
+  await values.return();
+  await sleep(200);
+  assert.equal(JSON.parse(record).observers.length, 1);
+});
+
+test('an observation goes on after the server starts again', async (t) => {
+  const use = closer(t);
+  let state = 'before';
+  const make = () => new CoapApp().get('/t', () => new CoapResponse(state, { options: [[14, Uint8Array.of(1)]] }), { obs: true });
+  const old = await serveUdp(make(), { port: 0 });
+  const values = use(await connect(`coap://127.0.0.1:${old.port}`)).observe('/t');
+  await next(values, 'before');
+  old.close();
+  await sleep(100);
+  state = 'after';
+  const server = use(await serveUdp(make(), { port: old.port }));
+  assert.equal((await values.next()).value.stale, true);
+  await next(values, 'after');
+  state = 'later';
+  await server.notify('/t');
+  await next(values, 'later');
+  await values.return();
 });
 
 test('each algorithm works, and both sides must have the same one', async (t) => {

@@ -1,6 +1,7 @@
 """The client, the directory, the proxy and access tokens over real UDP sockets on this computer."""
 
 import asyncio
+import json
 import re
 import time
 
@@ -172,18 +173,160 @@ async def test_secure_app_and_a_client_that_keeps_its_numbers(use):
     assert (await plain.get("/who")).code == "4.01"
 
 
-@scenario
-async def test_a_command_with_a_large_answer_runs_one_time(use):
-    runs, app, body = [], App(), bytes(i & 255 for i in range(5000))
-    app.post("/report")(lambda r: (runs.append(1), body[: int(r.text())])[1])
-    find = lambda kid, context=None: DeviceKeys("client-1", SECRET)
-    for secure, numbers in (SecureApp(app, keys=find, store=MemoryStore()), Numbers()), (RenewApp(app, keys=find), "renew"):
+async def encrypted(use, app):
+    """Each app that encrypts by itself, and a client for it."""
+    keys = lambda kid, _=None: DeviceKeys(kid.decode(), SECRET)  # noqa: E731
+    for secure, numbers in [(SecureApp(app, keys=keys, store=MemoryStore()), Numbers()), (RenewApp(app, keys=keys), "renew")]:
         server = use(await secure.serve_udp(port=0))
-        client = use(await connect(f"coap://127.0.0.1:{server.port}", keys=ClientKeys(SECRET, b"c1", numbers)))
-        for size in (512, 513, 5000):
+        client = await connect(f"coap://127.0.0.1:{server.port}", keys=ClientKeys(SECRET, b"c1", numbers))
+        yield type(secure).__name__, server, use(client)
+
+
+# Around each limit: one block inside, one block outside, a kept answer, and many blocks.
+SIZES = [0, 1, 511, 512, 513, 900, 1000, 1023, 1024, 1025, 1100, 7900, 8100, len(LARGE)]
+
+
+@scenario
+async def test_encrypted_bodies_of_each_size_and_each_command_runs_one_time(use):
+    app, runs = App(), []
+
+    async def down(r):
+        runs.append(r.method)
+        return LARGE[: int(r.query["n"])]
+
+    async def up(r):
+        runs.append(r.method)
+        return r.payload
+
+    for method in ("GET", "POST", "PUT", "DELETE"):
+        app.route(method, "/down")(down)
+    app.put("/up")(up)
+    async for name, _, client in encrypted(use, app):
+        for n in SIZES:
+            for method in ("GET", "POST", "PUT", "DELETE"):
+                runs.clear()
+                r = await asyncio.wait_for(client.request(method, f"/down?n={n}"), 5)
+                assert r.payload == LARGE[:n], (name, method, n)
+                assert method == "GET" or len(runs) == 1, (name, method, n)
             runs.clear()
-            r = await client.post("/report", str(size))
-            assert (r.code, r.payload, len(runs)) == ("2.04", body[:size], 1)
+            r = await asyncio.wait_for(client.put("/up", LARGE[:n]), 5)
+            assert (r.payload, len(runs)) == (LARGE[:n], 1), (name, n)
+
+
+@scenario
+async def test_many_encrypted_commands_from_a_new_client(use):
+    app, runs = App(), []
+
+    @app.post("/cmd/{i}")
+    async def cmd(r):
+        runs.append(r.params["i"])
+        return r.params["i"].ljust(1500, ".")
+
+    async for name, _, client in encrypted(use, app):
+        runs.clear()
+        all_ = await asyncio.gather(*(client.post(f"/cmd/{i}") for i in range(8)))
+        assert [r.text() for r in all_] == [str(i).ljust(1500, ".") for i in range(8)], name
+        assert len(runs) == 8, name
+
+
+@scenario
+async def test_observation_through_each_app_that_encrypts(use):
+    lamp = Lamp()
+    async for _, server, client in encrypted(use, lamp.app):
+        lamp.value = "off"
+        values = client.observe("/lamp")
+        await until(values, "off")
+        for value in ("on", "dim"):
+            lamp.value = value
+            await server.notify("/lamp")
+            await until(values, value)
+        await values.aclose()
+
+
+@scenario
+async def test_large_answers_at_the_same_time_do_not_push_each_other_out(use):
+    app, runs = App(), []
+
+    @app.post("/r/{i}/{n}")
+    async def cmd(r):
+        runs.append(1)
+        return r.params["i"].ljust(int(r.params["n"]), ".")
+
+    async for name, _, client in encrypted(use, app):
+        runs.clear()
+
+        async def worker(w):
+            for i in range(12):
+                n = [1500, 10, 7900][i % 3]
+                r = await client.post(f"/r/{w}-{i}/{n}")
+                assert r.text() == f"{w}-{i}".ljust(n, "."), name
+
+        await asyncio.gather(*(worker(w) for w in range(4)))
+        assert len(runs) == 48, name
+
+
+@scenario
+async def test_observations_that_end_do_not_fill_the_store(use):
+    records, state = [], ["0"]
+
+    class Store(MemoryStore):
+        def save(self, key, data, version):
+            records.append(data)
+            return super().save(key, data, version)
+
+    app = App()
+    app.get("/t", obs=True)(lambda _: state[0])
+    secure = SecureApp(app, keys=lambda *_: DeviceKeys("c1", SECRET), store=Store())
+    server = use(await secure.serve_udp(port=0))
+    client = use(await connect(f"coap://127.0.0.1:{server.port}", keys=ClientKeys(SECRET, b"c1", Numbers())))
+    for _ in range(3):
+        old = client.observe("/t")
+        await until(old, "0")
+        await old.aclose()
+    values = client.observe("/t")
+    await until(values, "0")
+    state[0] = "new"
+    await server.notify("/t")
+    await until(values, "new")
+    # The first request of a new address stays: the server refused it, to see a proof of the address.
+    assert len(json.loads(records[-1])["observers"]) == 2
+    await values.aclose()
+    await asyncio.sleep(0.2)
+    assert len(json.loads(records[-1])["observers"]) == 1
+
+
+@scenario
+async def test_an_observation_goes_on_after_the_server_starts_again(use):
+    state = ["before"]
+
+    def make():
+        app = App()
+        app.get("/t", obs=True)(lambda _: Response(state[0].encode(), options=[(14, b"\1")]))
+        return app
+
+    old = await make().serve_udp(port=0)
+    port = old.port
+    values = use(await connect(f"coap://127.0.0.1:{port}")).observe("/t")
+    await until(values, "before")
+    old.close()
+    await asyncio.sleep(0.1)
+    state[0] = "after"
+    server = use(await make().serve_udp(port=port))
+    assert (await values.__anext__()).stale
+    await until(values, "after")
+    state[0] = "later"
+    await server.notify("/t")
+    await until(values, "later")
+    await values.aclose()
+
+
+def test_bad_json_is_a_fault_of_the_client_and_each_link_attribute_comes_one_time():
+    app = App()
+    app.post("/a", rt="x", title="A")(lambda r: r.json())
+    app.get("/a", rt="x y", title="B", obs=True)(lambda _: "1")
+    ask = lambda method, path, payload=b"": asyncio.run(app._dispatch((method, path, [], [], payload)))  # noqa: E731
+    assert ask(2, ["a"], b"{")[0] == 0x80
+    assert ask(1, [".well-known", "core"])[2] == b'</a>;rt="x y";title="A";obs'
 
 
 @scenario

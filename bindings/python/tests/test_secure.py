@@ -14,7 +14,7 @@ from coap_verified.stores import AzureTableStore, DynamoStore, FirestoreStore, M
 
 SECRET = bytes(range(1, 17))
 KID = b"door"
-OBSERVE, PATH, BLOCK1 = 6, 11, 27
+OBSERVE, PATH, BLOCK2, BLOCK1 = 6, 11, 23, 27
 
 
 class Device:
@@ -238,6 +238,36 @@ def test_a_held_block_of_an_old_upload_does_not_enter_the_next_one(held, moment)
     asyncio.run(main())
 
 
+def test_large_answers_wait_in_the_store():
+    runs = []
+
+    async def main():
+        store, door = MemoryStore(), Device()
+
+        def make():
+            app = App()
+            app.post("/log")(lambda r: runs.append(1) or bytes(int(r.query["n"])))
+            return SecureApp(app, keys=find, store=store)
+
+        apps = [make(), make()]
+
+        async def ask(size, num, i=0):
+            options = [(15, b"n=%d" % size), (BLOCK2, (num << 4 | 5).to_bytes(1, "big"))]
+            sent = door.make("log", code=2, options=options)
+            return door.read(sent, await apps[i].handle(sent[0]))
+
+        assert (await ask(1000, 1))[0] == "4.08" and not runs
+        assert len((await ask(1000, 0))[2]) == 512
+        assert len((await ask(1000, 1, 1))[2]) == 488 and len(runs) == 1
+        # Requests for the next blocks do not use up the places.
+        for num in range(8):
+            await ask(7900, num)
+        await ask(1000, 0)
+        assert (await ask(7900, 8))[0] == "2.04" and len(runs) == 3
+
+    asyncio.run(main())
+
+
 def test_observe_from_any_instance():
     state = {"value": "off", "open": True}
     pushed = []
@@ -317,6 +347,7 @@ def test_typescript_and_python_share_a_device(tmp_path):
     async def main():
         app = App()
         app.put("/lock")(lambda r: got.append(r.payload))
+        app.post("/log")(lambda r: "p" * 1000)
         app.get("/lamp é", obs=True)(lambda r: "from python")
         mine = SecureApp(app, keys=find, store=Bridge(), push=lambda t, m: pushed.append((t, m)) or True)
         door, body = Device(), bytes(i & 255 for i in range(2600))
@@ -334,6 +365,11 @@ def test_typescript_and_python_share_a_device(tmp_path):
             assert await b(sent) == reply, "a repetition at the other one gives the same bytes"
             assert door.read(sent, reply)[0] == ("2.31" if i < 5 else "2.04")
         assert got == [body]
+        # One language runs the command, and the other one has the rest of the answer.
+        for a, b, text in ((here, there, b"p"), (there, here, b"n")):
+            first, second = (door.make("log", code=2, options=[(BLOCK2, bytes([n << 4 | 5]))]) for n in (0, 1))
+            parts = [door.read(first, await a(first)), door.read(second, await b(second))]
+            assert b"".join(p for _, _, p in parts) == text * 1000
         # TypeScript starts the observation, Python sends the notification.
         sent = door.make("lamp é", code=1, options=[(OBSERVE, b"")])
         ask(op="observe", data=sent[0].hex())

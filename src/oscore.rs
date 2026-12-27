@@ -20,6 +20,7 @@
 //! Block1 inside OSCORE: see [`Context::accept_blocks`]. A device that cannot save
 //! uses [`renew`](crate::renew). No independent expert has reviewed this module.
 
+use alloc::collections::VecDeque;
 use alloc::string::ToString;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -485,9 +486,19 @@ pub struct Binding {
     newest: Option<u64>,
     /// Server: the Accept and Block2 options of the inner request.
     reply: Option<ReplyContext>,
+    /// Server: the context keeps a large answer to this command.
+    command: Option<(Code, Vec<OwnedOption>)>,
 }
 
 impl Binding {
+    /// Server, after [`Context::accept_blocks`]: the response is one message, also if it is large.
+    /// The endpoint outside makes the blocks. Not all clients can read that: libcoap cannot.
+    pub fn one_message(&mut self) {
+        if let Some(reply) = &mut self.reply {
+            reply.make_whole();
+        }
+    }
+
     /// The number of the request. Keep it with an observation, see
     /// [`Context::claim_notification`].
     pub fn piv(&self) -> &[u8] {
@@ -504,6 +515,7 @@ impl Binding {
             own: None,
             newest: None,
             reply: None,
+            command: None,
         })
     }
 }
@@ -537,6 +549,7 @@ pub struct Context<C = SoftwareAes> {
     recovering: Option<[u8; 8]>,
     /// The caller joins the blocks of an upload.
     uploads: bool,
+    answers: VecDeque<Answer>,
 }
 
 impl<C> core::fmt::Debug for Context<C> {
@@ -801,6 +814,26 @@ impl Split {
     }
 }
 
+/// A second request with this method can change something again.
+fn is_command(method: Code) -> bool {
+    !matches!(method, Code::GET | Code::FETCH)
+}
+
+/// The large answers to the last commands, for the next blocks. The oldest one goes first.
+const MAX_ANSWERS: usize = 8;
+
+struct Answer {
+    /// What a request for the next block repeats: method, path, query and Accept.
+    command: (Code, Vec<OwnedOption>),
+    response: Response,
+}
+
+fn command_of(r: &Request) -> (Code, Vec<OwnedOption>) {
+    let mut options = r.options.clone();
+    options.retain(|(n, _)| matches!(*n, N::URI_PATH | N::URI_QUERY | N::ACCEPT));
+    (r.method, options)
+}
+
 /// Decrypted code, options and payload.
 pub(crate) type Opened = (Code, Vec<OwnedOption>, Vec<u8>);
 
@@ -835,13 +868,11 @@ pub(crate) fn join_request(
     );
     options.sort_by_key(|(n, _)| *n);
     check_request(method, options, &payload, request.context.inner(), policy).and_then(|mut r| {
-        let next = r.context.block2.is_some_and(|b| b.num() > 0);
-        r.context.whole = !matches!(method, Code::GET | Code::FETCH);
-        if !uploads || r.context.whole && next {
+        if !uploads {
             r = without_state(r)?;
-        }
-        if r.context.whole {
-            r.context.block2 = None;
+            if is_command(method) {
+                r.context.make_whole();
+            }
         }
         Ok(r)
     })
@@ -882,18 +913,21 @@ pub(crate) fn join_response(
     Ok((message, sequence))
 }
 
+fn inner_policy(reply: &ReplyContext) -> Policy {
+    Policy {
+        recognize: Vec::new(),
+        block_szx: (!reply.whole).then_some(INNER_SZX),
+        ..Policy::default()
+    }
+}
+
 /// The response as it goes into the encryption. `true` for a notification.
 pub(crate) fn split_response(
     reply: Option<&ReplyContext>,
     response: &Response,
 ) -> Result<(Vec<u8>, bool), OscoreError> {
-    let policy = Policy {
-        recognize: Vec::new(),
-        block_szx: reply.is_none_or(|c| !c.whole).then_some(INNER_SZX),
-        ..Policy::default()
-    };
     let mut inner = match reply {
-        Some(context) => context.shape(response, &policy),
+        Some(context) => context.shape(response, &inner_policy(context)),
         None => response.clone(),
     };
     let notification = inner.code.class == 2 && observe_of(&inner.options).is_some();
@@ -1019,6 +1053,7 @@ impl<C: Cipher> Context<C> {
             reserved: None,
             recovering: None,
             uploads: false,
+            answers: VecDeque::new(),
         })
     }
 
@@ -1138,6 +1173,7 @@ impl<C: Cipher> Context<C> {
             own: None,
             newest: None,
             reply: None,
+            command: None,
         };
         Ok((message, binding))
     }
@@ -1262,6 +1298,7 @@ impl<C: Cipher> Context<C> {
                     own: None,
                     newest: None,
                     reply: None,
+                    command: None,
                 };
                 let r = Response::new(Code::UNAUTHORIZED).option(N::ECHO, &echo);
                 return Err(self.seal(&mut binding, &r));
@@ -1283,10 +1320,20 @@ impl<C: Cipher> Context<C> {
             own,
             newest: None,
             reply: None,
+            command: None,
         };
-        match join_request(request, opened, policy, self.uploads) {
+        // With shared state, a different server can get the request for the next block.
+        let keeps = binding.own.is_none() && is_command(opened.0);
+        let joined = join_request(request, opened, policy, self.uploads || keeps);
+        let checked = joined.and_then(|r| match r.context.block2 {
+            Some(b) if keeps && b.num() > 0 => Err(self.next_block(&r)),
+            _ if keeps && !self.uploads => without_state(r),
+            _ => Ok(r),
+        });
+        match checked {
             Ok(inner) => {
                 binding.reply = Some(inner.context.clone());
+                binding.command = keeps.then(|| command_of(&inner));
                 Ok((inner, binding))
             }
             Err((context, response)) => {
@@ -1296,10 +1343,25 @@ impl<C: Cipher> Context<C> {
         }
     }
 
-    /// Server: from now on, [`Context::open_shared`] also gives you single blocks of an upload.
+    /// The kept answer that a request for a later block wants. The command does not run again.
+    fn next_block(&mut self, r: &Request) -> (ReplyContext, Response) {
+        let (command, tag) = (command_of(r), r.option(N::ETAG));
+        let found = self.answers.iter().rposition(|a| {
+            // Our clients say which one, for commands that run at the same time.
+            a.command == command && tag.is_none_or(|t| a.response.has_tag(t))
+        });
+        let gone = || Response::error(Code::REQUEST_ENTITY_INCOMPLETE, "the answer is gone");
+        let response = found.map_or_else(gone, |i| self.answers[i].response.clone());
+        (r.context.clone(), response)
+    }
+
+    /// Server: from now on, [`Context::open_shared`] also gives you single blocks.
     ///
-    /// You must join them: look at [`Request::block1`], keep the payload, and answer 2.31
-    /// (Continue) until the last block. Without this call, such a request gets 4.02.
+    /// You must join those of an upload: look at [`Request::block1`], keep the payload, and answer
+    /// 2.31 (Continue) until the last block. You must also keep each large answer to a method that
+    /// is not GET or FETCH: a request with a Block2 number above 0 wants the next part of it, so
+    /// seal the same answer again and do not run the command. If you cannot keep one, use
+    /// [`Binding::one_message`]. Without this call, such requests get 4.02.
     pub fn accept_blocks(&mut self) {
         self.uploads = true;
     }
@@ -1331,6 +1393,7 @@ impl<C: Cipher> Context<C> {
             own: Some(number..number + 1),
             newest: None,
             reply: Some(request.context.clone()),
+            command: None,
         };
         Some((self.state, binding))
     }
@@ -1351,6 +1414,15 @@ impl<C: Cipher> Context<C> {
         response: &Response,
     ) -> Result<Response, OscoreError> {
         let (text, notification) = split_response(binding.reply.as_ref(), response)?;
+        if let (Some(command), Some(reply)) = (binding.command.take(), &binding.reply) {
+            if reply.is_cut(response, &inner_policy(reply)) {
+                if self.answers.len() == MAX_ANSWERS {
+                    self.answers.pop_front();
+                }
+                let response = response.clone();
+                self.answers.push_back(Answer { command, response });
+            }
+        }
         // The nonce of the request is good for one response only.
         let own = match &mut binding.own {
             Some(numbers) => numbers

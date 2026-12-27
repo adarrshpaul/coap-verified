@@ -75,3 +75,21 @@ test('UDP does not amplify', async () => {
     server.close();
   }
 });
+
+test('a body above the limit is not read to its end', async () => {
+  let given = 0;
+  const body = new ReadableStream({ pull: (c) => (given++ < 100 ? c.enqueue(new Uint8Array(1024 * 1024)) : c.close()) });
+  const app = new CoapApp();
+  const r = await app.fetch(new Request('http://x/', { method: 'POST', body, duplex: 'half' }));
+  assert.equal(r.status, 413);
+  assert.ok(given < 10, `${given}`);
+  const large = { method: 'POST', headers: new Headers({ 'content-length': '3000000' }), arrayBuffer: () => assert.fail('read') };
+  assert.equal((await app.azure(large)).status, 413);
+});
+
+test('JSON that is not valid is a fault of the client, and each link attribute comes one time', async () => {
+  const app = new CoapApp().post('/a', (r) => r.json(), { rt: 'x', title: 'A' }).get('/a', () => 1, { rt: 'x y', title: 'B', obs: true });
+  const ask = (method, path, payload = '') => app.dispatch({ method, path, query: [], options: [], payload: Buffer.from(payload) });
+  assert.equal((await ask(2, ['a'], '{')).code, '4.00');
+  assert.equal((await ask(1, ['.well-known', 'core'])).text(), '</a>;rt="x y";title="A";obs');
+});

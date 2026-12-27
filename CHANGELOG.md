@@ -12,8 +12,15 @@
 
 ### Fixed
 - An encrypted command (OSCORE) with an answer above 512 bytes ran again for each block that a client asked for, and our own
-  clients reported an error after it ran. Now the answer is one message, and the outer server makes the blocks. `SecureApp`
-  keeps answers up to 600 bytes: a later copy of a command with a larger one gets 5.03.
+  clients reported an error after it ran. Now servers keep the last 8 large answers, and give the other blocks from there.
+  With `SecureApp` and answers above 8,000 bytes, the outer server makes the blocks: our clients can read them, libcoap cannot.
+- `SecureApp` refused encrypted uploads above 1,024 bytes over UDP. It forgot the answers of 4 requests at the same time. Now
+  it keeps the last 8.
+- `SecureApp` with `serveUdp` or `serve_udp`: clients can observe.
+- `RenewApp`: several first requests of a new client at the same time. Before, only one of them worked.
+- The clients in TypeScript and Python observe again if a state becomes stale, for example after a restart of the server.
+- TypeScript and Python: a body that is not JSON gets 4.00 and not 5.00, and `/.well-known/core` has each attribute one time.
+  `fetch` and `azure` stop to read a body at 2 MB.
 - The feature `dtls` stopped the program if it ran in the first second after the clock started, for example in Node.
 - `senml` in JSON changed integers outside the range of `i64` to floating-point numbers, in fields that RFC 8428 does not
   define. Now it keeps all integers that CBOR can write.

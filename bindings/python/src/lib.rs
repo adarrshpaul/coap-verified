@@ -310,6 +310,14 @@ fn sender_of<'py>(
 #[pyclass]
 struct OscoreBinding(oscore::Binding);
 
+#[pymethods]
+impl OscoreBinding {
+    /// The response is one encrypted message, also if it is large.
+    fn one_message(&mut self) {
+        self.0.one_message();
+    }
+}
+
 /// OSCORE keys of one device, for servers that share the state in a store.
 #[pyclass]
 struct OscoreKeys(Context);
@@ -368,10 +376,12 @@ impl OscoreKeys {
         py: Python<'py>,
         state: Option<Vec<u8>>,
         method: u8,
-        options: Options,
+        mut options: Options,
         payload: Vec<u8>,
         recognize: Vec<u16>,
     ) -> PyResult<Opened<'py>> {
+        // The server outside joined the blocks.
+        options.retain(|(n, _)| !matches!(*n, OptionNumber::BLOCK1 | OptionNumber::BLOCK2));
         let state = state.map_or(Ok(State::default()), |b| state_from(&b))?;
         let outer = request_from(method, options, payload, vec![OptionNumber::OSCORE])?;
         self.0.accept_blocks();

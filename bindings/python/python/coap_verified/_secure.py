@@ -19,15 +19,24 @@ from typing import Any, Awaitable, Callable, Dict, List, Optional, Protocol, Tup
 from urllib.parse import quote
 
 from . import _core
-from ._app import App, RawResponse, Sender
+from ._app import App, Observed, RawResponse, Response, Sender
 
 log = logging.getLogger("coap_verified")
 
 Record = Dict[str, Any]
 OSCORE, OBSERVE, BLOCK1, SIZE1 = 9, 6, 27, 60
-KEEP = 4
-# Bytes. Larger answers would make the record too large for some stores.
-MAX_KEPT = 600
+ETAG, URI_PATH, URI_QUERY, ACCEPT, BLOCK2 = 4, 11, 15, 17, 23
+KEEP = 8
+# Bytes of all kept answers. More would make the record too large for some stores.
+MAX_KEPT = 2400
+# Bytes of one block inside the encryption.
+BLOCK = 512
+# Large answers to commands that wait for requests for their next blocks.
+ANSWERS = 8
+# Bytes. A larger answer to a command is one message, and the server outside makes the blocks.
+MAX_ANSWER = 8000
+# An observer that ``serve_udp`` knows, and not ``push``.
+UDP = "udp "
 MAX_BLOCKS = 128
 MAX_OBSERVERS = 8
 
@@ -101,6 +110,27 @@ def _slot(key: str, num: int) -> str:
     return f"{key}-block-{num}"
 
 
+def _udp_target(sender: Sender) -> str:
+    return f"{UDP}{sender.port} {sender.host} {sender.token.hex()}"
+
+
+def _is_command(request: _core.RawRequest) -> bool:
+    """GET and FETCH change nothing, so they can run again for each block."""
+    return request[0] not in (1, 5)
+
+
+def _block2(request: _core.RawRequest) -> Tuple[int, int]:
+    """(number, size)"""
+    value = next((int.from_bytes(v, "big") for n, v in request[3] if n == BLOCK2), 7)
+    return value >> 4, min(BLOCK, 16 << (value & 7))
+
+
+def _command(request: _core.RawRequest) -> str:
+    """What a request for the next block repeats."""
+    same = [[n, v.hex()] for n, v in request[3] if n in (URI_PATH, URI_QUERY, ACCEPT)]
+    return hashlib.sha256(_json([request[0], same]).encode()).digest()[:16].hex()
+
+
 def _record_key(kid: bytes, context: Optional[bytes], device: DeviceKeys) -> str:
     """New keys for the same ID must not continue with the old numbers."""
     digest = hashlib.sha256(device.master_secret + b"\0" + device.master_salt).digest()[:8]
@@ -132,7 +162,7 @@ class SecureApp(App):
     wait: seconds that a repeated request waits for the first one.
     max_body: largest joined upload. An upload has at most 128 blocks.
     push: sends a notification to ``target``, see :meth:`notify`. Returns False if the connection
-        is gone. Without it, nobody can observe.
+        is gone. Clients of ``serve_udp`` can observe without it: call ``notify`` of the server.
     """
 
     _encrypted = True
@@ -164,7 +194,26 @@ class SecureApp(App):
         id: Optional[str] = None,
         sender: Optional[Sender] = None,
     ) -> RawResponse:
-        return await self.answer(raw)
+        target = _udp_target(sender) if can_observe and sender else None
+        found = _core.sender_of(raw[3])
+        # The server outside ends the observation for this too. The number inside can be the old one.
+        if target and found and any(n == OBSERVE and v == b"\1" for n, v in raw[3]):
+            await self.forget(found[0], target, found[1])
+        return await self._answer(raw, target)
+
+    async def _changed(self, to: Observed, path: List[str]) -> Optional[RawResponse]:
+        """The new state for an observer of ``serve_udp``."""
+        found = _core.sender_of(to.raw[3])
+        device = await self._device(*found) if found else None
+        if not found or not device:
+            return Response(code="4.01")._raw()
+        target = _udp_target(to.sender)
+        r = await self._notification(*found, device, target, _path_key(path))
+        if r is None:
+            return None
+        if not r[1]:
+            await self.forget(found[0], target, found[1])
+        return r[0]
 
     async def _load(self, key: str) -> Tuple[Optional[Record], Any]:
         stored = await _call(self._store.load, key)
@@ -176,6 +225,9 @@ class SecureApp(App):
 
     async def answer(self, raw: _core.RawRequest, target: Optional[str] = None) -> RawResponse:
         """Answers one encrypted request. ``target`` says how to reach the device later."""
+        return await self._answer(raw, target if self._push else None)
+
+    async def _answer(self, raw: _core.RawRequest, target: Optional[str]) -> RawResponse:
         method, _, _, options, payload = raw
         sender = _core.sender_of(options)
         if sender is None:
@@ -217,7 +269,7 @@ class SecureApp(App):
                     if step and step.part:
                         new["upload"] = step.part
                         # First the data, then the number. A block that nobody counts does no harm.
-                        await self._put(key, cipher, step.part["id"], step.num, request[4])
+                        await self._put(_slot(key, step.num), step.part["id"], cipher, request[4])
                     watch = self._watch(cipher, request, piv, target)
                     if watch is not None:
                         # Before the handler reads the state: so no change is missed.
@@ -226,9 +278,15 @@ class SecureApp(App):
                 if await self._claimed(key, new, version, id, by):
                     if refusal is not None:
                         return await self._keep(key, id, refusal)
-                    assert request is not None and binding is not None
+                    assert request is not None and binding is not None and piv is not None
                     # From here, no other server can run this request.
-                    r = await self._run(step, request, device.name, bool(watch), id)
+                    num, size = _block2(request)
+                    if _is_command(request) and num:
+                        r = await self._kept(key, cipher, request)
+                    else:
+                        r = await self._run(step, request, device.name, bool(watch), id)
+                        if _is_command(request) and len(r[2]) > size:
+                            r = await self._keep_large(key, cipher, request, binding, r)
                     observed = any(n == OBSERVE for n, _ in r[1])
                     sealed = keys.seal(binding, *r)
                     return await self._keep(key, id, sealed, target if watch and not observed else None)
@@ -300,10 +358,9 @@ class SecureApp(App):
             return again
         return _Step(body=b"".join(p for p in parts if p) + payload)
 
-    async def _put(self, key: str, cipher: _core.StoreCipher, upload: str, num: int, data: bytes) -> None:
+    async def _put(self, place: str, name: str, cipher: _core.StoreCipher, data: bytes) -> None:
         """Keeps one block. A late write over a block of the next upload does not open there."""
-        place = _slot(key, num)
-        sealed = cipher.seal(secrets.token_bytes(13), f"{place} {upload}", data).hex()
+        sealed = cipher.seal(secrets.token_bytes(13), f"{place} {name}", data).hex()
         for i in range(20):
             row = await _call(self._store.load, place)
             if row and row[0] == sealed:
@@ -313,13 +370,67 @@ class SecureApp(App):
             await asyncio.sleep(random.random() * 0.02 * (i + 1))
         raise RuntimeError("the block changes too often")
 
+    async def _keep_large(
+        self,
+        key: str,
+        cipher: _core.StoreCipher,
+        request: _core.RawRequest,
+        binding: _core.OscoreBinding,
+        r: RawResponse,
+    ) -> RawResponse:
+        """Keeps a large answer to a command, so that requests for its next blocks do not run it
+        again."""
+        code, options, payload = r
+        if not any(n == ETAG for n, _ in options):
+            options = [*options, (ETAG, hashlib.sha256(payload).digest()[:8])]
+        number = 0
+
+        def count(record: Optional[Record]) -> Optional[Record]:
+            nonlocal number
+            number = (record or {}).get("large", 0)
+            return {**record, "large": number + 1} if record else None
+
+        kept = len(payload) <= MAX_ANSWER
+        try:
+            if kept:
+                await self._change(key, count)
+                text = f"{code >> 5}.{code & 31:02}"
+                data = _json([number, text, [[n, v.hex()] for n, v in options]]).encode() + b"\n" + payload
+                await self._put(f"{key}-answer-{number % ANSWERS}", _command(request), cipher, data)
+        except Exception:
+            log.exception("CoAP answer not stored")
+            kept = False
+        if not kept:
+            # libcoap cannot read this, but the others get the answer.
+            binding.one_message()
+        return code, options, payload
+
+    async def _kept(self, key: str, cipher: _core.StoreCipher, request: _core.RawRequest) -> RawResponse:
+        """The kept answer that a request for a later block wants."""
+        command = _command(request)
+        tag = next((v.hex() for n, v in request[3] if n == ETAG), None)
+        places = [f"{key}-answer-{i}" for i in range(ANSWERS)]
+        rows = await asyncio.gather(*(_call(self._store.load, p) for p in places))
+        newest, found = -1, _refusal(0x88, "the answer is gone")
+        for place, row in zip(places, rows):
+            data = row and cipher.open(f"{place} {command}", bytes.fromhex(row[0]))
+            if not data:
+                continue
+            head, _, payload = data.partition(b"\n")
+            number, code, options = json.loads(head)
+            if number > newest and (tag is None or [ETAG, tag] in options):
+                newest = number
+                pairs = [(n, bytes.fromhex(v)) for n, v in options]
+                found = int(code[0]) << 5 | int(code[2:]), pairs, payload
+        return found
+
     def _watch(
         self, cipher: _core.StoreCipher, request: _core.RawRequest, piv: bytes, target: Optional[str]
     ) -> Optional[List[Record]]:
         """None: the request says nothing about observing. Empty: the device stops to observe."""
         method, path, _, options, payload = request
         value = next((v for n, v in options if n == OBSERVE), None)
-        if value is None or target is None or self._push is None:
+        if value is None or target is None:
             return None
         number = int.from_bytes(value, "big")
         if number:
@@ -342,19 +453,30 @@ class SecureApp(App):
         record, _ = await self._load(key)
         sent = 0
         for target in [o["target"] for o in (record or {}).get("observers", []) if o["path"] == wanted]:
-            keys, cipher = self._crypto(kid, kid_context, device)
-            claim = await self._claim_number(key, keys, cipher, target, wanted)
-            if claim is None:
+            if target.startswith(UDP):
                 continue
-            request, binding = claim
-            r = await self._app._dispatch(request, device.name, True)
-            goes_on = any(n == OBSERVE for n, _ in r[1])
-            delivered = await _call(self._push, target, keys.seal(binding, *r))
+            r = await self._notification(kid, kid_context, device, target, wanted)
+            if r is None:
+                continue
+            message, goes_on = r
+            delivered = await _call(self._push, target, message)
             sent += bool(delivered)
             # The connection is gone, or the resource is (RFC 7641 section 4.2).
             if not delivered or not goes_on:
                 await self.forget(kid, target, kid_context)
         return sent
+
+    async def _notification(
+        self, kid: bytes, context: Optional[bytes], device: DeviceKeys, target: str, path: str
+    ) -> Optional[Tuple[RawResponse, bool]]:
+        """The new state, encrypted, and if the observation goes on."""
+        keys, cipher = self._crypto(kid, context, device)
+        claim = await self._claim_number(_record_key(kid, context, device), keys, cipher, target, path)
+        if claim is None:
+            return None
+        request, binding = claim
+        r = await self._app._dispatch(request, device.name, True)
+        return keys.seal(binding, *r), any(n == OBSERVE for n, _ in r[1])
 
     async def _claim_number(
         self, key: str, keys: _core.OscoreKeys, cipher: _core.StoreCipher, target: str, path: str
@@ -405,15 +527,20 @@ class SecureApp(App):
     ) -> RawResponse:
         """Keeps the answer for a repeated request. The answer also goes out if this fails.
 
-        A repetition of a request with a large answer gets 5.03, and does not run again.
+        If there are too many large ones, a repetition of an old request gets 5.03, and does not
+        run again.
         """
 
         def edit(record: Optional[Record]) -> Optional[Record]:
             entry = next((r for r in record["requests"] if r["id"] == id), None) if record else None
             if not record or not entry:
                 return None
-            large = len(answer[2]) > MAX_KEPT
-            entry["answer"] = _pack(_refusal(0xA3, "the result is too large to repeat") if large else answer)
+            entry["answer"] = _pack(answer)
+            size = 0
+            for r in reversed(record["requests"]):
+                size += len(r["answer"]["payload"]) // 2 if r.get("answer") else 0
+                if r.get("answer") and size > MAX_KEPT:
+                    r["answer"] = _pack(_refusal(0xA3, "the result is not kept"))
             if not_observed is not None:
                 record["observers"] = [o for o in record.get("observers", []) if o["target"] != not_observed]
             return record
