@@ -87,7 +87,8 @@ gateway must run on a server: use AWS or Google Cloud with `function_url`, see [
      not the one of `gcloud config`.
 3. **Gateway image:** if `ghcr.io/adarrshpaul/coap-gateway:0.3.0` does not exist, the person needs their own. Without
    Docker: fork this repository, turn on Actions in the fork, push the tag `gateway-v0.3.0`, and make the package
-   `coap-gateway` public. AWS needs an Arm image; this way makes one for Arm and one for Intel. Ask before each of these steps. Do not use the image of somebody they do not know.
+   `coap-gateway` public. AWS needs an Arm image; this way makes one for Arm and one for Intel. Ask before each of these
+   steps. Do not use the image of somebody they do not know.
 4. **Function:**
 
    ```bash
@@ -122,10 +123,10 @@ gateway must run on a server: use AWS or Google Cloud with `function_url`, see [
    python3 ../community/check.py aws
    ```
 
-9. **Remove a test:** ask, then run it. [`docs/CLOUD.md`](docs/CLOUD.md#test-it-in-your-account) says what stays.
+9. **Remove a test:** ask first. It takes about 5 minutes on AWS. [`docs/CLOUD.md`](docs/CLOUD.md#test-it-in-your-account) says what stays.
 
    ```bash
-   tofu destroy
+   tofu destroy -auto-approve
    ```
 
 For real devices, change `devices` to their names, and keep the state in an encrypted remote backend: it holds all keys.

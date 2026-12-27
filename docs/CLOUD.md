@@ -160,4 +160,5 @@ We add each result to this page, with its date and commit.
 | Cloudflare: push over a WebSocket on `workers.dev` | 2026-12-25 | `43f68ee` | All 8 checks of `worker_sockets.mjs` passed, one with 12 quiet seconds |
 | Cloudflare: UDP directly to the Worker (Spectrum) | | | Not tested: needs a paid add-on |
 | AWS (`us-east-1`): load balancer, two gateways on Fargate, Lambda, DynamoDB, with OSCORE | 2026-12-27 | `0161df8` | All 7 checks of `check.py` passed, after a first try that was too early (see above). 20 requests, each with a new session: median 2.1 s, slowest 2.4 s, from one place far from the region. One client address, so this did not test the work between the two gateways |
+| AWS, the same parts, with the steps of [`AGENTS.md`](../AGENTS.md) | 2026-12-27 | `379e8e3`, gateway image from `0161df8` | All 7 checks of `check.py` passed on the first try, after 5 minutes of waiting. 20 requests, each with a new session: median 1.3 s, slowest 2.2 s. One client address again. Made in 3 minutes and removed in 5 |
 | Azure, Google Cloud | | | Not tested |
