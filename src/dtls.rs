@@ -265,8 +265,8 @@ impl DtlsClient {
         if key.len() < MIN_KEY {
             return Err(DtlsError::WeakKey);
         }
-        let key = key.to_vec();
-        let keys = Keys::new(move |_| Some(key.clone()));
+        let key = zeroize::Zeroizing::new(key.to_vec());
+        let keys = Keys::new(move |_| Some(key.to_vec()));
         let config = config().with_psk_client(identity.to_vec(), keys).build()?;
         Ok(Self::start(config, None, now))
     }

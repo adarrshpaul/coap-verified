@@ -47,7 +47,7 @@ pub struct CryptoContext {
     server_mac_key: Option<Buf>,
 
     /// Master secret
-    master_secret: Option<ArrayVec<u8, 128>>,
+    master_secret: Option<Buf>,
 
     /// Pre-master secret (temporary)
     pre_master_secret: Option<Buf>,
@@ -62,7 +62,7 @@ pub struct CryptoContext {
     auth: AuthMode,
 
     /// Resolved PSK value (set during handshake after identity exchange)
-    psk: Option<Vec<u8>>,
+    psk: Option<Buf>,
 
     /// Client random (needed for SRTP key export per RFC 5705)
     client_random: Option<ArrayVec<u8, 32>>,
@@ -152,7 +152,7 @@ impl CryptoContext {
 
     /// Set the resolved PSK value for this session.
     pub fn set_psk(&mut self, psk: Vec<u8>) {
-        self.psk = Some(psk);
+        self.psk = Some(psk.to_buf());
     }
 
     /// Compute PSK pre-master secret per RFC 4279 §2.
@@ -261,11 +261,7 @@ impl CryptoContext {
             scratch,
             hash,
         )?;
-        let mut master_secret = ArrayVec::new();
-        master_secret
-            .try_extend_from_slice(out)
-            .map_err(|_| CryptoError::MasterSecretTooLong)?;
-        self.master_secret = Some(master_secret);
+        self.master_secret = Some(out.to_buf());
         // Clear pre-master secret after use (security measure)
         self.pre_master_secret = None;
         Ok(())

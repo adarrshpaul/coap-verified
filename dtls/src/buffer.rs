@@ -8,6 +8,8 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::ops::{Deref, DerefMut};
 
+use zeroize::Zeroizing;
+
 /// Buffer pool for reusing allocated buffers.
 ///
 /// This pool manages a collection of reusable `Buf` instances to reduce allocations
@@ -55,9 +57,10 @@ impl fmt::Debug for BufferPool {
 /// and integrates with dimpl's buffer pooling system.
 /// When filling a borrowed `&mut Buf`, mutate its contents instead of replacing
 /// the buffer so its pool provenance is preserved.
+/// Many buffers have secrets, so the memory is erased when it is given back.
 #[derive(Default)]
 pub struct Buf {
-    data: Vec<u8>,
+    data: Zeroizing<Vec<u8>>,
     from_pool: bool,
 }
 
@@ -75,31 +78,46 @@ impl Buf {
         self.data.clear();
     }
 
+    /// Makes room for more bytes. `Vec` alone would leave the old bytes in the memory that it
+    /// gives back.
+    fn grow(&mut self, more: usize) {
+        let needed = self.data.len() + more;
+        if needed > self.data.capacity() {
+            let size = needed.max(self.data.capacity() * 2).max(64);
+            let mut data = Zeroizing::new(Vec::with_capacity(size));
+            data.extend_from_slice(&self.data);
+            self.data = data;
+        }
+    }
+
     /// Extend the buffer with a slice of bytes.
     pub fn extend_from_slice(&mut self, other: &[u8]) {
+        self.grow(other.len());
         self.data.extend_from_slice(other);
     }
 
     /// Push a single byte onto the buffer.
     pub fn push(&mut self, byte: u8) {
+        self.grow(1);
         self.data.push(byte);
     }
 
     /// Resize the buffer to the specified length, filling with the given value.
     pub fn resize(&mut self, len: usize, value: u8) {
+        self.grow(len.saturating_sub(self.data.len()));
         self.data.resize(len, value);
     }
 
     /// Convert the buffer into the underlying `Vec<u8>`.
-    pub fn into_vec(self) -> Vec<u8> {
-        self.data
+    pub fn into_vec(mut self) -> Vec<u8> {
+        std::mem::take(&mut *self.data)
     }
 }
 
 // aws-lc-rs AEAD operations require Extend<&u8> for appending authentication tags
 impl<'a> Extend<&'a u8> for Buf {
     fn extend<T: IntoIterator<Item = &'a u8>>(&mut self, iter: T) {
-        self.data.extend(iter.into_iter().copied());
+        iter.into_iter().for_each(|byte| self.push(*byte));
     }
 }
 
@@ -146,7 +164,7 @@ pub trait ToBuf {
 impl ToBuf for Vec<u8> {
     fn to_buf(self) -> Buf {
         Buf {
-            data: self,
+            data: Zeroizing::new(self),
             from_pool: false,
         }
     }

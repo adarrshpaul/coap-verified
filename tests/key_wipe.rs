@@ -213,4 +213,26 @@ fn freed_memory_has_no_keys() {
     ];
     let (_, found) = run(&keys);
     assert_eq!(found, [""; 0]);
+
+    // DTLS, both sides. The key is also a part of the secret that all other keys come from.
+    #[cfg(feature = "dtls")]
+    {
+        const KEY: &[u8; 16] = b"a key of 16 byte";
+        let found = leaks(&[("shared key", KEY)], || {
+            use coap_verified::dtls::{ClientEvent, DtlsClient, DtlsServer, Limits};
+            let mut server = DtlsServer::new(Limits::default(), |_| Some(KEY.to_vec()), 0);
+            let server = server.as_mut().unwrap();
+            let mut client = DtlsClient::new(b"lamp", KEY, 0).unwrap();
+            for _ in 0..4 {
+                while let Some(d) = client.transmit() {
+                    server.receive(1, &d, 0);
+                }
+                while let Some((_, d)) = server.transmit() {
+                    client.receive(&d, 0);
+                }
+            }
+            assert_eq!(client.event(), Some(ClientEvent::Connected));
+        });
+        assert_eq!(found, [""; 0]);
+    }
 }
