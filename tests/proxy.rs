@@ -459,6 +459,75 @@ fn equal_requests_wait_for_one_answer() {
     assert_eq!(net.asked["a"], 5);
 }
 
+#[test]
+fn an_answer_from_before_a_change_is_not_kept() {
+    let mut proxy = Proxy::<u8, &str>::new(settings(), 7);
+    // Gives what the proxy sends to the server, or to the client if it already has the answer.
+    let ask = |proxy: &mut Proxy<u8, &'static str>, who: u8, code| {
+        let mut m = request(code, "coap://a/x").token(&[who]);
+        m.message_id.0 = who.into();
+        proxy.receive_client(who, &m.to_vec().unwrap(), 0);
+        while let Some(action) = proxy.action() {
+            match action {
+                Action::Request(id, r, _) => proxy.forward(id, &r, "a", 0),
+                Action::ToServer(_, b) | Action::ToClient(_, b) => return Message::parse(&b).ok(),
+            }
+        }
+        None
+    };
+    let answer = |proxy: &mut Proxy<u8, &'static str>, to: &Message, code, text: &[u8]| {
+        let ack = Message::new(Type::Acknowledgement, code, to.message_id.0);
+        let ack = if code == Code::EMPTY {
+            ack
+        } else {
+            ack.token(&to.token).payload(text)
+        };
+        proxy.receive_server("a", &ack.to_vec().unwrap(), 0);
+        while proxy.action().is_some() {}
+    };
+    // The server has the first question and needs time.
+    let slow = ask(&mut proxy, 1, Code::GET).unwrap();
+    answer(&mut proxy, &slow, Code::EMPTY, b"");
+    let put = ask(&mut proxy, 2, Code::PUT).unwrap();
+    answer(&mut proxy, &put, Code::CHANGED, b"");
+    // This client must not wait for the old answer.
+    let after = ask(&mut proxy, 3, Code::GET).expect("a new question");
+    let mut late = Message::new(Type::NonConfirmable, Code::CONTENT, 9).payload(b"old");
+    late.token.clone_from(&slow.token);
+    proxy.receive_server("a", &late.to_vec().unwrap(), 0);
+    while proxy.action().is_some() {}
+    let next = ask(&mut proxy, 4, Code::GET);
+    assert!(
+        next.is_none_or(|m| m.payload != b"old"),
+        "the old answer is stored"
+    );
+    answer(&mut proxy, &after, Code::CONTENT, b"new");
+    assert_eq!(ask(&mut proxy, 5, Code::GET).unwrap().payload, b"new");
+}
+
+#[test]
+fn a_stored_answer_that_goes_during_its_check_is_asked_again() {
+    let mut settings = settings();
+    settings.max_cache_entries = 1;
+    let mut net = Net::new(settings);
+    for name in ["a", "b"] {
+        net.server(name, |r| match r.option(N::ETAG) {
+            Some(_) => Response::new(Code::VALID).option(N::ETAG, &[1]),
+            None => text("body")
+                .option(N::ETAG, &[1])
+                .option_uint(N::MAX_AGE, 1),
+        });
+    }
+    net.ask(1, get("coap://a/x"));
+    net.wait(5_000);
+    let handler = net.servers.get_mut("a").unwrap().1.take();
+    let check = net.send(1, get("coap://a/x"));
+    net.ask(2, get("coap://b/y"));
+    net.servers.get_mut("a").unwrap().1 = handler;
+    net.wait(10_000);
+    assert_eq!(net.result(check).unwrap().payload, b"body");
+}
+
 /// Two proxies that send requests to each other.
 #[test]
 fn a_loop_ends_and_names_the_proxies() {
