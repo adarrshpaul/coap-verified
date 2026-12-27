@@ -142,8 +142,8 @@ in a real account, [please send the result](docs/CLOUD.md), good or bad.
 | Azure Functions | `app.azure` | `app.azure_function` | unit tests (TypeScript only) |
 | Google Cloud Run functions | `app.node` | `app.cloud_function` | unit tests with sample requests |
 
-The table says how CI checks each one. In a real cloud account, only Workers has run, behind the gateway and over
-WebSockets: [results](docs/CLOUD.md#results). Complete examples:
+The table says how CI checks each one. In a real cloud account, only Lambda and Workers have run, Workers behind
+the gateway and over WebSockets: [results](docs/CLOUD.md#results). Complete examples:
 [TypeScript](examples/typescript), [Python](examples/python).
 
 ### UDP on Cloudflare Workers, without the gateway

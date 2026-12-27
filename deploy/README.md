@@ -6,8 +6,9 @@ device ──DTLS/UDP──▶ coap-gateway ──HTTPS──▶ your function
                      Azure or any server      or Cloudflare
 ```
 
-> **These modules have not run in a real cloud account yet.** The tests use mock cloud APIs. Try them in a
-> test account first, and read the plan before you apply it. They create resources that cost money.
+> **Only the AWS module has run in a real cloud account**, for one short test ([results](../docs/CLOUD.md#results)). The
+> other tests use mock cloud APIs. Try the modules in a test account first, and read the plan before you apply it. They
+> create resources that cost money.
 
 [Which cloud to choose, and what is missing](../docs/CLOUD.md). For serverless UDP we recommend Cloudflare, which needs no
 gateway but has no DTLS.

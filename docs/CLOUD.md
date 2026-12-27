@@ -3,7 +3,7 @@
 A device talks CoAP over UDP and changes its address when it sleeps or moves. Load balancers and serverless platforms
 do not expect that. This page says what we recommend, what we built for it, and what is missing.
 
-**Only the Cloudflare Worker has run in a real cloud account, and not with direct UDP** ([results](#results)). The other tests use the real programs on one computer, emulators and
+**Only AWS and the Cloudflare Worker have run in a real cloud account, the Worker not with direct UDP** ([results](#results)). The other tests use the real programs on one computer, emulators and
 mock cloud APIs. [You can help with that](#test-it-in-your-account).
 
 ## What to use
@@ -119,6 +119,11 @@ image: there is no public image yet, so you build it first.
    tofu destroy
    ```
 
+**On AWS**, a new load balancer needs some minutes before it sends packets. In our run, the first check failed for this
+reason, and both addresses answered about 5 minutes after the load balancer was made. If the first request gets no
+answer, wait and run the check again. `tofu destroy` leaves the log group `/aws/lambda/coap-function`, which Lambda
+makes itself. AWS keeps the three deleted secrets for 7 days.
+
 **Cloudflare, push over a WebSocket.** This part does not use Spectrum. Build the package first (`npm ci && npm run build` in
 `bindings/typescript`). Deploy the example as below, with a third name `push1` in the secret `DEVICES` (a name has at most 7 bytes), and set the secret
 `COAP_TOKEN`. The check starts its encryption numbers at zero, so **each run needs a new key** for this name. Then run:
@@ -154,4 +159,5 @@ We add each result to this page, with its date and commit.
 | Cloudflare: Workers, Durable Objects. UDP to `coap-gateway` on one computer, HTTPS from there | 2026-12-25 | `43f68ee` | All 6 checks of `worker_devices.mjs` passed, two times. 40 requests one after the other: median 199 ms, slowest 242 ms, from one place |
 | Cloudflare: push over a WebSocket on `workers.dev` | 2026-12-25 | `43f68ee` | All 8 checks of `worker_sockets.mjs` passed, one with 12 quiet seconds |
 | Cloudflare: UDP directly to the Worker (Spectrum) | | | Not tested: needs a paid add-on |
-| AWS, Azure, Google Cloud | | | Not tested |
+| AWS (`us-east-1`): load balancer, two gateways on Fargate, Lambda, DynamoDB, with OSCORE | 2026-12-27 | `0161df8` | All 7 checks of `check.py` passed, after a first try that was too early (see above). 20 requests, each with a new session: median 2.1 s, slowest 2.4 s, from one place far from the region. One client address, so this did not test the work between the two gateways |
+| Azure, Google Cloud | | | Not tested |

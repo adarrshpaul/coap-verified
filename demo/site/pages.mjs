@@ -145,7 +145,7 @@ ${rows.map((r) => `<details id="fault-${r.id}"><summary>${r.title}</summary><p>$
 <section id="edge"><h2>What works without a memory</h2>
 <p>A function in the cloud forgets everything between two packets. Some parts do not mind. Others need a place that remembers.</p>
 <div class="scroll" tabindex="0" role="group" aria-label="Edge and state"><table class="doc edge"><thead><tr><th scope="col">Part</th><th scope="col">Alone in a function</th><th scope="col">Where the state lives</th><th scope="col">Look here</th></tr></thead><tbody>${readiness.map((r) => `<tr><th scope="row">${r.part}</th><td>${r.edge}</td><td>${r.state}</td><td><a href="${blob(r.path)}"><code>${r.path.split('/').pop()}</code></a></td></tr>`).join('')}</tbody></table></div>
-<p>In a real cloud account, only Cloudflare Workers has run, without direct UDP. <a href="${blob('docs/CLOUD.md')}#results">Results for each cloud</a>.</p></section>
+<p>In a real cloud account, only AWS and Cloudflare Workers have run, Workers without direct UDP. <a href="${blob('docs/CLOUD.md')}#results">Results for each cloud</a>.</p></section>
 ${groups.map((g) => `<section id="rfc${g.rfc}"><h2><a href="https://www.rfc-editor.org/rfc/rfc${g.rfc}">RFC ${g.rfc}</a> ${g.title}</h2>
 <div class="scroll" tabindex="0" role="group" aria-label="RFC ${g.rfc}"><table class="clauses"><thead><tr><th scope="col">Section</th><th scope="col">Rule</th><th scope="col">Evidence</th><th scope="col">Tests</th></tr></thead><tbody>${g.clauses.map((c) => clauseRow(g, c)).join('')}</tbody></table></div></section>`).join('\n')}`;
 
