@@ -3,6 +3,15 @@
 # Needs Rust, Node 20 or later, wasm-pack and coap-client (libcoap).
 set -eu
 cd "$(dirname "$0")/../.."
+missing=
+need() { command -v "$1" > /dev/null || missing="$missing
+  $1: $2"; }
+need cargo https://rustup.rs
+need npm 'https://nodejs.org, version 20 or later'
+need openssl https://openssl-library.org
+need coap-client 'libcoap with OpenSSL, https://libcoap.net'
+[ -f bindings/typescript/dist/index.js ] || need wasm-pack 'cargo install wasm-pack'
+[ -z "$missing" ] || { echo "Install these first:$missing" >&2; exit 1; }
 [ -f bindings/typescript/dist/index.js ] || (cd bindings/typescript && npm ci && npm run build)
 (cd deploy/function && npm install --silent --no-audit --no-fund)
 cargo build --release -p coap-gateway
