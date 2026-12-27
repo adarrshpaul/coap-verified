@@ -47,6 +47,7 @@ export abstract class SealedApp extends CoapApp {
   override readonly encrypted: boolean = true;
   readonly #app: CoapApp;
   readonly #watches = new Map<string, Watch>();
+  #lookAt = 64;
 
   constructor(app: CoapApp) {
     super({ recognize: [OSCORE], discovery: false });
@@ -81,6 +82,11 @@ export abstract class SealedApp extends CoapApp {
         this.#watches.get(key)?.opened.forget();
         this.#watches.set(key, { opened, from, seen: false, since: Date.now() });
         keep = true;
+        // Without this, those that ended stay. Not each time: that is slow with many.
+        if (this.#watches.size > this.#lookAt) {
+          for (const host of this.hosts) this.#open(host);
+          this.#lookAt = Math.max(64, 2 * this.#watches.size);
+        }
       }
       return toCoap(sealed);
     } finally {

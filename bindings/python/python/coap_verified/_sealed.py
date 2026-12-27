@@ -63,6 +63,7 @@ class SealedApp(App):
         super().__init__(recognize=[OSCORE], discovery=False)
         self._app = app
         self._watches: Dict[Sender, _Watch] = {}
+        self._look_at = 64
 
     async def _open(self, raw: _core.RawRequest) -> Tuple[Optional[Opened], Optional[RawResponse]]:
         """The request inside, or the answer to one that cannot be opened."""
@@ -94,6 +95,11 @@ class SealedApp(App):
                     old.opened.forget()
                 self._watches[sender] = _Watch(opened, sender, time.monotonic())
                 keep = True
+                # Without this, those that ended stay. Not each time: that is slow with many.
+                if len(self._watches) > self._look_at:
+                    for host in self._hosts:
+                        self._open_watches(host)
+                    self._look_at = max(64, 2 * len(self._watches))
             return sealed
         finally:
             if not keep:
