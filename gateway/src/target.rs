@@ -118,7 +118,71 @@ impl Targets {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::time::Instant;
+
     use super::*;
+
+    /// A function that sends `head` and one byte of the answer 2.05 every `pause`, `count` bytes in total.
+    fn drip(head: &'static str, pause: Duration, count: usize) -> Targets {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.read(&mut [0; 4096]);
+            let _ = stream.write_all(head.as_bytes());
+            // An acknowledgement 2.05 with the payload "ok", then zeros.
+            let answer = [0x60, 0x45, 0, 1, 0xff, b'o', b'k'];
+            for byte in answer.into_iter().chain(std::iter::repeat(0)).take(count) {
+                std::thread::sleep(pause);
+                if stream.write_all(&[byte]).is_err() {
+                    return;
+                }
+            }
+        });
+        let route = Route {
+            path: Vec::new(),
+            url: url.parse().unwrap(),
+            token: None,
+        };
+        Targets::new(vec![route], Duration::from_millis(500), 65_536).unwrap()
+    }
+
+    async fn ask(targets: &Targets) -> (Response, Duration) {
+        let get = Message::new(coap_verified::Type::Confirmable, Code::GET, 1);
+        let accepted = coap_verified::server::accept(&get.to_vec().unwrap(), &Default::default());
+        let coap_verified::server::Incoming::Request(request) = accepted else {
+            panic!("a correct request");
+        };
+        let start = Instant::now();
+        let response = targets.call(&request, None).await;
+        (response, start.elapsed())
+    }
+
+    #[tokio::test]
+    async fn a_function_that_answers_byte_by_byte_cannot_hold_a_request() {
+        const WHOLE: &str = "HTTP/1.1 200 OK\r\ncontent-length: 7\r\n\r\n";
+        let ms = Duration::from_millis;
+
+        let (response, _) = ask(&drip(WHOLE, ms(10), 7)).await;
+        assert_eq!(
+            (response.code, &response.payload[..]),
+            (Code::CONTENT, &b"ok"[..])
+        );
+
+        // Each byte comes in time, but the answer does not. In the body, then in the headers.
+        let long = "HTTP/1.1 200 OK\r\ncontent-length: 9999\r\n\r\n";
+        for head in [long, "HTTP/1.1 200 OK\r\nx: "] {
+            let (response, time) = ask(&drip(head, ms(50), 100)).await;
+            assert_eq!(response.code, Code::GATEWAY_TIMEOUT);
+            assert!(time < ms(2000), "{time:?}");
+        }
+
+        // The function stops in the middle.
+        let (response, _) = ask(&drip(WHOLE, ms(1), 4)).await;
+        assert_eq!(response.code, Code::BAD_GATEWAY);
+    }
 
     #[test]
     fn a_busy_platform_tells_devices_to_come_back_at_different_times() {

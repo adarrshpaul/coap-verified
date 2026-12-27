@@ -33,6 +33,10 @@ cargo run --example client -- 127.0.0.1:5683 get temperature
 It answers `2.05 Content` and `22.3 C`. For the full setup with DTLS, a gateway and a function on your own computer, run
 `deploy/local/try.sh`.
 
+Do you use an AI assistant? Give it this sentence:
+
+> Read https://github.com/adarrshpaul/coap-verified/blob/main/AGENTS.md and help me to try this library, then to deploy it.
+
 ## A handler
 
 ```ts
