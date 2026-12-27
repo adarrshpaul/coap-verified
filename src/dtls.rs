@@ -937,4 +937,83 @@ mod tests {
             assert!(server.by_address.is_empty() && server.by_connection_id.is_empty());
         }
     }
+
+    /// Devices log in, move, restart, share addresses and go away. The four tables always agree.
+    #[test]
+    fn the_tables_agree_after_each_step() {
+        let mut moves = 0;
+        for seed in 1..=20_u64 {
+            let mut random = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            let mut below = |n: u64| {
+                random ^= random << 13;
+                random ^= random >> 7;
+                random ^= random << 17;
+                (random >> 11) % n
+            };
+            let limits = Limits {
+                sessions: 4,
+                handshakes: 2,
+                ..Limits::default()
+            };
+            let key = |_: &[u8]| Some(alloc::vec![7; MIN_KEY]);
+            let mut server = DtlsServer::new(limits, key, 0).unwrap();
+            let mut now = 0;
+            // The address of each device now. Two devices can have the same one.
+            let mut devices: Vec<(u64, DtlsClient)> = Vec::new();
+            for _ in 0..300 {
+                let which = below(devices.len().max(1) as u64) as usize;
+                match below(12) {
+                    0..=2 if devices.len() < 8 => {
+                        let name = [b'a' + below(4) as u8];
+                        let client = DtlsClient::new(&name, &[7; MIN_KEY], now).unwrap();
+                        devices.push((below(5), client));
+                    }
+                    3 if !devices.is_empty() => drop(devices.swap_remove(which)),
+                    4 | 5 if !devices.is_empty() => devices[which].0 = below(5),
+                    6 => now += below(40) * 1000,
+                    7 if below(4) == 0 => server.revoke(&[b'a' + below(4) as u8]),
+                    8 if below(4) == 0 => {
+                        if let Some(id) = server.sessions.keys().next().copied() {
+                            server.close(id);
+                        }
+                    }
+                    _ if !devices.is_empty() => {
+                        devices[which].1.send(b"x", now);
+                    }
+                    _ => {}
+                }
+                server.poll(now);
+                for (port, client) in &mut devices {
+                    client.poll(now);
+                    while let Some(d) = client.transmit() {
+                        server.receive(*port, &d, now);
+                    }
+                }
+                while let Some((to, d)) = server.transmit() {
+                    for (_, client) in devices.iter_mut().filter(|(port, _)| *port == to) {
+                        client.receive(&d, now);
+                    }
+                }
+                while let Some(event) = server.event() {
+                    moves += u32::from(matches!(event, ServerEvent::Moved(_)));
+                }
+                for (address, id) in &server.by_address {
+                    assert_eq!(server.sessions[id].address, *address);
+                }
+                for (own, id) in &server.by_connection_id {
+                    assert_eq!(server.sessions[id].connection_id, Some(*own));
+                }
+                let with_id = server
+                    .sessions
+                    .values()
+                    .filter(|s| s.connection_id.is_some());
+                assert_eq!(server.by_connection_id.len(), with_id.count());
+                assert!(server.sessions.len() <= 4 && server.handshakes.len() <= 2);
+            }
+            server.poll(now + 100 * Limits::default().idle);
+            assert!(server.is_empty() && server.handshakes.is_empty());
+            assert!(server.by_address.is_empty() && server.by_connection_id.is_empty());
+        }
+        assert!(moves > 50, "{moves}: the test is too easy");
+    }
 }
