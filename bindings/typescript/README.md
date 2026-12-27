@@ -26,11 +26,12 @@ import { connect } from 'coap-verified/client';
 
 const lamp = await connect('coap://192.0.2.7');
 console.log((await lamp.get('/light')).text());
-for await (const { response } of lamp.observe('/light')) console.log(response.text());
+for await (const { response, stale } of lamp.observe('/light')) console.log(stale ? 'no news' : response.text());
 ```
 
 It repeats lost messages and joins large bodies. `keys` or `login` encrypt each request with OSCORE. The client needs Node
-and UDP.
+and UDP. Version 0.2.0 on npm does not have it yet. During one large encrypted
+upload, send fewer than 32 other requests: else the server refuses the upload as too old (RFC 8613 section 7.4).
 
 ## DTLS
 

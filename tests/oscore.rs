@@ -689,3 +689,84 @@ fn a_payload_without_a_meaning_is_ignored_inside_oscore() {
         assert_eq!(answer.payload.is_empty(), none, "{code}");
     }
 }
+
+/// A client that asks for the next block of an answer must not start the command again.
+/// Asks for the first block, and then for each next one. Returns the body and how often it ran.
+fn all_blocks(method: Code, device: &mut Context, server: &mut Context) -> (Vec<u8>, usize) {
+    let (mut body, mut runs) = (Vec::new(), 0);
+    for num in 0u8..6 {
+        let mut ask = Message::new(Type::Confirmable, method, num.into()).option(N::URI_PATH, b"a");
+        if num > 0 {
+            ask = ask.option(N::BLOCK2, &[num << 4 | 5]);
+        }
+        let (m, mut mine) = device.protect_request(&ask).unwrap();
+        let reply = match server.open(&sent(&m), &Policy::default()) {
+            Ok((_, mut binding)) => {
+                runs += 1;
+                server.seal(&mut binding, &Response::content(0, &[7; 3000]))
+            }
+            Err(reply) => reply,
+        };
+        let m = device
+            .unprotect_response(&mut mine, &received(&reply))
+            .unwrap();
+        assert_eq!(m.code, Code::CONTENT);
+        body.extend(m.payload);
+    }
+    (body, runs)
+}
+
+#[test]
+fn a_command_with_a_large_answer_runs_one_time() {
+    for (method, times) in [(Code::GET, 6), (Code::POST, 1), (Code::DELETE, 1)] {
+        let (mut device, mut server) = (client(), server());
+        let (body, runs) = all_blocks(method, &mut device, &mut server);
+        assert_eq!((body, runs), (vec![7; 3000], times), "{method:?}");
+    }
+}
+
+#[test]
+fn a_later_block_of_a_command_never_runs_it() {
+    let (mut device, mut server) = (client(), server());
+    let mut ask = |path: &[u8], block: &[u8], tag: Option<&[u8]>| {
+        let mut m = Message::new(Type::Confirmable, Code::POST, 1)
+            .option(N::URI_PATH, path)
+            .option(N::BLOCK2, block);
+        if let Some(tag) = tag {
+            m = m.option(N::ETAG, tag);
+        }
+        let (m, mut mine) = device.protect_request(&m).unwrap();
+        let reply = match server.open(&sent(&m), &Policy::default()) {
+            Ok((_, mut b)) => server.seal(
+                &mut b,
+                &Response::content(0, &[path[0]; 1000]).option(N::ETAG, path),
+            ),
+            Err(reply) => reply,
+        };
+        device
+            .unprotect_response(&mut mine, &received(&reply))
+            .unwrap()
+    };
+    let second = [1 << 4 | 5];
+    assert_eq!(
+        ask(b"x", &second, None).code,
+        Code::REQUEST_ENTITY_INCOMPLETE
+    );
+    assert_eq!(ask(b"x", &[5], None).payload, [b'x'; 512]);
+    assert_eq!(ask(b"y", &[5], None).payload, [b'y'; 512]);
+    // Two answers wait at the same time.
+    assert_eq!(ask(b"x", &second, Some(b"x")).payload, [b'x'; 488]);
+    assert_eq!(ask(b"y", &second, None).payload, [b'y'; 488]);
+    assert_eq!(
+        ask(b"x", &second, Some(b"z")).code,
+        Code::REQUEST_ENTITY_INCOMPLETE
+    );
+    // Only the last 8 stay.
+    for _ in 0..8 {
+        ask(b"z", &[5], None);
+    }
+    assert_eq!(
+        ask(b"x", &second, None).code,
+        Code::REQUEST_ENTITY_INCOMPLETE
+    );
+}

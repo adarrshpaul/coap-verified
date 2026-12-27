@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import random
 import secrets
+import time
 from dataclasses import dataclass, field
 from typing import Any, AsyncGenerator, Dict, Optional, Protocol, Sequence, Tuple, Union
 
@@ -14,7 +16,7 @@ from ._socket import close_socket
 from ._values import Handle, call, raw_response
 
 METHODS = {"GET": 1, "POST": 2, "PUT": 3, "DELETE": 4, "FETCH": 5, "PATCH": 6, "IPATCH": 7}
-ETAG, ACCEPT, BLOCK2, OSCORE, ECHO = 4, 17, 23, 9, 252
+ETAG, MAX_AGE, ACCEPT, BLOCK2, OSCORE, ECHO = 4, 14, 17, 23, 9, 252
 MAX_TRIES = 4
 
 Plain = Dict[str, Any]
@@ -234,7 +236,8 @@ class Client(asyncio.DatagramProtocol):
     ) -> AsyncGenerator[Notification, None]:
         """The state now, and then each new state (RFC 7641). If your loop is slow, it gets only the
         newest one. The end of the loop ends the observation. The sequence ends if the server
-        ends it."""
+        ends it. If the state becomes stale, for example after a restart of the server, the client
+        observes again after 5 to 15 seconds."""
         message = self._message("GET", path, b"", None, accept, [*options, (OBSERVE, b"")], True)
         steps = self._exchange(message, self._channel)
         try:
@@ -342,10 +345,10 @@ class Client(asyncio.DatagramProtocol):
             await steps.aclose()
 
     async def _raw(self, message: Plain, channel: Optional[_Channel]) -> Any:
-        """Gives the answers. None: the last one is too old."""
+        """Gives the answers. None: the last one is too old, and the client asks again."""
         observes = _find(message, OBSERVE) is not None
         plain = message
-        tries = 0
+        tries, stale = 0, False
         while True:
             tries += 1
             sealed, number = await channel.protect(plain) if channel else (plain, 0)
@@ -358,12 +361,28 @@ class Client(asyncio.DatagramProtocol):
             self._listeners[id] = listener
             try:
                 self._step(step)
+                until: Optional[float] = None
                 while True:
-                    event = await listener.next()
+                    try:
+                        left = None if until is None else max(until - time.monotonic(), 0)
+                        event = await asyncio.wait_for(listener.next(), left)
+                    except asyncio.TimeoutError:
+                        event = {"kind": "timeout" if stale else "stale"}
+                    else:
+                        # The core cannot see the Max-Age inside the encryption.
+                        if channel and event["kind"] == "stale":
+                            continue
                     kind = event["kind"]
                     if kind == "stale":
+                        stale = True
                         yield None
+                        # The new state can be on its way. 5 to 15 seconds: RFC 7641 section 3.3.1.
+                        until = time.monotonic() + random.uniform(5, 15)
                         continue
+                    # The server can have lost the observation, or it is off for some time.
+                    if kind == "timeout" and stale:
+                        tries = 0
+                        break
                     if kind == "handshake":
                         raise RequestError("handshake") from ConnectionError(event["cause"])
                     if kind != "response":
@@ -386,6 +405,10 @@ class Client(asyncio.DatagramProtocol):
                         # core sends the proof with the next request, and that must be a new one:
                         # a copy is a replay.
                         break
+                    stale, until = False, None
+                    if channel and observed:
+                        age = _find(answer, MAX_AGE)
+                        until = time.monotonic() + (60 if age is None else int.from_bytes(age, "big"))
                     yield answer
                     if not (observes and good and observed):
                         return
@@ -411,10 +434,13 @@ class Client(asyncio.DatagramProtocol):
         part, block = first, _block(first)
         if block is None or not (block[0] or block[1]):
             return first
-        # Only for these methods, a second request changes nothing.
-        if message["code"] not in (METHODS["GET"], METHODS["FETCH"]):
-            raise RequestError("invalid")
+        # Only for these methods, a second request changes nothing. For the others, the server keeps
+        # the answer, and the tag says which one. A request for block 0 would run the command again.
+        command = message["code"] not in (METHODS["GET"], METHODS["FETCH"])
         options = [o for o in message["options"] if o[0] not in (OBSERVE, BLOCK2)]
+        if command:
+            options += [o for o in first["options"] if o[0] == ETAG]
+            message = {**message, "payload": b""}
 
         async def ask(num: int, szx: int) -> Plain:
             steps = self._raw({**message, "options": [*options, (BLOCK2, _uint(num * 16 + szx))]}, channel)
@@ -442,6 +468,8 @@ class Client(asyncio.DatagramProtocol):
                 num += 1
                 part = await ask(num, szx)
                 block = _block(part)
+            if command:
+                raise RequestError("invalid")
             # The resource changed between two blocks.
             if part["code"] >> 5 != 2:
                 return part

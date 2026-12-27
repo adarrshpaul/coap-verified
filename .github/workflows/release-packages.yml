@@ -47,7 +47,16 @@ jobs:
           mkdir /tmp/use && cd /tmp/use && npm init -y >/dev/null && npm install /tmp/coap-verified-*.tgz
           node --input-type=module -e "
             for (const part of ['', '/udp', '/client', '/dtls', '/workers-devices', '/workers-sockets', '/web-pubsub', '/telemetry'])
-              console.log(part, Object.keys(await import('coap-verified' + part)).join(' '));"
+              console.log(part, Object.keys(await import('coap-verified' + part)).join(' '));
+            const { CoapApp } = await import('coap-verified');
+            const { serveUdp } = await import('coap-verified/udp');
+            const { connect } = await import('coap-verified/client');
+            const server = await serveUdp(new CoapApp().get('/t', () => 'x'.repeat(3000)), { port: 0 });
+            const client = await connect('coap://127.0.0.1:' + server.port);
+            const text = (await client.get('/t')).text();
+            if (text.length !== 3000) throw new Error('wrong answer');
+            client.close();
+            server.close();"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: npm

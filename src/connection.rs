@@ -397,7 +397,9 @@ impl Connection {
             self.answer(&request.context, bert, None, response);
             return None;
         }
-        let later = request.context.block2.is_some_and(|b| b.num() > 0);
+        // The last block of an upload is a new request.
+        let later = request.context.block2.is_some_and(|b| b.num() > 0)
+            && request.context.block1.is_none_or(|b| b.num() == 0);
         if later {
             if let Some(i) = self.bodies.iter().position(|(k, _)| *k == key) {
                 let (_, response) = self.bodies.swap_remove(i);
@@ -442,7 +444,8 @@ impl Connection {
             (true, true) => len > 0 && len.is_multiple_of(block.size()),
             (true, false) => len == block.size(),
             (false, true) => true,
-            (false, false) => len <= block.size(),
+            // RFC 7959 section 2.3: without M, the block size does not limit the payload.
+            (false, false) => block.num() == 0 || len <= block.size(),
         };
         if !size_ok {
             return Err(Response::error(Code::BAD_REQUEST, "wrong block size"));
@@ -780,8 +783,8 @@ impl Connection {
             let size_ok = match (b.more(), bert) {
                 (true, true) => len > 0 && len.is_multiple_of(b.size()),
                 (true, false) => len == b.size(),
-                (false, true) => true,
-                (false, false) => len <= b.size(),
+                // The size does not limit the last block (RFC 7959 section 2.3).
+                (false, _) => true,
             };
             let changed = !first && x.etag != etag;
             if !size_ok || changed || b.offset() != x.body.len() {

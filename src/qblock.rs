@@ -953,6 +953,8 @@ impl QRequest {
             }
             return;
         }
+        // Nobody can ask for it here, see [`QRequest::new`].
+        m.options.retain(|(n, _)| *n != N::OBSERVE);
         // Any other response ends the upload.
         self.sender.next = self.sender.count;
         self.sender.again.clear();

@@ -80,7 +80,7 @@ pub struct Client {
     events: VecDeque<ClientEvent>,
     /// Message IDs of received Confirmable responses, to answer duplicates the same way, and when
     /// the server can use each one again.
-    seen: VecDeque<(u16, Type, u64)>,
+    seen: VecDeque<(u16, u64)>,
     /// Confirmable requests that wait for their turn.
     queue: VecDeque<u64>,
     /// Proof of our address for the next request.
@@ -431,9 +431,9 @@ impl Client {
             }
         }
         if m.msg_type == Type::Confirmable {
-            self.seen.retain(|(_, _, until)| *until > now);
-            if let Some(&(_, reply, _)) = self.seen.iter().find(|(seen, ..)| *seen == mid) {
-                self.out.push_back(empty(reply, mid));
+            self.seen.retain(|(_, until)| *until > now);
+            if self.seen.iter().any(|(seen, _)| *seen == mid) {
+                self.out.push_back(empty(Type::Acknowledgement, mid));
                 return;
             }
         }
@@ -447,15 +447,15 @@ impl Client {
         let refused = id.filter(|id| !self.understands(*id, &m));
         let id = id.filter(|_| refused.is_none());
         if m.msg_type == Type::Confirmable {
-            // A Reset also ends an observation that we do not know (RFC 7641 section 3.6).
+            // A Reset also ends an observation that we do not know (RFC 7641 section 3.6). Nobody
+            // keeps it: else a stray message could make us refuse a real one with the same ID.
             let reply = if id.is_some() {
+                self.seen.push_back((mid, now + EXCHANGE_LIFETIME_MS));
                 Type::Acknowledgement
             } else {
                 Type::Reset
             };
             self.out.push_back(empty(reply, mid));
-            self.seen
-                .push_back((mid, reply, now + EXCHANGE_LIFETIME_MS));
             if self.seen.len() > 64 {
                 self.seen.pop_front();
             }
@@ -523,6 +523,9 @@ impl Client {
             p.upload = None;
             // The first Block2 follow-up must not send the payload again.
             p.request.payload.clear();
+        } else if m.code == Code::CONTINUE {
+            // Not the end of a request (RFC 7959 section 2.9.1).
+            return self.finish(id, ClientEvent::Failed(RequestId(id)));
         }
         // Without our own request to observe, the option has no meaning.
         let asked = |(n, v): &(u16, Vec<u8>)| *n == N::OBSERVE && decode_uint(v) == Some(0);
@@ -541,8 +544,13 @@ impl Client {
             p.body.clear();
         }
         let etag = value(N::ETAG).map(<[u8]>::to_vec);
-        let block = value(N::BLOCK2).and_then(|v| BlockValue::decode(v).ok());
-        if let Some(block) = block.filter(|_| m.code.class == 2) {
+        if let Some(block) = value(N::BLOCK2).filter(|_| m.code.class == 2) {
+            // Without this, a part could look like the full body.
+            let block = BlockValue::decode(block).ok();
+            let whole = |b: &BlockValue| !b.more() || m.payload.len() == b.size();
+            let Some(block) = block.filter(whole) else {
+                return self.finish(id, ClientEvent::Failed(RequestId(id)));
+            };
             if block.offset() != p.body.len() {
                 // A repeated block, or a body that we did not ask for.
                 return;

@@ -232,15 +232,26 @@ fn separate_responses_are_acknowledged_each_time_and_given_one_time() {
         assert_eq!((a.msg_type, a.message_id.0), (Type::Acknowledgement, 500));
     }
     assert!(matches!(c.event(), Some(ClientEvent::Response(..))) && c.event().is_none());
-    // Nobody asked for this one. The client remembers 64 message IDs.
-    for mid in 600..664 {
+    // Nobody asked for these, so they take no place and change nothing for a real response.
+    for mid in 600..700 {
         let stray = Message::new(Type::Confirmable, Code::CONTENT, mid).token(&[9; 8]);
         give(&mut c, stray, 0);
         assert_eq!(one(&mut c).msg_type, Type::Reset);
     }
+    give(&mut c, r.clone(), 0);
+    assert_eq!(one(&mut c).msg_type, Type::Acknowledgement);
+    // The client remembers 64 message IDs.
+    for mid in 600..664 {
+        c.send(con(Code::GET, 0, "x"), 0);
+        let mut real = Message::new(Type::Confirmable, Code::CONTENT, mid);
+        real.token = one(&mut c).token;
+        give(&mut c, real, 0);
+        assert_eq!(one(&mut c).msg_type, Type::Acknowledgement);
+        assert!(matches!(c.event(), Some(ClientEvent::Response(..))));
+    }
     give(&mut c, r, 0);
     assert_eq!(one(&mut c).msg_type, Type::Reset, "500 is forgotten");
-    let stray = Message::new(Type::Confirmable, Code::CONTENT, 601);
+    let stray = Message::new(Type::Confirmable, Code::CONTENT, 999);
     give(&mut c, stray, 0);
     assert_eq!(one(&mut c).msg_type, Type::Reset);
     // An empty Confirmable message is a ping.

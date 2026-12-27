@@ -1,9 +1,14 @@
 import * as core from '#wasm';
-import { CoapApp, CoapResponse, type RawRequest } from './app.js';
+import { CoapApp, CoapResponse, type Observed, type RawRequest, type Sender } from './app.js';
 import { parseCode, type Option } from './message.js';
 
 const OSCORE = 9;
 const OBSERVE = 6;
+const ETAG = 4;
+const PATH = 11;
+const QUERY = 15;
+const ACCEPT = 17;
+const BLOCK2 = 23;
 const BLOCK1 = 27;
 const SIZE1 = 60;
 
@@ -35,7 +40,8 @@ export type Algorithm =
 
 /**
  * One record for each device, shared by all servers. A record is less than 20 KB. An upload in blocks
- * uses up to 128 more records of less than 3 KB. The next upload of the device writes over them.
+ * uses up to 128 more records of less than 3 KB, and large answers to commands up to 8 of less than
+ * 20 KB. The next ones of the device write over them.
  *
  * Everything depends on `save`: it must replace the record in one step, and only if the version is
  * still the one that `load` gave. Never use a store with old (eventually consistent) reads only.
@@ -62,7 +68,7 @@ export interface SecureOptions {
   /**
    * Sends a notification to a device that observes a resource, see `SecureApp.notify`. `target` is
    * the value that `answer` got with the request. Return `false` if the connection is gone.
-   * Without `push`, nobody can observe.
+   * Clients of `serveUdp` can observe without it: call `notify` of the server.
    */
   push?: (target: string, notification: PlainResponse) => boolean | Promise<boolean>;
 }
@@ -85,6 +91,8 @@ interface StoredRecord {
   removed?: true;
   /** The upload that is not complete. `id` is the request ID of its first block. */
   upload?: Upload;
+  /** How many large answers there were. It says which place the next one gets. */
+  large?: number;
   observers?: Observer[];
 }
 
@@ -123,13 +131,28 @@ type Step =
   | { kind: 'part'; upload: Upload; num: number }
   | { kind: 'last'; body: Uint8Array };
 
-const KEEP = 4;
+const KEEP = 8;
+/** Bytes of all kept answers. More would make the record too large for some stores. */
+const MAX_KEPT = 2400;
+/** Bytes of one block inside the encryption. */
+const BLOCK = 512;
+/** Large answers to commands that wait for requests for their next blocks. */
+const ANSWERS = 8;
+/** Bytes. A larger answer to a command is one message, and the server outside makes the blocks. */
+const MAX_ANSWER = 8000;
+/** An observer that `serveUdp` knows, and not `push`. */
+const UDP = 'udp ';
 const MAX_BLOCKS = 128;
 const MAX_OBSERVERS = 8;
 
 const hex = (b: Uint8Array) => Array.from(b, (x) => x.toString(16).padStart(2, '0')).join('');
 const bytes = (s: string) => Uint8Array.from(s.match(/../g) ?? [], (x) => parseInt(x, 16));
 const text = (code: number) => `${code >> 5}.${String(code & 31).padStart(2, '0')}`;
+const refuse = (code: number, message: string): PlainResponse => ({
+  code,
+  options: [[14, new Uint8Array()]],
+  payload: new TextEncoder().encode(message),
+});
 const sleep = (ms: number) => new Promise((done) => setTimeout(done, ms));
 const plain = (r: PlainResponse) => new CoapResponse(r.payload, { code: text(r.code), options: r.options });
 
@@ -173,8 +196,31 @@ export class SecureApp extends CoapApp {
     this.#options = options;
   }
 
-  override async dispatch(raw: RawRequest): Promise<CoapResponse> {
-    return plain(await this.answer(raw));
+  override async dispatch(
+    raw: RawRequest,
+    _identity?: string,
+    canObserve = false,
+    _id?: string,
+    from?: Sender,
+  ): Promise<CoapResponse> {
+    const target = canObserve && from ? udpTarget(from, raw) : undefined;
+    const sender = senderOf(raw);
+    // The server outside ends the observation for this too. The number inside can be the old one.
+    if (target && sender && raw.options.some(([n, v]) => n === OBSERVE && v.at(-1) === 1)) {
+      await this.forget(sender.kid, target, sender.kidContext);
+    }
+    return plain(await this.#answer(raw, target));
+  }
+
+  /** The new state for an observer of `serveUdp`. */
+  override async changed({ raw, from }: Observed, path: string[]): Promise<CoapResponse | undefined> {
+    const sender = senderOf(raw);
+    const device = sender && (await this.#options.keys(sender.kid, sender.kidContext));
+    if (!device) return new CoapResponse(null, { code: '4.01' });
+    const target = udpTarget(from, raw);
+    const r = await this.#notification(sender, device, target, pathKey(path));
+    if (r && !r.goesOn) await this.forget(sender.kid, target, sender.kidContext);
+    return r && plain(r.message);
   }
 
   /**
@@ -182,11 +228,10 @@ export class SecureApp extends CoapApp {
    * connection ID. The device can observe only if there is a `target` and the option `push`.
    */
   async answer(raw: RawRequest, target?: string): Promise<PlainResponse> {
-    const refuse = (code: number, message: string): PlainResponse => ({
-      code,
-      options: [[14, new Uint8Array()]],
-      payload: new TextEncoder().encode(message),
-    });
+    return this.#answer(raw, this.#options.push && target);
+  }
+
+  async #answer(raw: RawRequest, target?: string): Promise<PlainResponse> {
     const sender = senderOf(raw);
     if (!sender) return refuse(0x81, 'use OSCORE');
     const device = await this.#options.keys(sender.kid, sender.kidContext);
@@ -217,20 +262,25 @@ export class SecureApp extends CoapApp {
             if (step?.kind === 'part') {
               next.upload = step.upload;
               // First the data, then the number. A block that nobody counts does no harm.
-              await this.#put(key, cipher, step.upload.id, step.num, claim.request!.payload);
+              await this.#put(slot(key, step.num), step.upload.id, cipher, claim.request!.payload);
             }
             const watch = this.#watch(cipher, claim, target);
             if (watch) {
               // Before the handler reads the state: so no change is missed.
               next.observers = (record.observers ?? []).filter((o) => o.target !== target);
-              if (watch.start) next.observers = [...next.observers, watch.start].slice(-MAX_OBSERVERS);
+              if (watch.start) next.observers = limitedObservers([...next.observers, watch.start]);
             }
             if (await this.#claimed(key, next, stored?.version, id, by)) {
               if (claim.refusal) return await this.#keep(key, id, claim.refusal);
               // From here, no other server can run this request.
-              const r = await this.#run(step, claim.request!, device.name, watch?.start !== undefined, id);
+              const next = later(claim.request!);
+              const r = next
+                ? await this.#kept(key, cipher, claim.request!)
+                : await this.#run(step, claim.request!, device.name, watch?.start !== undefined, id);
+              const large = !next && claim.request!.method !== 1 && r.payload.length > blockSize(claim.request!);
+              const options = large ? await this.#keepLarge(key, cipher, claim, r) : r.options;
               const observed = r.options.some(([n]) => n === OBSERVE);
-              const sealed = keys.seal(claim.binding!, parseCode(r.code), r.options, r.payload) as PlainResponse;
+              const sealed = keys.seal(claim.binding!, parseCode(r.code), options, r.payload) as PlainResponse;
               return await this.#keep(key, id, sealed, watch?.start && !observed ? target : undefined);
             }
           } finally {
@@ -296,10 +346,9 @@ export class SecureApp extends CoapApp {
    * Keeps one block. An instance that was stopped can write late, over a block of the next upload.
    * That block then does not open with the name of its upload, and the device sends it all again.
    */
-  async #put(key: string, cipher: core.StoreCipher, upload: string, num: number, data: Uint8Array): Promise<void> {
+  async #put(place: string, name: string, cipher: core.StoreCipher, data: Uint8Array): Promise<void> {
     const { store } = this.#options;
-    const place = slot(key, num);
-    const sealed = hex(cipher.seal(random13(), `${place} ${upload}`, data));
+    const sealed = hex(cipher.seal(random13(), `${place} ${name}`, data));
     for (let i = 0; i < 20; i++) {
       const row = await store.load(place);
       if (row?.data === sealed || (await store.save(place, sealed, row?.version))) return;
@@ -308,10 +357,56 @@ export class SecureApp extends CoapApp {
     throw new Error('the block changes too often');
   }
 
+  /**
+   * Keeps a large answer, so that requests for its next blocks do not run the command again.
+   * Returns the options with the tag of the answer.
+   */
+  async #keepLarge(key: string, cipher: core.StoreCipher, claim: Opened, r: CoapResponse): Promise<Option[]> {
+    const options = [...r.options];
+    if (!options.some(([n]) => n === ETAG)) options.push([ETAG, bytes(await digest(hex(r.payload))).slice(0, 8)]);
+    try {
+      if (r.payload.length > MAX_ANSWER) throw new RangeError('too large to keep');
+      let number = 0;
+      await change(this.#options.store, key, (record) => (number = record?.large ?? 0, record && { ...record, large: number + 1 }));
+      const head = new TextEncoder().encode(`${JSON.stringify([number, r.code, options.map(([n, v]) => [n, hex(v)])])}\n`);
+      const data = new Uint8Array(head.length + r.payload.length);
+      data.set(head);
+      data.set(r.payload, head.length);
+      await this.#put(`${key}-answer-${number % ANSWERS}`, await commandOf(claim.request!), cipher, data);
+    } catch (error) {
+      // libcoap cannot read this, but the others get the answer.
+      claim.binding!.one_message();
+      if (!(error instanceof RangeError)) console.error('CoAP answer not stored', error);
+    }
+    return options;
+  }
+
+  /** The kept answer that a request for a later block wants. */
+  async #kept(key: string, cipher: core.StoreCipher, request: RawRequest): Promise<CoapResponse> {
+    const command = await commandOf(request);
+    const tag = request.options.find(([n]) => n === ETAG)?.[1];
+    const places = Array.from({ length: ANSWERS }, (_, i) => `${key}-answer-${i}`);
+    const rows = await Promise.all(places.map((place) => this.#options.store.load(place)));
+    let newest = -1;
+    let found = new CoapResponse('the answer is gone', { code: '4.08' });
+    rows.forEach((row, i) => {
+      const data = row && cipher.open(`${places[i]} ${command}`, bytes(row.data));
+      if (!data) return;
+      const end = data.indexOf(10);
+      const [number, code, packed] = JSON.parse(new TextDecoder().decode(data.subarray(0, end)));
+      const options: Option[] = packed.map(([n, v]: [number, string]) => [n, bytes(v)]);
+      const mine = !tag || options.some(([n, v]) => n === ETAG && hex(v) === hex(tag));
+      if (!mine || number <= newest) return;
+      newest = number;
+      found = new CoapResponse(data.slice(end + 1), { code, options });
+    });
+    return found;
+  }
+
   /** `undefined`: the request says nothing about observing, or nobody can send notifications. */
   #watch(cipher: core.StoreCipher, { request, piv }: Opened, target?: string): { start?: Observer } | undefined {
     const value = request?.options.find(([n]) => n === OBSERVE)?.[1];
-    if (!request || !value || target === undefined || !this.#options.push) return undefined;
+    if (!request || !value || target === undefined) return undefined;
     const number = value.reduce((n, b) => n * 256 + b, 0);
     if (number === 1) return {};
     if (number !== 0) return undefined;
@@ -334,32 +429,45 @@ export class SecureApp extends CoapApp {
     if (!device || !push) return 0;
     const key = await recordKey(sender, device);
     const wanted = pathKey(path.split('/').filter(Boolean));
-    const mine = (record: StoredRecord | undefined) => record?.observers?.filter((o) => o.path === wanted) ?? [];
+    const mine = (record: StoredRecord | undefined) => 
+      record?.observers?.filter((o) => o.path === wanted && !o.target.startsWith(UDP)) ?? [];
     const first = await store.load(key);
     let sent = 0;
     for (const { target } of mine(first && JSON.parse(first.data))) {
-      const keys = keysOf(device, sender);
-      const cipher = new core.StoreCipher(device.masterSecret, device.masterSalt ?? new Uint8Array(), kid);
-      try {
-        const claim = await this.#claimNumber(key, keys, cipher, (r) => mine(r).find((o) => o.target === target));
-        if (!claim) continue;
-        try {
-          const r = await this.#app.dispatch(claim.request, device.name, true);
-          const goesOn = r.options.some(([n]) => n === OBSERVE);
-          const message = keys.seal(claim.binding, parseCode(r.code), r.options, r.payload) as PlainResponse;
-          const delivered = await push(target, message);
-          if (delivered) sent++;
-          // The connection is gone, or the resource is (RFC 7641 section 4.2).
-          if (!delivered || !goesOn) await this.forget(kid, target, kidContext);
-        } finally {
-          claim.binding.free();
-        }
-      } finally {
-        keys.free();
-        cipher.free();
-      }
+      const r = await this.#notification(sender, device, target, wanted);
+      if (!r) continue;
+      const delivered = await push(target, r.message);
+      if (delivered) sent++;
+      // The connection is gone, or the resource is (RFC 7641 section 4.2).
+      if (!delivered || !r.goesOn) await this.forget(kid, target, kidContext);
     }
     return sent;
+  }
+
+  /** The new state of `path`, encrypted. `undefined`: `target` does not observe it. */
+  async #notification(
+    sender: { kid: Uint8Array; kidContext?: Uint8Array },
+    device: DeviceKeys,
+    target: string,
+    path: string,
+  ): Promise<{ message: PlainResponse; goesOn: boolean } | undefined> {
+    const keys = keysOf(device, sender);
+    const cipher = new core.StoreCipher(device.masterSecret, device.masterSalt ?? new Uint8Array(), sender.kid);
+    try {
+      const mine = (r: StoredRecord) => r.observers?.find((o) => o.target === target && o.path === path);
+      const claim = await this.#claimNumber(await recordKey(sender, device), keys, cipher, mine);
+      if (!claim) return undefined;
+      try {
+        const r = await this.#app.dispatch(claim.request, device.name, true);
+        const goesOn = r.options.some(([n]) => n === OBSERVE);
+        return { message: keys.seal(claim.binding, parseCode(r.code), r.options, r.payload) as PlainResponse, goesOn };
+      } finally {
+        claim.binding.free();
+      }
+    } finally {
+      keys.free();
+      cipher.free();
+    }
   }
 
   /** Reserves the number of one notification. No other instance can use it, also after a crash. */
@@ -434,13 +542,21 @@ export class SecureApp extends CoapApp {
     return false;
   }
 
-  /** Keeps the answer for a repeated request. The answer also goes out if this fails. */
+  /**
+   * Keeps the answer for a repeated request. The answer also goes out if this fails. If there are
+   * too many large ones, a repetition of an old request gets 5.03, and does not run again.
+   */
   async #keep(key: string, id: string, answer: PlainResponse, notObserved?: string): Promise<PlainResponse> {
     try {
       await change(this.#options.store, key, (record) => {
         const entry = record?.requests.find((r) => r.id === id);
         if (!record || !entry) return undefined;
         entry.answer = packed(answer);
+        let size = 0;
+        for (const r of [...record.requests].reverse()) {
+          size += (r.answer?.payload.length ?? 0) / 2;
+          if (r.answer && size > MAX_KEPT) r.answer = packed(refuse(0xa3, 'the result is not kept'));
+        }
         if (notObserved !== undefined) {
           record.observers = record.observers?.filter((o) => o.target !== notObserved) ?? [];
         }
@@ -464,12 +580,34 @@ export class SecureApp extends CoapApp {
   }
 }
 
+/**
+ * If there is one too many, it drops the oldest one with a newer one for the same path, else the
+ * oldest. A client whose cancellation was lost observes the same path again.
+ */
+function limitedObservers(all: Observer[]): Observer[] {
+  if (all.length <= MAX_OBSERVERS) return all;
+  const double = all.findIndex((o, i) => all.some((p, j) => j > i && p.path === o.path));
+  return all.filter((_, i) => i !== Math.max(double, 0));
+}
+
 const slot = (key: string, num: number) => `${key}-block-${num}`;
 const pathKey = (segments: string[]) => segments.map(encodeURIComponent).join('/');
+const udpTarget = (from: Sender, raw: RawRequest) => `${UDP}${from.port} ${from.address} ${hex(raw.token ?? new Uint8Array())}`;
+/** GET and FETCH change nothing, so they can run again for each block. But a client can leave out the query of a FETCH there. */
+const runsAgain = (r: RawRequest) => r.method === 1 || (r.method === 5 && r.payload.length > 0);
+const block2 = (r: RawRequest) => r.options.find(([n]) => n === BLOCK2)?.[1].reduce((n, b) => n * 256 + b, 0);
+const later = (r: RawRequest) => !runsAgain(r) && (block2(r) ?? 0) >> 4 > 0;
+const blockSize = (r: RawRequest) => Math.min(BLOCK, 16 << ((block2(r) ?? 7) & 7));
 const random13 = () => crypto.getRandomValues(new Uint8Array(13));
 
 async function digest(data: string): Promise<string> {
   return hex(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(data))).slice(0, 16));
+}
+
+/** What a request for the next block repeats. */
+function commandOf(r: RawRequest): Promise<string> {
+  const same = r.options.filter(([n]) => n === PATH || n === QUERY || n === ACCEPT);
+  return digest(JSON.stringify([r.method, same.map(([n, v]) => [n, hex(v)])]));
 }
 
 function keysOf(device: DeviceKeys, sender: { kid: Uint8Array; kidContext?: Uint8Array }): core.OscoreKeys {

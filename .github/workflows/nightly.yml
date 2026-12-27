@@ -41,9 +41,9 @@ jobs:
           # Each night and each part gets numbers that no other one had.
           first=$(( $(date -u +%Y%m%d) * 100000000 + ${{ matrix.part }} * 10000000 ))
           echo "first seed: $first"
-          export MODEL_SEED=$first SCENARIO_SEED=$first SIMULATION_SEED=$first CLUSTER_SEED=$first
-          export MODEL_RUNS=$RUNS SCENARIO_RUNS=$RUNS CLUSTER_RUNS=$((RUNS / 10))
-          cargo test --release --features oscore --test model --test scenarios --test simulation --test cluster -- --nocapture
+          export MODEL_SEED=$first SCENARIO_SEED=$first SIMULATION_SEED=$first CLUSTER_SEED=$first FIXED_SEED=$first
+          export MODEL_RUNS=$RUNS SCENARIO_RUNS=$RUNS CLUSTER_RUNS=$((RUNS / 10)) FIXED_RUNS=$RUNS
+          cargo test --release --features oscore --test model --test scenarios --test simulation --test cluster --test fixed -- --nocapture
 
   fuzz:
     name: fuzz ${{ matrix.targets }}
@@ -58,7 +58,7 @@ jobs:
           - group: exchanges
             targets: endpoint client connection qblock proxy rd
           - group: encryption
-            targets: edhoc group oscore renew ace
+            targets: edhoc group oscore bodies renew ace
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
@@ -88,6 +88,28 @@ jobs:
           name: crashes-${{ matrix.group }}
           path: fuzz/artifacts
           retention-days: 14
+
+  coverage:
+    name: what fuzzing does not reach
+    needs: fuzz
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          components: llvm-tools
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with: { path: fuzz/corpus, key: "corpus-parsers-${{ github.run_id }}", restore-keys: corpus-parsers- }
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with: { path: fuzz/corpus, key: "corpus-exchanges-${{ github.run_id }}", restore-keys: corpus-exchanges- }
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with: { path: fuzz/corpus, key: "corpus-encryption-${{ github.run_id }}", restore-keys: corpus-encryption- }
+      - run: |
+          scripts/fuzz_coverage.sh > /tmp/coverage.txt
+          (echo '```'; cat /tmp/coverage.txt; echo '```') >> "$GITHUB_STEP_SUMMARY"
 
   libraries:
     name: five CoAP parsers, the same packets

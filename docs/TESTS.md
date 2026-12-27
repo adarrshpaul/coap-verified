@@ -6,13 +6,15 @@
 |---|---|---|
 | Before a commit, about a minute | format, lint, all Rust tests with fewer random cases | your computer: `scripts/check.sh` |
 | Each pull request | everything above, with a short fuzz run | [GitHub](../.github/workflows/ci.yml) |
-| Each night | 15 fuzz targets for 25 minutes in each of 2 modes, 1.2 million random conversations, as many networks and 120,000 simulated clusters | [GitHub](../.github/workflows/nightly.yml) |
+| Each night | 16 fuzz targets for 25 minutes in each of 2 modes, 1.2 million random conversations, as many networks and 120,000 simulated clusters | [GitHub](../.github/workflows/nightly.yml) |
 | Each Sunday | mutation testing of all lines | [GitHub](../.github/workflows/mutation.yml) |
 
 `scripts/check.sh clean` deletes the build output.
 
-- **Fuzzing:** libcoap and our parser read the same random bytes. Fifteen targets, each with and without debug checks. One of
+- **Fuzzing:** libcoap and our parser read the same random bytes. Sixteen targets, each with and without debug checks. One of
   them gets behind the encryption, where random bytes never come.
+- **After a crash:** `scripts/fuzz.sh` runs the input again alone, makes it smaller, and lists the failures by place.
+  `scripts/fuzz_coverage.sh` shows what no input reaches, each night in the summary of the run.
 - **Proofs:** Kani checks 7 properties for all inputs of a limited size.
 - **Bad networks:** loss, restarts, new addresses, and 120 simulated days with crashes and damaged memory.
 - **Other processors:** emulated big-endian and 32-bit, with Miri.
@@ -33,6 +35,8 @@
 | aiocoap clients over a network that loses 15% of the packets | [`chaos.py`](../tests/interop/chaos.py) |
 | A simple server as the reference, random networks with small limits, simulated months with crashes | [`model`](../tests/model.rs), [`scenarios`](../tests/scenarios.rs), [`simulation`](../tests/simulation.rs) |
 | Both of our servers send the same bytes in random conversations | [`fixed`](../tests/fixed.rs) |
+| Each server (UDP, without a heap, TCP, WebSocket, one datagram, Q-Block, encrypted) does the same for each method with each pair of options and blocks. The test lists the permitted differences. A new server belongs there | [`servers_agree`](../tests/servers_agree.rs) |
+| Each client (UDP, TCP, Q-Block) does the same for each kind of answer with each pair of options | [`clients_agree`](../tests/clients_agree.rs) |
 | Clock jumps, largest block numbers, wrong UTF-8 | [`pockets`](../tests/pockets.rs) |
 | CoAP over TCP: streams cut at any byte, bodies up to 40 kB in both directions, peers that never read | [`connection`](../tests/connection.rs) |
 | CoAP over TCP and TLS with aiocoap and libcoap, each as client and as server | [`tcp.py`](../tests/interop/tcp.py), [`tls.py`](../tests/interop/tls.py) |
@@ -47,6 +51,8 @@
 | Cloud modules with mock APIs, and each function package as its platform calls it | [`deploy`](../deploy) |
 | Exact limits and rare paths that mutation testing showed were unguarded, and a recount of all memory counters after each random step | [`precise_rules`](../tests/precise_rules.rs), [`endpoint_audit`](../src/endpoint_audit.rs) |
 | OSCORE test vectors of RFC 8613, replay, and every single-bit change of a message | [`oscore`](../tests/oscore.rs) |
+| Encrypted requests with bodies up to 9,000 bytes over a network that loses, repeats and mixes messages: each command runs one time at most | [`bodies`](../fuzz/fuzz_targets/bodies.rs) |
+| `SecureApp` of both packages with libcoap, large bodies in both directions | [`store.py`](../tests/interop/store.py) |
 | OSCORE, Observe, Echo and our client with aiocoap and libcoap | [`oscore.py`](../tests/interop/oscore.py) |
 | Our option, code and Content-Format tables against the IANA registries | [`registry`](../tests/registry.rs) |
 | Each claim of the demo page, and the page itself in Chrome | [`claims.rs`](../demo/tests/claims.rs), [`page.py`](../demo/tests/page.py) |

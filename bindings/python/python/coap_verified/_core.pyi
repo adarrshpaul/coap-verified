@@ -43,7 +43,8 @@ RawResponse = Tuple[int, Options, bytes]
 
 def sender_of(options: Options) -> Optional[Tuple[bytes, Optional[bytes]]]: ...
 
-class OscoreBinding: ...
+class OscoreBinding:
+    def one_message(self) -> None: ...
 
 class OscoreKeys:
     def __init__(

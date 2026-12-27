@@ -298,3 +298,33 @@ test('a large answer goes out in blocks that fit', async () => {
   }
   assert.deepEqual(new Uint8Array(Buffer.concat(parts)), all);
 });
+
+test('large answers to commands wait in the store, and a command runs one time', async () => {
+  let runs = 0;
+  let largest = 0;
+  const inner = memoryStore();
+  const store = { ...inner, save: (k, data, v) => ((largest = Math.max(largest, data.length)), inner.save(k, data, v)) };
+  const handler = (r) => (runs++, body(Number(r.params.n)));
+  const apps = [0, 1].map(() => new SecureApp(new CoapApp().post('/log/:n', handler), { keys, store }));
+  const door = device();
+  const ask = async (n, num, instance = 0) => {
+    const options = [[PATH, Buffer.from(`${n}`)], [BLOCK2, num ? Uint8Array.of((num << 4) | 5) : Uint8Array.of(5)]];
+    const r = door.make('log', { code: '0.02', options });
+    return door.read(r, await apps[instance].handle(r.bytes));
+  };
+  assert.equal((await ask(1000, 1)).code, '4.08');
+  assert.equal(runs, 0);
+  assert.equal((await ask(1000, 0)).payload.length, 512);
+  // Another instance has the rest.
+  assert.deepEqual((await ask(1000, 1, 1)).payload, body(1000).slice(512));
+  assert.equal(runs, 1);
+  // Requests for the next blocks do not use up the places.
+  for (let i = 0; i < 8; i++) await ask(7900, i);
+  await ask(1000, 0);
+  assert.equal((await ask(7900, 8)).code, '2.04');
+  runs = 1;
+  for (let i = 0; i < 9; i++) await ask(7900, 0);
+  assert.equal((await ask(1000, 1)).code, '4.08');
+  assert.equal(runs, 10);
+  assert.ok(largest < 20_000, `${largest}`);
+});

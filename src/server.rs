@@ -83,6 +83,10 @@ pub struct ReplyContext {
     pub(crate) block2: Option<BlockValue>,
     /// The request went to many servers.
     pub(crate) multicast: bool,
+    /// Nobody can ask for the next block of an encrypted response, so it is one message, and the
+    /// outer server makes the blocks.
+    #[cfg(feature = "oscore")]
+    pub(crate) whole: bool,
 }
 
 /// A valid request.
@@ -136,6 +140,13 @@ impl Response {
     pub fn payload(mut self, payload: &[u8]) -> Self {
         self.payload = payload.to_vec();
         self
+    }
+
+    /// True if the blocks of this response have this ETag.
+    #[cfg(feature = "oscore")]
+    pub(crate) fn has_tag(&self, tag: &[u8]) -> bool {
+        first(&self.options, N::ETAG)
+            .map_or_else(|| etag_of(&self.payload)[..] == *tag, |t| t == tag)
     }
 
     /// The number in an option, for example the Content-Format or Max-Age.
@@ -242,6 +253,8 @@ impl ReplyContext {
             block1: None,
             block2: None,
             multicast: false,
+            #[cfg(feature = "oscore")]
+            whole: false,
         }
     }
 
@@ -252,6 +265,12 @@ impl ReplyContext {
             multicast: self.multicast,
             ..Self::new(self.transport, &self.token)
         }
+    }
+
+    #[cfg(feature = "oscore")]
+    pub(crate) fn make_whole(&mut self) {
+        self.whole = true;
+        self.block2 = None;
     }
 
     /// The request went to many servers, so errors get no answer.
@@ -502,9 +521,9 @@ pub(crate) type Checked = Result<Request, (ReplyContext, Response)>;
 pub(crate) fn without_state(request: Request) -> Checked {
     let context = &request.context;
     let upload = context.block1.is_some_and(|b| b.more() || b.num() > 0);
-    // A repeated POST could change state again, so only safe methods can continue.
+    // A repeated POST could change state again.
     let resume = context.block2.is_some_and(|b| b.num() > 0)
-        && !matches!(request.method, Code::GET | Code::FETCH);
+        && !request.method.can_run_again(&request.payload);
     if !upload && !resume {
         return Ok(request);
     }

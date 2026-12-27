@@ -13,6 +13,7 @@ const OBSERVE = 6;
 const CONTENT_FORMAT = 12;
 const ACCEPT = 17;
 const ETAG = 4;
+const MAX_AGE = 14;
 const BLOCK2 = 23;
 const OSCORE = 9;
 const ECHO = 252;
@@ -236,7 +237,9 @@ export class CoapClient {
 
   /**
    * The state now, and then each new state (RFC 7641). If your loop is slow, it gets only the newest
-   * one. The end of the loop ends the observation. The sequence ends if the server ends it.
+   * one. The end of the loop ends the observation. The sequence ends if the server ends it. If the
+   * state becomes stale, for example after a restart of the server, the client observes again
+   * after 5 to 15 seconds.
    */
   observe(path: string, options: Omit<RequestOptions, 'payload'> = {}): AsyncGenerator<Notification, void, void> {
     const message = this.#message('GET', path, options);
@@ -323,7 +326,7 @@ export class CoapClient {
     }
   }
 
-  /** Without an `answer`, the last one is too old. */
+  /** Without an `answer`, the last one is too old, and the client asks again. */
   async *#raw(
     message: Message,
     signal?: AbortSignal,
@@ -331,6 +334,7 @@ export class CoapClient {
   ): AsyncGenerator<{ answer?: PlainMessage }, void, void> {
     const observes = message.options.some(([n]) => n === OBSERVE);
     let plain = message;
+    let stale = false;
     for (let tries = 1; ; tries++) {
       signal?.throwIfAborted();
       if (this.#closed) throw new RequestError('closed');
@@ -340,6 +344,8 @@ export class CoapClient {
       let newest: Parameters<Listener>[0] | undefined;
       let wake = () => {};
       const hear: Listener = (event) => {
+        // The core cannot see the Max-Age inside the encryption.
+        if (sealed && event.kind === 'stale') return;
         newest = event;
         wake();
       };
@@ -350,6 +356,7 @@ export class CoapClient {
       this.#listeners.set(id, hear);
       this.#step(step);
       let again = false;
+      let old: ReturnType<typeof setTimeout> | undefined;
       try {
         while (!again) {
           while (!newest && !signal?.aborted) await new Promise<void>((resolve) => (wake = resolve));
@@ -359,8 +366,18 @@ export class CoapClient {
           if (event.kind === 'closed') throw new RequestError('closed');
           if (event.kind === 'handshake') throw new RequestError('handshake', undefined, { cause: event.cause });
           if (event.kind === 'stale') {
+            stale = true;
             yield {};
+            // The new state can be on its way. 5 to 15 seconds: RFC 7641 section 3.3.1.
+            clearTimeout(old);
+            old = setTimeout(() => ((newest ??= { kind: 'timeout' } as Parameters<Listener>[0]), wake()), 5000 + Math.random() * 10000);
             continue;
+          }
+          // The server can have lost the observation, or it is off for some time.
+          if (event.kind === 'timeout' && stale) {
+            tries = 0;
+            again = true;
+            break;
           }
           if (event.kind !== 'response') {
             throw new RequestError(event.kind === 'failed' ? 'invalid' : event.kind);
@@ -382,10 +399,18 @@ export class CoapClient {
             again = true;
             break;
           }
+          stale = false;
+          clearTimeout(old);
+          if (sealed && observed) {
+            const age = answer.options.find(([n]) => n === MAX_AGE)?.[1].reduce((n, b) => n * 256 + b, 0) ?? 60;
+            // A timer cannot wait longer than 2^31 ms.
+            old = setTimeout(() => ((newest ??= { kind: 'stale' } as Parameters<Listener>[0]), wake()), Math.min(age * 1000, 2 ** 31 - 1));
+          }
           yield { answer };
           if (!observes || answer.code >> 5 !== 2 || !observed) return;
         }
       } finally {
+        clearTimeout(old);
         signal?.removeEventListener('abort', abort);
         this.#listeners.delete(id);
         if (!this.#closed) this.#step(this.#client.call('cancel', id, now()));
@@ -410,11 +435,15 @@ export class CoapClient {
     let part = first;
     let block = blockOf(part);
     if (!block?.more && !block?.num) return first;
-    // Only for these methods, a second request changes nothing.
-    if (message.code !== METHODS.GET && message.code !== METHODS.FETCH) throw new RequestError('invalid');
+    // Only for these methods, a second request changes nothing. For the others, the server keeps the
+    // answer, and the tag says which one. Our request for block 0 would run the command again.
+    const command = message.code !== METHODS.GET && message.code !== METHODS.FETCH;
+    const tag = first.options.find(([n]) => n === ETAG);
     const options = message.options.filter(([n]) => n !== OBSERVE && n !== BLOCK2);
+    if (command && tag) options.push(tag);
     const ask = async (num: number, szx: number): Promise<PlainMessage> => {
       const next = { ...message, options: [...options, [BLOCK2, uint(num * 16 + szx)] as Option] };
+      if (command) next.payload = new Uint8Array();
       for await (const m of this.#raw(next, signal, channel)) if (m.answer) return m.answer;
       throw new RequestError('closed');
     };
@@ -436,6 +465,7 @@ export class CoapClient {
         block = blockOf(part);
       }
       // The resource changed between two blocks.
+      if (command) throw new RequestError('invalid');
       if (part.code >> 5 !== 2) return part;
       part = await ask(0, szx);
       block = blockOf(part);

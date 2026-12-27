@@ -571,7 +571,9 @@ fn conversations_are_the_same_as_with_the_server_with_a_heap() {
     const SZX: u8 = 3; // The largest block for 200 bytes.
     let size_of = |path: &str| path.parse::<usize>().unwrap();
     let mut codes = std::collections::BTreeMap::new();
-    for seed in 1..if cfg!(miri) { 4 } else { 6000u64 } {
+    let from_env = |name, default| std::env::var(name).map_or(default, |v| v.parse().unwrap());
+    let first: u64 = from_env("FIXED_SEED", 1);
+    for seed in first..first + from_env("FIXED_RUNS", if cfg!(miri) { 3 } else { 6000 }) {
         let mut random = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
         let mut below = |n: u64| {
             random ^= random << 13;
@@ -606,7 +608,8 @@ fn conversations_are_the_same_as_with_the_server_with_a_heap() {
         let (mut last, mut offset) = (None, 0u32);
         for mid in 0..40u16 {
             let peer = below(2) as u8;
-            let code = [Code::GET, Code::PUT, Code::POST][below(3) as usize];
+            let code = [Code::GET, Code::PUT, Code::POST, Code::FETCH, Code::DELETE];
+            let code = code[below(5) as usize];
             let path = ["0", "5", "64", "65", "128", "129", "150", "151"][below(8) as usize];
             let t = [Type::Confirmable, Type::NonConfirmable][below(2) as usize];
             let mut m = con(code, mid, if below(3) == 0 { "129" } else { path });
@@ -614,7 +617,7 @@ fn conversations_are_the_same_as_with_the_server_with_a_heap() {
             m.token = vec![mid as u8; below(9) as usize];
             let szx = below(5) as u8;
             let block = |num, more, szx| BlockValue::new(num, more, szx).unwrap();
-            if code != Code::GET {
+            if below(4) > 0 {
                 let len = [0, 1, 64, 65, 130][below(5) as usize];
                 m.payload = (0..len).map(|i| (i * 7 + mid as usize) as u8).collect();
                 if below(3) > 0 {
@@ -634,11 +637,9 @@ fn conversations_are_the_same_as_with_the_server_with_a_heap() {
                 m = m.option_uint(N::OBSERVE, below(2) as u32);
             }
             if below(3) == 0 {
-                let num = if code == Code::GET {
-                    below(6) as u32
-                } else {
-                    0
-                };
+                // The server without a heap keeps one answer only, so no later parts of it.
+                let again = code == Code::GET || code == Code::FETCH && !m.payload.is_empty();
+                let num = if again { below(6) as u32 } else { 0 };
                 let more = below(2) == 0;
                 m = m.option(N::BLOCK2, block(num, more, szx).encode(&mut [0; 4]));
             }
@@ -920,5 +921,11 @@ fn a_payload_without_a_meaning_is_ignored() {
     for (code, answer) in [(Code::DELETE, &b""[..]), (Code::POST, b"ba")] {
         let r = Node::verified().ask(con(code, 1, "reverse").payload(b"ab"), 0);
         assert_eq!(r.unwrap().payload, answer, "{code}");
+    }
+    // Also not as a block of an upload.
+    for code in [Code::GET, Code::DELETE] {
+        let m = con(code, 1, "small").option(N::BLOCK1, &[0x0a]);
+        let r = Node::verified().ask(m.payload(&[0; 64]), 0);
+        assert_eq!(r.unwrap().code, Code::BAD_REQUEST, "{code}");
     }
 }

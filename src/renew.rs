@@ -38,6 +38,7 @@
 //! This has no forward secrecy: who learns the secret can read old messages.
 //! [`edhoc`](crate::edhoc) has it. The other side must also use Appendix B.2.
 
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 use hkdf::Hkdf;
@@ -128,6 +129,8 @@ pub struct Client {
     keys: Keys,
     id: Vec<u8>,
     context: Context,
+    /// For answers to requests that went out before the newest keys.
+    previous: Option<Box<(Vec<u8>, Context)>>,
     generation: u64,
 }
 
@@ -138,6 +141,7 @@ impl Client {
             context: keys.context(&random)?,
             id: random.to_vec(),
             keys,
+            previous: None,
             generation: 0,
         })
     }
@@ -152,43 +156,51 @@ impl Client {
         Ok((message, Binding { inner, generation }))
     }
 
-    /// `random` must be a new number each time. A response to a request from before the newest
-    /// keys fails with [`OscoreError::UnknownContext`]. Also start observations again then.
+    /// `random` must be a new number each time. A response to a request from before the last two
+    /// keys fails with [`OscoreError::UnknownContext`]. Start observations again after new keys.
     pub fn unprotect_response(
         &mut self,
         binding: &mut Binding,
         response: &Message,
         random: [u8; 8],
     ) -> Result<Answer, OscoreError> {
-        if binding.generation != self.generation {
-            return Err(OscoreError::UnknownContext);
-        }
-        let given = kid_context(&response.options).filter(|c| *c != self.id);
+        let newest = binding.generation == self.generation;
+        let (id, context) = match self.previous.as_deref_mut() {
+            _ if newest => (&self.id, &mut self.context),
+            Some((id, context)) if binding.generation + 1 == self.generation => (&*id, context),
+            _ => return Err(OscoreError::UnknownContext),
+        };
+        let given = kid_context(&response.options).filter(|c| c != id);
         let r2 = given.as_deref().and_then(unwrap);
-        let Some(r2) = r2.filter(|r2| *r2 != self.id) else {
+        let Some(r2) = r2.filter(|r2| r2 != id) else {
             let inner = &mut binding.inner;
             return Ok(Answer::Response(
-                self.context.unprotect_response(inner, response)?,
+                context.unprotect_response(inner, response)?,
             ));
         };
         if !(RANDOM..=MAX_ID - RANDOM).contains(&r2.len()) {
             return Err(OscoreError::InvalidId);
         }
         // Only the server can encrypt with the keys of R2 and our own number.
-        let mut second = self.keys.context(&[&r2[..], &self.id].concat())?;
+        let mut second = self.keys.context(&[&r2[..], id].concat())?;
         let option = response.options.iter().find(|(n, _)| *n == N::OSCORE);
         let header = option.and_then(|(_, value)| Header::parse(value));
         if header.is_some_and(|h| h.piv.is_empty()) {
             // "The AEAD nonce from the request" (section 8.3), so with the IV of that time.
-            second.use_nonces_of(&self.context);
+            second.use_nonces_of(context);
         }
         let inner = second.unprotect_response(&mut binding.inner, response)?;
         if inner.code != Code::UNAUTHORIZED {
             return Err(OscoreError::InvalidContent);
         }
-        self.id = [&r2[..], &random].concat();
-        self.context = self.keys.context(&self.id)?;
-        self.generation += 1;
+        // Several requests can go out before the first answer. The first one made the new keys.
+        if newest {
+            let id = [&r2[..], &random].concat();
+            let context = self.keys.context(&id)?;
+            let context = core::mem::replace(&mut self.context, context);
+            self.previous = Some(Box::new((core::mem::replace(&mut self.id, id), context)));
+            self.generation += 1;
+        }
         Ok(Answer::SendAgain)
     }
 }

@@ -103,6 +103,15 @@ const programs = {
     await serve(app, address);
   },
 
+  async secure(address) {
+    const { SecureApp, memoryStore } = await load('index');
+    let runs = 0;
+    const app = new CoapApp().post('/:up/:down', (r) =>
+      r.payload.length === Number(r.params.up) ? String.fromCharCode(97 + runs++).repeat(Number(r.params.down)) : 'damaged');
+    const keys = () => ({ name: 'c', masterSecret: Uint8Array.from({ length: 16 }, (_, i) => i + 1) });
+    await serve(new SecureApp(app, { keys, store: memoryStore() }), address);
+  },
+
   async renew(role, address, path, count = '1') {
     const { RenewApp } = await load('renew');
     const masterSecret = Uint8Array.from({ length: 16 }, (_, i) => i + 1);

@@ -125,7 +125,11 @@ class Request:
         return self.payload.decode()
 
     def json(self) -> Any:
-        return json.loads(self.payload)
+        """If the payload is not JSON, the client gets 4.00 (Bad Request)."""
+        try:
+            return json.loads(self.payload)
+        except ValueError:
+            raise ContentError("the payload is not JSON", "4.00") from None
 
 
 @dataclass(frozen=True)
@@ -271,18 +275,23 @@ class App:
         return self.route("DELETE", path, **attributes)
 
     def _links(self) -> Response:
-        links: Dict[str, str] = {}
+        links: Dict[str, Dict[str, Union[str, bool]]] = {}
         for r in self._routes:
             if any(s.startswith("{") for s in r.pattern):
                 continue
             path = "/" + "/".join(r.pattern)
-            text = "".join(
-                f";{k}" if v is True else f';{k}="{v}"'
-                for k, v in r.attributes.items()
-                if v is True or (isinstance(v, str) and '"' not in v and "\\" not in v)
-            )
-            links[path] = links.get(path, "") + text
-        body = ",".join(f"<{path}>{text}" for path, text in links.items())
+            all_ = links.setdefault(path, {})
+            for k, v in r.attributes.items():
+                if v is not True and (not isinstance(v, str) or '"' in v or "\\" in v):
+                    continue
+                # Each one only one time, and these are lists (RFC 6690 section 3).
+                old = all_.setdefault(k, v)
+                if k in ("rt", "if", "ct") and isinstance(old, str) and isinstance(v, str):
+                    all_[k] = " ".join(dict.fromkeys([*old.split(" "), *v.split(" ")]))
+        body = ",".join(
+            f"<{path}>" + "".join(f";{k}" if v is True else f';{k}="{v}"' for k, v in all_.items())
+            for path, all_ in links.items()
+        )
         return Response(body.encode(), content_format=ContentFormat.LINK_FORMAT)
 
     async def _dispatch(

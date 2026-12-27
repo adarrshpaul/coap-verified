@@ -284,6 +284,12 @@ impl Code {
         !matches!(self, Self::GET | Self::DELETE | Self::VALID)
     }
 
+    /// A request for a later part of an answer can run the handler again. A client can leave out the
+    /// payload there (RFC 7959 section 3.3), and a FETCH without its query is a different request.
+    pub(crate) fn can_run_again(self, payload: &[u8]) -> bool {
+        self == Self::GET || self == Self::FETCH && !payload.is_empty()
+    }
+
     /// Class 7, used only on reliable transports (RFC 8323).
     pub fn is_signaling(&self) -> bool {
         self.class == 7

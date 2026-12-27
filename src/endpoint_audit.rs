@@ -71,13 +71,17 @@ fn audit(e: &Endpoint<u8>) {
         );
         (k.0, t.size)
     });
-    let responses = e.responses.map.iter().map(|(k, t)| {
-        assert_eq!(t.size, t.value.payload.len() + options_size(&k.2));
-        (k.0, t.size)
-    });
-    let all: [(Vec<(u8, usize)>, usize); 2] = [
+    let sizes = |all: &Transfers<u8, Response>| {
+        let one = |(k, t): (&TransferKey<u8>, &Transfer<Response>)| {
+            assert_eq!(t.size, t.value.payload.len() + options_size(&k.2));
+            (k.0, t.size)
+        };
+        (all.map.iter().map(one).collect(), all.bytes)
+    };
+    let all: [(Vec<(u8, usize)>, usize); 3] = [
         (uploads.collect(), e.uploads.bytes),
-        (responses.collect(), e.responses.bytes),
+        sizes(&e.responses),
+        sizes(&e.fetched),
     ];
     for (list, bytes) in all {
         assert_eq!(list.iter().map(|t| t.1).sum::<usize>(), bytes, "bytes");
@@ -173,7 +177,11 @@ fn every_counter_is_correct_after_every_step() {
         e.poll(now + 10_000_000);
         audit(&e);
         assert_eq!(
-            (e.exchange_bytes, e.uploads.bytes, e.responses.bytes),
+            (
+                e.exchange_bytes,
+                e.uploads.bytes,
+                e.responses.bytes + e.fetched.bytes
+            ),
             (0, 0, 0)
         );
         assert!(e.is_empty() && e.busy.is_empty() && e.uploads.map.is_empty());

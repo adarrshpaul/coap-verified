@@ -321,6 +321,14 @@ fn response_to_js(r: &Response) -> Object {
 #[wasm_bindgen]
 pub struct OscoreBinding(oscore::Binding);
 
+#[wasm_bindgen]
+impl OscoreBinding {
+    /// The response is one encrypted message, also if it is large.
+    pub fn one_message(&mut self) {
+        self.0.one_message();
+    }
+}
+
 /// Encrypts what `SecureApp` keeps in the store.
 #[wasm_bindgen]
 pub struct StoreCipher(oscore::StoreCipher);
@@ -400,6 +408,10 @@ impl OscoreKeys {
         };
         let mut outer = Message::new(Type::Confirmable, Code::from_u8(method), 0);
         outer.options = options_from_js(options)?;
+        // The server outside joined the blocks.
+        outer
+            .options
+            .retain(|(n, _)| !matches!(*n, OptionNumber::BLOCK1 | OptionNumber::BLOCK2));
         outer.payload = payload;
         let policy = Policy {
             recognize: vec![OptionNumber::OSCORE],

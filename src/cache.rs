@@ -152,10 +152,8 @@ impl<T: Ord + Clone> Cache<T> {
 
     /// The resource changed, so its stored responses are not fresh (section 5.9.1).
     pub fn invalidate(&mut self, target: &T, address: &[OwnedOption]) {
-        let address: Vec<_> = address.iter().filter(|(n, _)| is_address(*n)).collect();
         for (key, entry) in &mut self.entries {
-            let options = key.options.iter().filter(|(n, _)| is_address(*n));
-            if key.target == *target && options.eq(address.iter().copied()) {
+            if key.is_at(target, address) {
                 entry.expires = 0;
             }
         }
@@ -172,6 +170,14 @@ fn size<T>(key: &Key<T>, response: &Response) -> usize {
         + key.payload.len()
         + sizes(&response.options)
         + response.payload.len()
+}
+
+impl<T: PartialEq> Key<T> {
+    /// If this is a request for the resource at `address`, with any method.
+    pub fn is_at(&self, target: &T, address: &[OwnedOption]) -> bool {
+        let mine = self.options.iter().filter(|(n, _)| is_address(*n));
+        self.target == *target && mine.eq(address.iter().filter(|(n, _)| is_address(*n)))
+    }
 }
 
 impl<T> Key<T> {

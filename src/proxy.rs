@@ -170,6 +170,10 @@ struct Upstream<T> {
     live: bool,
     /// Others can use the response.
     shared: bool,
+    /// The request had the tag of the stored response.
+    tagged: bool,
+    /// The resource changed after the request, so the response can show the state before that.
+    old: bool,
     /// The Hop-Limit of the request from the client.
     hops: u8,
     /// When the clients get a 5.04.
@@ -421,6 +425,8 @@ impl<P: Ord + Clone + core::hash::Hash, T: Ord + Clone> Proxy<P, T> {
             observers: BTreeSet::new(),
             live: false,
             shared,
+            tagged: false,
+            old: false,
             hops,
             late: 0,
         };
@@ -459,7 +465,9 @@ impl<P: Ord + Clone + core::hash::Hash, T: Ord + Clone> Proxy<P, T> {
         if up.observe {
             message = message.option(N::OBSERVE, &[]);
         }
-        if let Some(tag) = self.cache.etag(&up.key).filter(|_| up.shared) {
+        let tag = self.cache.etag(&up.key).filter(|_| up.shared);
+        up.tagged = tag.is_some();
+        if let Some(tag) = tag {
             message = message.option(N::ETAG, tag);
         }
         let RequestId(number) = client.send(message, now);
@@ -538,9 +546,17 @@ impl<P: Ord + Clone + core::hash::Hash, T: Ord + Clone> Proxy<P, T> {
         let response = return_hop(response, &self.settings.name, 1024)
             .unwrap_or_else(|| Response::error(Code::BAD_GATEWAY, "loop in the error path"));
         let response = if up.shared && response.code == Code::VALID {
-            let stored = self.cache.renew(&up.key, &response, now);
-            // The stored response is gone, or the server has a tag that nobody asked for.
-            stored.unwrap_or_else(|| Response::error(Code::BAD_GATEWAY, "unknown ETag"))
+            match self.cache.renew(&up.key, &response, now) {
+                Some(stored) => stored,
+                // The stored response is gone. The next request has no tag, so this ends.
+                None if up.tagged => {
+                    if let Some(client) = self.servers.get_mut(server) {
+                        client.cancel(RequestId(number), now);
+                    }
+                    return self.ask(up, Type::Confirmable, now);
+                }
+                None => Response::error(Code::BAD_GATEWAY, "unknown ETag"),
+            }
         } else {
             if up.shared {
                 self.cache.store(up.key.clone(), &response, now);
@@ -548,6 +564,9 @@ impl<P: Ord + Clone + core::hash::Hash, T: Ord + Clone> Proxy<P, T> {
             self.changed(&up, &response);
             response
         };
+        if core::mem::take(&mut up.old) {
+            self.cache.invalidate(&up.key.target, &up.options);
+        }
         let was_live = up.live;
         let waiters = core::mem::take(&mut up.waiters);
         if accepted && response.code.class == 2 {
@@ -590,7 +609,7 @@ impl<P: Ord + Clone + core::hash::Hash, T: Ord + Clone> Proxy<P, T> {
         if !matches!(response.code, Code::CREATED | Code::DELETED | Code::CHANGED) {
             return;
         }
-        self.cache.invalidate(&up.key.target, &up.options);
+        self.outdate(&up.key.target, &up.options);
         let host = up
             .options
             .iter()
@@ -603,7 +622,17 @@ impl<P: Ord + Clone + core::hash::Hash, T: Ord + Clone> Proxy<P, T> {
         let place: Vec<_> = place.chain(part(N::LOCATION_QUERY, N::URI_QUERY)).collect();
         if !place.is_empty() {
             let address: Vec<_> = host.cloned().chain(place).collect();
-            self.cache.invalidate(&up.key.target, &address);
+            self.outdate(&up.key.target, &address);
+        }
+    }
+
+    /// Also the responses that did not arrive yet: nobody else can wait for them.
+    fn outdate(&mut self, target: &T, address: &[OwnedOption]) {
+        self.cache.invalidate(target, address);
+        let waiting = self.upstream.values_mut().filter(|up| !up.live);
+        for up in waiting.filter(|up| up.key.is_at(target, address)) {
+            up.old = true;
+            self.open.remove(&up.key);
         }
     }
 

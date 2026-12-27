@@ -5,12 +5,13 @@ import pathlib
 import sys
 import time
 
-from coap_verified import App, Certificate, Certificates, ClientKeys, DeviceKeys, SharedKey, connect
+from coap_verified import App, Certificate, Certificates, ClientKeys, DeviceKeys, SecureApp, SharedKey, connect
 from coap_verified.ace import TokenApp, read_revoked
 from coap_verified.directory import Registration, ResourceDirectory
 from coap_verified.dns import handler, udp_resolver
 from coap_verified.proxy import serve_proxy
 from coap_verified.renew import RenewApp
+from coap_verified.stores import MemoryStore
 
 forever = asyncio.Event
 
@@ -82,6 +83,21 @@ async def dns(address, upstream):
     return await forever().wait(), keep
 
 
+async def secure(address):
+    app, runs = App(), []
+
+    @app.post("/{up}/{down}")
+    async def command(r):
+        if len(r.payload) != int(r.params["up"]):
+            return "damaged"
+        runs.append(1)
+        return chr(96 + len(runs)) * int(r.params["down"])
+
+    device = DeviceKeys("c", bytes(range(1, 17)))
+    keep = await serve(SecureApp(app, keys=lambda *_: device, store=MemoryStore()), address)
+    return await forever().wait(), keep
+
+
 async def renew(role, address, path="", count="1"):
     secret, salt = bytes(range(1, 17)), bytes.fromhex("9e7ca92223786340")
     if role == "serve":
@@ -136,5 +152,5 @@ async def dtls(role, address, *more):
         print(r.code, r.text(), flush=True)
 
 
-programs = {"dtls": dtls, "directory": directory, "proxy": proxy, "ace": ace, "dns": dns, "renew": renew}
+programs = {"dtls": dtls, "directory": directory, "proxy": proxy, "ace": ace, "dns": dns, "renew": renew, "secure": secure}
 asyncio.run(programs[sys.argv[1]](*sys.argv[2:]))
