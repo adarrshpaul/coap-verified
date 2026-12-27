@@ -114,6 +114,16 @@ def _udp_target(sender: Sender) -> str:
     return f"{UDP}{sender.port} {sender.host} {sender.token.hex()}"
 
 
+def _limited(observers: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """If there is one too many, it drops the oldest one with a newer one for the same path, else the
+    oldest. A client whose cancellation was lost observes the same path again."""
+    if len(observers) <= MAX_OBSERVERS:
+        return observers
+    paths = [o["path"] for o in observers]
+    drop = next((i for i, p in enumerate(paths) if p in paths[i + 1 :]), 0)
+    return observers[:drop] + observers[drop + 1 :]
+
+
 def _is_command(request: _core.RawRequest) -> bool:
     """GET and FETCH change nothing, so they can run again for each block."""
     return request[0] not in (1, 5)
@@ -274,7 +284,7 @@ class SecureApp(App):
                     if watch is not None:
                         # Before the handler reads the state: so no change is missed.
                         others = [o for o in record.get("observers", []) if o["target"] != target]
-                        new["observers"] = [*others, *watch][-MAX_OBSERVERS:]
+                        new["observers"] = _limited([*others, *watch])
                 if await self._claimed(key, new, version, id, by):
                     if refusal is not None:
                         return await self._keep(key, id, refusal)

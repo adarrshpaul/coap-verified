@@ -268,7 +268,7 @@ export class SecureApp extends CoapApp {
             if (watch) {
               // Before the handler reads the state: so no change is missed.
               next.observers = (record.observers ?? []).filter((o) => o.target !== target);
-              if (watch.start) next.observers = [...next.observers, watch.start].slice(-MAX_OBSERVERS);
+              if (watch.start) next.observers = limitedObservers([...next.observers, watch.start]);
             }
             if (await this.#claimed(key, next, stored?.version, id, by)) {
               if (claim.refusal) return await this.#keep(key, id, claim.refusal);
@@ -578,6 +578,16 @@ export class SecureApp extends CoapApp {
     const key = await recordKey(kidContext ? { kid, kidContext } : { kid }, device);
     await change(this.#options.store, key, () => ({ requests: [], removed: true }));
   }
+}
+
+/**
+ * If there is one too many, it drops the oldest one with a newer one for the same path, else the
+ * oldest. A client whose cancellation was lost observes the same path again.
+ */
+function limitedObservers(all: Observer[]): Observer[] {
+  if (all.length <= MAX_OBSERVERS) return all;
+  const double = all.findIndex((o, i) => all.some((p, j) => j > i && p.path === o.path));
+  return all.filter((_, i) => i !== Math.max(double, 0));
 }
 
 const slot = (key: string, num: number) => `${key}-block-${num}`;

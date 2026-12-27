@@ -237,7 +237,7 @@ class Client(asyncio.DatagramProtocol):
         """The state now, and then each new state (RFC 7641). If your loop is slow, it gets only the
         newest one. The end of the loop ends the observation. The sequence ends if the server
         ends it. If the state becomes stale, for example after a restart of the server, the client
-        observes again."""
+        observes again after 5 to 15 seconds."""
         message = self._message("GET", path, b"", None, accept, [*options, (OBSERVE, b"")], True)
         steps = self._exchange(message, self._channel)
         try:

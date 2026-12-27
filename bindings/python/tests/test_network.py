@@ -297,20 +297,38 @@ async def test_observations_that_end_do_not_fill_the_store(use):
 
 
 @scenario
-async def test_a_state_that_is_stale_at_once_does_not_make_the_client_ask_all_the_time(use):
-    runs = []
-    app = App()
-    app.get("/t", obs=True)(lambda _: runs.append(1) or Response(b"x", options=[(14, b"")]))
+async def test_many_observations_of_one_path_do_not_end_the_one_of_another_path(use):
+    state, app = ["old"], App()
+    app.get("/busy", obs=True)(lambda _: state[0])
+    app.get("/quiet", obs=True)(lambda _: "x")
     secure = SecureApp(app, keys=lambda *_: DeviceKeys("c1", SECRET), store=MemoryStore())
-    for served, keys in [(app, None), (secure, ClientKeys(SECRET, b"c1", Numbers()))]:
-        runs.clear()
+    server = use(await secure.serve_udp(port=0))
+    client = use(await connect(f"coap://127.0.0.1:{server.port}", keys=ClientKeys(SECRET, b"c1", Numbers())))
+    busy = client.observe("/busy")
+    await until(busy, "old")
+    others = [client.observe("/quiet") for _ in range(10)]
+    for values in others:
+        await until(values, "x")
+    state[0] = "new"
+    await server.notify("/busy")
+    await until(busy, "new")
+    for values in [busy, *others]:
+        await values.aclose()
+
+
+@scenario
+async def test_a_state_that_is_stale_at_once_does_not_make_the_client_ask_all_the_time(use):
+    for keys in (None, ClientKeys(SECRET, b"c1", Numbers())):
+        runs, app = [], App()
+        app.get("/t", obs=True)(lambda _, runs=runs: runs.append(1) or Response(b"x", options=[(14, b"")]))
+        served = SecureApp(app, keys=lambda *_: DeviceKeys("c1", SECRET), store=MemoryStore()) if keys else app
         server = use(await served.serve_udp(port=0))
         values = use(await connect(f"coap://127.0.0.1:{server.port}", keys=keys)).observe("/t")
         await until(values, "x")
         assert (await values.__anext__()).stale
         more = asyncio.ensure_future(values.__anext__())
         await asyncio.sleep(0.3)
-        assert len(runs) < 5
+        assert len(runs) <= 2
         await server.notify("/t")
         assert (await more).response.text() == "x"
         await values.aclose()

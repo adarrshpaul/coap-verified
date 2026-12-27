@@ -16,10 +16,11 @@
   With `SecureApp` and answers above 8,000 bytes, the outer server makes the blocks: our clients can read them, libcoap cannot.
 - `SecureApp` refused encrypted uploads above 1,024 bytes over UDP. It forgot the answers of 4 requests at the same time. Now
   it keeps the last 8.
-- `SecureApp` with `serveUdp` or `serve_udp`: clients can observe.
+- `SecureApp` with `serveUdp` or `serve_udp`: clients can observe. A device can have 8 observations. For one more, the oldest
+  one ends, first those with a newer one for the same path.
 - `RenewApp`: several first requests of a new client at the same time. Before, only one of them worked.
 - The clients in TypeScript and Python observe again 5 to 15 seconds after a state becomes stale, for example after a
-  restart of the server.
+  restart of the server. If nothing changes, that is one more request about each `Max-Age` (60 seconds without the option).
 - TypeScript and Python: a body that is not JSON gets 4.00 and not 5.00, and `/.well-known/core` has each attribute one time.
   `fetch` and `azure` stop to read a body at 2 MB.
 - `proxy`: a client could get the old content after its own change, from a request that was on its way during the change. And

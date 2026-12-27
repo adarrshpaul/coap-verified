@@ -195,6 +195,23 @@ test('four devices in one: large answers at the same time do not push each other
   }
 });
 
+test('many observations of one path do not end the one of another path', async (t) => {
+  const use = closer(t);
+  let state = 'old';
+  const app = new CoapApp().get('/busy', () => state, { obs: true }).get('/quiet', () => 'x', { obs: true });
+  const keys = () => ({ name: 'c1', masterSecret: secret() });
+  const server = use(await serveUdp(new SecureApp(app, { keys, store: memoryStore() }), { port: 0 }));
+  let n = 0;
+  const numbers = { load: () => n, save: (v) => void (n = v) };
+  const client = use(await connect(`coap://127.0.0.1:${server.port}`, { keys: { masterSecret: secret(), clientId: bytes('c1'), numbers } }));
+  const busy = client.observe('/busy');
+  await next(busy, 'old');
+  for (let i = 0; i < 10; i++) await next(client.observe('/quiet'), 'x');
+  state = 'new';
+  await server.notify('/busy');
+  await next(busy, 'new');
+});
+
 test('observations that end do not fill the store', async (t) => {
   const use = closer(t);
   const store = memoryStore();
@@ -225,20 +242,19 @@ test('observations that end do not fill the store', async (t) => {
 
 test('a state that is stale at once does not make the client ask all the time', async (t) => {
   const use = closer(t);
-  let runs = 0;
-  const app = new CoapApp().get('/t', () => (runs++, new CoapResponse('x', { options: [[14, new Uint8Array()]] })), { obs: true });
   const keys = () => ({ name: 'c1', masterSecret: secret() });
   let n = 0;
   const own = { keys: { masterSecret: secret(), clientId: bytes('c1'), numbers: { load: () => n, save: (v) => void (n = v) } } };
-  for (const [served, options] of [[app, {}], [new SecureApp(app, { keys, store: memoryStore() }), own]]) {
-    runs = 0;
+  for (const [wrap, options] of [[(app) => app, {}], [(app) => new SecureApp(app, { keys, store: memoryStore() }), own]]) {
+    let runs = 0;
+    const served = wrap(new CoapApp().get('/t', () => (runs++, new CoapResponse('x', { options: [[14, new Uint8Array()]] })), { obs: true }));
     const server = use(await serveUdp(served, { port: 0 }));
     const values = use(await connect(`coap://127.0.0.1:${server.port}`, options)).observe('/t');
     await next(values, 'x');
     assert.equal((await values.next()).value.stale, true);
     const more = values.next();
     await sleep(300);
-    assert.ok(runs < 5, `${runs} runs`);
+    assert.ok(runs <= 2, `${runs} runs`);
     await server.notify('/t');
     assert.equal((await more).value.response.text(), 'x');
     await values.return();
