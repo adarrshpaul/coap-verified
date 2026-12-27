@@ -35,6 +35,16 @@ def echo(r):
     return r.payload
 
 
+@app.post("/text")
+def text(r):
+    r.text()
+
+
+@app.post("/json")
+def json_(r):
+    r.json()
+
+
 @app.post("/broken")
 def broken(r):
     raise RuntimeError("expected in this test")
@@ -78,6 +88,24 @@ def test_handler_errors_do_not_reach_the_client(path):
     assert (r[1], r[5]) == (0xA0, b"")
 
 
+def test_a_bad_payload_is_the_fault_of_the_client(caplog):
+    # The TypeScript package has the same table.
+    for path, payload, code in [
+        ("text", b"\xff", 0x80),
+        ("text", "é".encode(), 0x44),
+        ("json", b"\xff", 0x80),
+        ("json", b"{", 0x80),
+        ("json", b"NaN", 0x80),
+        ("json", b"[-Infinity]", 0x80),
+        ("json", b"[" * 200_000, 0x80),
+        ("json", b"\xef\xbb\xbf{}", 0x44),
+    ]:
+        # With http=True, the core accepts a payload that is larger than one datagram.
+        reply = asyncio.run(app.handle(request(2, path, payload), http=True))
+        assert decode(reply)[1] == code, (path, payload[:10])
+    assert not caplog.records
+
+
 def test_core_rules():
     assert ask(1, "temperature", options=[(99, b"")])[1] == 0x82
     assert asyncio.run(app.handle(b"\x40\x00\x01\x02")) == b"\x70\x00\x01\x02"
@@ -87,7 +115,7 @@ def test_core_rules():
 
 def test_discovery():
     body = ask(1, ".well-known/core")[5]
-    assert body == b'</temperature>;rt="temperature",</large>,</echo>,</broken>,</bad-code>'
+    assert body == b'</temperature>;rt="temperature",</large>,</echo>,</text>,</json>,</broken>,</bad-code>'
 
 
 def lambda_url(method, auth, body):

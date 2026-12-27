@@ -95,6 +95,11 @@ def _code(text: str) -> int:
     return int(match[1]) << 5 | int(match[2])
 
 
+def _not_json(name: str) -> None:
+    """Python reads NaN and Infinity, but JSON does not have them."""
+    raise ValueError(name)
+
+
 @dataclass(frozen=True)
 class Request:
     method: str
@@ -122,13 +127,17 @@ class Request:
         return next((v for n, v in self.options if n == number), None)
 
     def text(self) -> str:
-        return self.payload.decode()
+        """If the payload is not UTF-8, the client gets 4.00 (Bad Request)."""
+        try:
+            return self.payload.decode()
+        except UnicodeDecodeError:
+            raise ContentError("the payload is not UTF-8", "4.00") from None
 
     def json(self) -> Any:
         """If the payload is not JSON, the client gets 4.00 (Bad Request)."""
         try:
-            return json.loads(self.payload)
-        except ValueError:
+            return json.loads(self.payload, parse_constant=_not_json)
+        except (ValueError, RecursionError):
             raise ContentError("the payload is not JSON", "4.00") from None
 
 

@@ -17,6 +17,7 @@ for WebRTC, use the original.
 | The suite `TLS_ECDHE_ECDSA_WITH_AES_128_CCM_8` | RFC 7252 section 9.1.3.3 requires it |
 | A client without a certificate sends an empty list. A server without a certificate refuses clients that need one | The original stops the program with a panic |
 | The clock is `web_time`, and it also works in the first second of a program | WebAssembly has no `std::time::Instant` |
+| The self-test of the built-in cryptography runs one time in a program, not for each `Config`. Your own provider is tested each time | The test takes 2.4 ms, 30 times as long as a login with a shared key, and each client has a `Config` |
 | No `aws-lc-rs` provider, and no tests with wolfSSL | Rust only, so that it also runs as WebAssembly |
 
 The tests of the original run in our CI, with the changes that these points need. The new ones are in

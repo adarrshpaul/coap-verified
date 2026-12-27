@@ -113,7 +113,7 @@ against us. The packets are in [`cve_class_regressions`](tests/cve_class_regress
 | Handlers for cloud functions | Yes | – | – | – | – |
 | Model-checking proofs | Part: 7, for short inputs | – | – | – | – |
 
-"–" means that we found nothing in the project's documentation or source. [The full table](docs/COMPARISON.md) has 28 rows, coap-rs
+"–" means that we found nothing in the project's documentation or source. [The full table](docs/COMPARISON.md) has 31 rows, coap-rs
 and Zephyr, the sources, and advice on which one to use. If you need something with years of production use, it isn't ours.
 
 ## How it fits together

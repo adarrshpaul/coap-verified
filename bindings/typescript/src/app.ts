@@ -89,8 +89,13 @@ export class CoapRequest {
     return this.options.find(([n]) => n === number)?.[1];
   }
 
+  /** If the payload is not UTF-8, the client gets 4.00 (Bad Request). */
   text(): string {
-    return new TextDecoder().decode(this.payload);
+    try {
+      return new TextDecoder('utf-8', { fatal: true }).decode(this.payload);
+    } catch {
+      throw new ContentError('the payload is not UTF-8', '4.00');
+    }
   }
 
   /** If the payload is not JSON, the client gets 4.00 (Bad Request). */
