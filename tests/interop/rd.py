@@ -15,7 +15,7 @@ import aiocoap.resource as resource
 from aiocoap import Code
 from aiocoap.resourcedirectory.client.register import Registerer
 
-from programs import ours
+from programs import free_port, ours
 from udp_only import udp_server
 
 OURS = ours("directory")
@@ -35,12 +35,6 @@ def tool(name):
         if path := shutil.which(full) or shutil.which(full, path="/opt/homebrew/opt/libcoap/bin"):
             return path
     raise SystemExit(f"{name} is missing")
-
-
-def free_port():
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
 
 
 class Lamp(resource.Resource):

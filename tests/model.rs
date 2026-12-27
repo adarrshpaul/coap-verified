@@ -38,6 +38,8 @@ struct Exchange {
     expires: u64,
     /// `None`: in progress. `Some(None)`: finished without a stored answer.
     done: Option<Option<Vec<u8>>>,
+    /// Not a GET or FETCH. Those are forgotten first.
+    command: bool,
     acked: bool,
     id: Option<ExchangeId>,
 }
@@ -90,9 +92,18 @@ impl Model {
             // A client with a quarter of the places loses its own oldest request.
             let own = |k: &(u8, u16)| k.0 == e.peer;
             let many = self.finished.iter().filter(|k| own(k)).count() * 4;
-            let first = self.finished.iter().position(own);
-            let fair = first.filter(|_| many >= self.config.max_exchanges);
-            let key = self.finished.remove(fair.unwrap_or(0));
+            let fair = many >= self.config.max_exchanges;
+            let command = |k: &(u8, u16)| {
+                let mut all = self.exchanges.iter();
+                all.any(|e| (e.peer, e.mid) == *k && e.command)
+            };
+            let places = 0..self.finished.len();
+            // The reads of all clients go first.
+            let place = places
+                .clone()
+                .find(|i| !command(&self.finished[*i]))
+                .or_else(|| places.clone().find(|i| !fair || own(&self.finished[*i])));
+            let key = self.finished.remove(place.unwrap());
             self.exchanges.retain(|e| (e.peer, e.mid) != key);
         }
         if e.done.is_some() {
@@ -131,6 +142,13 @@ impl Model {
             if let Some(id) = self.observers.iter().find(old).map(|(id, _)| *id) {
                 self.end_observer(id);
             }
+            // Also one that waits for its first answer.
+            if observe != Some(0) {
+                let same = |e: &&mut Exchange| e.peer == peer && e.token == m.token;
+                for e in self.exchanges.iter_mut().filter(same) {
+                    e.observe = false;
+                }
+            }
         }
         let busy = |e: &&Exchange| e.peer == peer && e.done.is_none();
         let full = self.exchanges.iter().filter(busy).count() >= self.config.max_per_peer;
@@ -156,6 +174,7 @@ impl Model {
             token: m.token.clone(),
             observe: observe == Some(0) && m.code == Code::GET,
             expires: now + if confirmable { 247_000 } else { 145_000 },
+            command: quick.is_some() || !matches!(m.code, Code::GET | Code::FETCH),
             done: quick.map(|_| None),
             acked: false,
             id: None,

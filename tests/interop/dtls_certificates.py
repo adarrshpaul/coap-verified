@@ -10,12 +10,11 @@ import os
 import pathlib
 import select
 import shutil
-import socket
 import subprocess
 import tempfile
 import time
 
-from programs import LANGUAGE, ours, wait_for
+from programs import LANGUAGE, free_port, ours, wait_for
 
 OURS = ours("dtls")
 TMP = pathlib.Path(tempfile.mkdtemp())
@@ -58,17 +57,6 @@ def certificate(name, ca, usage, names="", curve="prime256v1"):
         "authorityKeyIdentifier=keyid\n")
     openssl("x509", "-req", "-days", "2", "-in", TMP / f"{name}.csr", "-CA", TMP / f"{ca}.pem",
             "-CAkey", TMP / f"{ca}.key", "-CAcreateserial", "-extfile", TMP / "ext", "-out", TMP / f"{name}.pem")
-
-
-def free_ports():
-    """Two free UDP ports in a row: libcoap uses the second one for DTLS."""
-    while True:
-        with socket.socket(type=socket.SOCK_DGRAM) as a, socket.socket(type=socket.SOCK_DGRAM) as b:
-            a.bind(("127.0.0.1", 0))
-            port = a.getsockname()[1]
-            with contextlib.suppress(OSError, OverflowError):
-                b.bind(("127.0.0.1", port + 1))
-                return port
 
 
 @contextlib.contextmanager
@@ -138,7 +126,7 @@ certificate("lamp-7", "root", "clientAuth")
 certificate("false-lamp", "other", "clientAuth")
 ROOT = TMP / "root.pem"
 
-port = free_ports()
+port = free_port()
 address = f"127.0.0.1:{port}"
 with running(*OURS, "serve", address, *own("server"), ROOT) as server:
     cert, key = own("lamp-7")
@@ -168,13 +156,13 @@ with running(*OURS, "serve", address, *own("server"), ROOT) as server:
     code, text = run(*OURS, "get", address, "clock", "example.com", ROOT, *own("lamp-7"))
     check("our client refuses a wrong name", code != 0 and b"2.05" not in text, text)
 
-port = free_ports()
+port = free_port()
 with running(*OURS, "serve", f"127.0.0.1:{port}", *own("server384")):
     for version in "-dtls1_2", "-dtls1_3":
         text = s_client(port, version)
         check(f"OpenSSL accepts a server with P-384 ({version})", answered(text), text)
 
-port = free_ports()
+port = free_port()
 libcoap_server = tool("coap-server"), "-A", "127.0.0.1", "-p", port
 for name, good in ("server", True), ("false-server", False):
     cert, key = own(name)
@@ -186,7 +174,7 @@ for name, good in ("server", True), ("false-server", False):
 for version in "-dtls1_2", "-dtls1_3":
     for name, good in ("server", True), ("false-server", False):
         cert, key = own(name)
-        port = free_ports()
+        port = free_port()
         with running(OPENSSL, "s_server", version, "-accept", port, "-cert", cert, "-key", key, "-quiet",
                      "-Verify", "2", "-verify_return_error", "-CAfile", ROOT) as server:
             command = [*OURS, "get", f"127.0.0.1:{port}", "clock", "localhost", ROOT, *own("lamp-7")]

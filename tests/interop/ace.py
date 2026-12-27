@@ -9,7 +9,6 @@ import base64
 import contextlib
 import hashlib
 import os
-import socket
 import subprocess
 import time
 
@@ -18,7 +17,7 @@ import cbor2
 from aiocoap import Code, oscore
 from cryptography.hazmat.primitives.ciphers.aead import AESCCM
 
-from programs import ours
+from programs import free_port, ours
 
 OURS = ours("ace")
 KEY = b"public test key!"
@@ -65,9 +64,7 @@ class Keys(oscore.CanProtect, oscore.CanUnprotect, oscore.SecurityContextUtils):
 
 
 async def main():
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-        s.bind(("127.0.0.1", 0))
-        port = s.getsockname()[1]
+    port = free_port()
     uri = f"coap://127.0.0.1:{port}"
     device = subprocess.Popen([*OURS, f"127.0.0.1:{port}"], stdout=subprocess.PIPE)
     device.stdout.readline()

@@ -10,13 +10,14 @@ import json
 import os
 import pathlib
 import shutil
-import socket
 import subprocess
 import tempfile
 import time
 
 import aiocoap
 from aiocoap import oscore
+
+from programs import free_port
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 BIN = ROOT / "target/debug/examples"
@@ -44,15 +45,6 @@ def tool(name):
         if path:
             return path
     raise SystemExit(f"{name} is missing")
-
-
-def free_port():
-    # aiocoap opens other ports above this one, so stay away from 65535.
-    while True:
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-            s.bind(("127.0.0.1", 0))
-            if s.getsockname()[1] < 60000:
-                return s.getsockname()[1]
 
 
 @contextlib.contextmanager

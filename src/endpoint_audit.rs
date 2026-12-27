@@ -14,13 +14,13 @@ fn audit(e: &Endpoint<u8>) {
     let bytes: usize = e.exchanges.values().map(|x| x.size).sum();
     assert_eq!(e.exchange_bytes, bytes, "exchange bytes");
     let mut busy = BTreeMap::new();
-    for x in e.exchanges.values() {
+    for (id, x) in &e.exchanges {
         let real = match &x.state {
             State::Processing {
                 context, observe, ..
             } => {
                 let key = x.store_as.as_ref().unwrap();
-                *busy.entry(x.peer).or_insert(0) += 1;
+                busy.entry(x.peer).or_insert_with(BTreeSet::new).insert(*id);
                 let each = core::mem::size_of::<OwnedOption>();
                 let size = |o: &[OwnedOption]| o.iter().map(|o| each + o.1.len()).sum::<usize>();
                 let copy = observe.as_ref().map_or(0, |r| {
@@ -45,6 +45,11 @@ fn audit(e: &Endpoint<u8>) {
     for (place, id) in &e.finished {
         assert_eq!(e.exchanges[id].place, Some(*place));
     }
+    let false_ones = |x: &&Exchange<u8>| x.unverified && matches!(x.state, State::Done { .. });
+    assert_eq!(
+        e.finished_unverified.len(),
+        all().filter(false_ones).count()
+    );
     let mut finished = 0;
     for (peer, (places, bytes)) in &e.finished_of {
         let real = sum(&mut all().filter(done).filter(|x| x.peer == *peer));
@@ -53,7 +58,7 @@ fn audit(e: &Endpoint<u8>) {
         finished += places.len();
     }
     assert_eq!(finished, e.finished.len());
-    assert!(busy.values().all(|n| *n <= c.max_per_peer));
+    assert!(busy.values().all(|n| n.len() <= c.max_per_peer));
     let bytes: usize = e.observers.values().map(|o| o.size).sum();
     assert_eq!(e.observer_bytes, bytes, "observer bytes");
     assert!(e
@@ -101,6 +106,7 @@ fn audit(e: &Endpoint<u8>) {
 #[test]
 fn every_counter_is_correct_after_every_step() {
     let (seeds, steps): (u64, u32) = if cfg!(miri) { (4, 80) } else { (60, 600) };
+    let mut cancelled = 0;
     for seed in 1..seeds {
         let mut random = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
         let mut below = |n: u64| {
@@ -132,8 +138,9 @@ fn every_counter_is_correct_after_every_step() {
                         .token(&vec![1; below(3) as usize * 6])
                         .option(N::URI_PATH, &vec![b'a'; below(40) as usize]);
                     let mut size = below(300) as usize;
-                    if below(4) == 0 {
-                        m = m.option(N::OBSERVE, &[]);
+                    let observe = (below(4) == 0).then(|| below(2) as u32);
+                    if let Some(value) = observe {
+                        m = m.option_uint(N::OBSERVE, value);
                     }
                     if below(3) == 0 {
                         let more = below(2) == 1;
@@ -144,9 +151,15 @@ fn every_counter_is_correct_after_every_step() {
                         let block = BlockValue::new(below(3) as u32, false, 2).unwrap();
                         m = m.option(N::BLOCK2, block.encode(&mut [0; 4]));
                     }
+                    let token = m.token.clone();
                     let bytes = m.payload(&vec![1; size]).to_vec().unwrap();
+                    let before = starting(&e, peer, Some(&token));
                     if let Event::Request(id, _) = e.receive(peer, &bytes, now) {
                         open.push(id);
+                        if observe == Some(1) {
+                            cancelled += before;
+                            assert_eq!(starting(&e, peer, Some(&token)), 0);
+                        }
                     }
                 }
                 6 | 7 if !open.is_empty() => {
@@ -156,6 +169,11 @@ fn every_counter_is_correct_after_every_step() {
                         r = r.option(N::OBSERVE, &[]);
                     }
                     e.complete(id, &r, now);
+                }
+                8 if below(4) == 0 => {
+                    cancelled += starting(&e, peer, None);
+                    e.end_peer(&peer);
+                    assert_eq!(starting(&e, peer, None), 0);
                 }
                 8 => e.trust(peer, now),
                 _ => {
@@ -186,6 +204,20 @@ fn every_counter_is_correct_after_every_step() {
         );
         assert!(e.is_empty() && e.busy.is_empty() && e.uploads.map.is_empty());
     }
+    assert!(cfg!(miri) || cancelled > 50, "the test is too easy");
+}
+
+/// Observations of a peer that begin after the answer, and those that are open.
+fn starting(e: &Endpoint<u8>, peer: u8, token: Option<&[u8]>) -> usize {
+    let is_it = |p: u8, t: &[u8]| p == peer && token.is_none_or(|token| token == t);
+    let waiting = e.exchanges.values().filter(|x| {
+        matches!(&x.state, State::Processing { observe: Some(r), .. } if is_it(x.peer, r.context.token()))
+    });
+    let open = e.observers.values();
+    waiting.count()
+        + open
+            .filter(|o| is_it(o.peer, o.request.context.token()))
+            .count()
 }
 
 /// The limit itself is permitted, and one more byte or place is not.

@@ -5,7 +5,7 @@ use alloc::collections::BTreeSet;
 
 #[test]
 fn the_replay_window_is_the_same_as_a_list() {
-    for seed in 1..200u64 {
+    for seed in 1..if cfg!(miri) { 4 } else { 200u64 } {
         let mut random = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
         let mut below = |n: u64| {
             random ^= random << 13;

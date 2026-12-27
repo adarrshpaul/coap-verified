@@ -2,7 +2,7 @@
 //! the real endpoint. This is our own reading of them, not an official ETSI certification.
 //!
 //! Not covered: CORE_21 and 22 (ETag validation is a decision of the handler) and all
-//! OBS tests (Observe is not implemented).
+//! OBS tests (Observe has its own tests, and `etsi.py` runs them with the Californium checker).
 
 mod common;
 use coap_verified::endpoint::Event;

@@ -7,12 +7,11 @@ Needs coap-client and coap-server (libcoap with DTLS), and
 import contextlib
 import pathlib
 import shutil
-import socket
 import subprocess
 import tempfile
 import time
 
-from programs import ours, wait_for
+from programs import free_port, ours, wait_for
 
 OURS = ours("dtls")
 KEY = "public test key!"
@@ -33,17 +32,6 @@ def tool(name):
         if path := shutil.which(full) or shutil.which(full, path="/opt/homebrew/opt/libcoap/bin"):
             return path
     raise SystemExit(f"{name} is missing")
-
-
-def free_ports():
-    """Two free UDP ports in a row: libcoap uses the second one for DTLS."""
-    while True:
-        with socket.socket(type=socket.SOCK_DGRAM) as a, socket.socket(type=socket.SOCK_DGRAM) as b:
-            a.bind(("127.0.0.1", 0))
-            port = a.getsockname()[1]
-            with contextlib.suppress(OSError, OverflowError):
-                b.bind(("127.0.0.1", port + 1))
-                return port
 
 
 @contextlib.contextmanager
@@ -70,7 +58,7 @@ def libcoap(port, path, *more, key=KEY, name="lamp-7", wait="5"):
     return run(tool("coap-client"), "-B", wait, "-u", name, "-k", key, *more, uri)[1]
 
 
-port = free_ports() + 1
+port = free_port() + 1
 with running(*OURS, "serve", f"127.0.0.1:{port}") as server:
     check("our server starts", server.poll() is None)
     check("libcoap reads a value", libcoap(port, "clock").strip().isdigit(), libcoap(port, "clock"))
@@ -91,7 +79,7 @@ with running(*OURS, "serve", f"127.0.0.1:{port}") as server:
     code, text = run(*OURS, "get", f"127.0.0.1:{port}", "clock")
     check("our client reads from our server", code == 0 and b"2.05" in text, text)
 
-port = free_ports()
+port = free_port()
 with running(tool("coap-server"), "-A", "127.0.0.1", "-p", str(port), "-k", KEY) as server:
     check("libcoap's server starts", server.poll() is None)
     code, text = run(*OURS, "get", f"127.0.0.1:{port + 1}", "")

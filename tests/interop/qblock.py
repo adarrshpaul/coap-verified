@@ -13,6 +13,8 @@ import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 
+from programs import free_port
+
 BIN = pathlib.Path(__file__).resolve().parents[2] / "target/debug/examples/qblock"
 DATA = random.Random(1).randbytes(40_000)
 checks = 0
@@ -25,12 +27,6 @@ def tool(name):
         if path:
             return path
     raise SystemExit(f"{name} is missing")
-
-
-def port():
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
 
 
 def check(name, ok, detail=""):
@@ -73,7 +69,7 @@ def answers(number, server):
 def running(command):
     """Another transfer can take a free port before the server has it. Then use a new one."""
     for _ in range(3):
-        number = port()
+        number = free_port()
         with tempfile.TemporaryFile() as log:
             server = subprocess.Popen(command(number), stdout=subprocess.DEVNULL, stderr=log)
             try:

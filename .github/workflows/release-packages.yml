@@ -67,12 +67,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { runner: ubuntu-latest, target: x86_64, manylinux: auto }
-          - { runner: ubuntu-24.04-arm, target: aarch64, manylinux: auto }
-          - { runner: ubuntu-latest, target: x86_64, manylinux: musllinux_1_2 }
-          - { runner: macos-latest, target: universal2-apple-darwin, manylinux: auto }
-          - { runner: windows-latest, target: x64, manylinux: auto }
+        # GitHub often has no free machine with macOS, and a pull request then fails for that. So macOS
+        # is only in a run by hand and in a release, which publishes nothing without it.
+        include: >-
+          ${{ fromJSON(format('[
+            {{"runner": "ubuntu-latest", "target": "x86_64", "manylinux": "auto"}},
+            {{"runner": "ubuntu-24.04-arm", "target": "aarch64", "manylinux": "auto"}},
+            {{"runner": "ubuntu-latest", "target": "x86_64", "manylinux": "musllinux_1_2"}},
+            {{"runner": "windows-latest", "target": "x64", "manylinux": "auto"}}{0}]',
+            github.event_name != 'pull_request' && ', {"runner": "macos-latest", "target": "universal2-apple-darwin", "manylinux": "auto"}' || '')) }}
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

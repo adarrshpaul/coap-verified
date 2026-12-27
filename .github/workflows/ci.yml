@@ -20,6 +20,7 @@ env:
 jobs:
   core:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
@@ -76,6 +77,7 @@ jobs:
   dependencies:
     name: known faults and licences of dependencies
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
@@ -84,6 +86,7 @@ jobs:
 
   minimum-rust:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
@@ -94,6 +97,7 @@ jobs:
   packages:
     name: gateway, TypeScript, Python, interop
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -114,13 +118,16 @@ jobs:
       - run: cargo install wasm-pack --version 0.13.1 --locked
       - name: TypeScript
         working-directory: bindings/typescript
-        run: npm ci && npm run build && npm test
+        run: npm ci && npm run build
+      # The next steps need both packages. Without them, each one would fail and hide the real fault.
+      - id: packages
+        run: pip install pytest uvicorn google-api-core "aiocoap[ws,oscore]" ./bindings/python
+      - run: cd bindings/typescript && npm test
       - name: Python
-        run: |
-          pip install pytest uvicorn google-api-core "aiocoap[ws,oscore]" ./bindings/python
-          pytest bindings/python/tests
+        if: ${{ !cancelled() && steps.packages.outcome == 'success' }}
+        run: pytest bindings/python/tests
       - name: aiocoap against every server
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.packages.outcome == 'success' }}
         run: |
           cargo build -p coap-gateway
           cargo build --example udp_server --example fixed_server
@@ -128,7 +135,7 @@ jobs:
           python tests/interop/run.py
       - run: cargo test -p coap-gateway
       - name: libcoap with DTLS against the gateway
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.packages.outcome == 'success' }}
         run: |
           sudo apt-get update
           sudo apt-get install -y libcoap3-bin
@@ -136,13 +143,13 @@ jobs:
           cargo build --example dtls --features dtls
           for language in rust typescript python; do OURS=$language python tests/interop/dtls.py; done
       - name: OSCORE, Observe and our client with aiocoap and libcoap
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.packages.outcome == 'success' }}
         run: |
           cargo build --examples --features algorithms
           python tests/interop/oscore.py
           python tests/interop/renew.py
       - name: EDHOC, groups, Q-Block, TCP, proxy and directory with aiocoap and libcoap
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.packages.outcome == 'success' }}
         run: |
           pip install "aiocoap[oscore,linkheader]" lakers-python cbor2
           cargo build --examples --features group
@@ -163,7 +170,7 @@ jobs:
           PATH=/tmp/libcoap/build:$PATH python tests/interop/proxy.py
           PATH=/tmp/libcoap/build:$PATH python tests/interop/rd.py
       - name: The TypeScript and Python packages with aiocoap and libcoap
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.packages.outcome == 'success' }}
         run: |
           for language in typescript python; do
             export OURS=$language
@@ -175,7 +182,7 @@ jobs:
             PATH=/tmp/libcoap/build:$PATH python tests/interop/rd.py
           done
       - name: DTLS connection IDs with Mbed TLS
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.packages.outcome == 'success' }}
         run: |
           git clone -q --depth 1 --branch v3.6.8 https://github.com/Mbed-TLS/mbedtls.git /tmp/mbedtls
           git -C /tmp/mbedtls submodule update -q --init --depth 1
@@ -188,12 +195,12 @@ jobs:
           python tests/interop/cluster.py /tmp/cid_client balance
           python tests/interop/cluster.py /tmp/cid_client update
       - name: aiocoap over a network that loses 15% of the packets
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.packages.outcome == 'success' }}
         run: |
           python tests/interop/chaos.py
           scripts/netem.sh python
       - name: Website, with its card for link previews
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.packages.outcome == 'success' }}
         env:
           GITHUB_TOKEN: ${{ github.token }} # to read public test files of other projects
           SITE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
@@ -207,15 +214,15 @@ jobs:
           pip install playwright==1.60.0
           python demo/tests/page.py
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.packages.outcome == 'success' }}
         with:
           name: website
           path: demo/dist
           retention-days: 5
       - uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4 # v2.0.2
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.packages.outcome == 'success' }}
       - name: Cloud deployments, with mock cloud APIs
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.packages.outcome == 'success' }}
         run: |
           (cd deploy/function && npm ci && npm run build && node test.mjs)
           tofu fmt -check -recursive deploy
@@ -269,6 +276,7 @@ jobs:
   certificates:
     name: DTLS 1.2 and 1.3 with certificates, OpenSSL and libcoap
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
@@ -295,6 +303,7 @@ jobs:
   etsi:
     name: ETSI plugtest list, with the Californium checker
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
@@ -306,13 +315,18 @@ jobs:
           java-version: 21
       - run: cargo build --example plugtest_server
       - run: |
-          curl -sSfLo /tmp/checker.jar https://repo1.maven.org/maven2/org/eclipse/californium/cf-plugtest-checker/3.14.0/cf-plugtest-checker-3.14.0.jar
+          jar=org/eclipse/californium/cf-plugtest-checker/3.14.0/cf-plugtest-checker-3.14.0.jar
+          # Maven Central sometimes refuses the machines of GitHub. The checksum makes a mirror safe.
+          for from in https://repo1.maven.org/maven2 https://maven-central.storage-download.googleapis.com/maven2; do
+            curl -sSfL --retry 4 --retry-all-errors --retry-max-time 60 -o /tmp/checker.jar "$from/$jar" && break
+          done
           echo "7997224f70951ad487db61e11ad65ccf201831e528cab70cac5270c329a4123d  /tmp/checker.jar" | sha256sum -c
           python3 tests/interop/etsi.py /tmp/checker.jar
 
   coverage:
     name: each parser branch has a test
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
@@ -325,6 +339,7 @@ jobs:
   fuzz:
     name: fuzzing, with libcoap as the reference
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
@@ -354,6 +369,7 @@ jobs:
   processors:
     name: big-endian and 32-bit processors, emulated
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     strategy:
       matrix:
         target: [s390x-unknown-linux-gnu, i686-unknown-linux-gnu]
@@ -374,6 +390,7 @@ jobs:
   proofs:
     name: proofs with Kani
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
@@ -386,6 +403,7 @@ jobs:
   image:
     name: container image
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: docker build -f gateway/Dockerfile -t coap-gateway .
@@ -399,3 +417,13 @@ jobs:
           curl -sSf --retry 10 --retry-all-errors --retry-delay 1 http://127.0.0.1:9090/readyz
           docker stop gateway
           test "$(docker inspect -f '{{.State.ExitCode}}' gateway)" = 0
+
+  # One result for all jobs, so that a branch rule needs only this name (CONTRIBUTING.md).
+  all:
+    name: all checks
+    if: always()
+    needs: [core, dependencies, minimum-rust, packages, stores, certificates, etsi, coverage, fuzz, libraries, processors, proofs, image]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: test "${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}" = false

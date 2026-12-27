@@ -802,6 +802,71 @@ fn a_busy_client_cannot_cause_a_second_run_for_others() {
     }
 }
 
+/// A GET that runs again changes nothing. So it must not take the place of a command.
+#[test]
+fn many_reads_cannot_cause_a_second_run_of_a_command() {
+    for verify_addresses in [false, true] {
+        let config = Config {
+            max_exchanges: 200,
+            verify_addresses,
+            ..Config::default()
+        };
+        let mut server = Endpoint::<u32>::new(config, 1);
+        let mut run = |peer, code, mid| {
+            let m = Message::new(Type::Confirmable, code, mid).payload(if code == Code::GET {
+                b""
+            } else {
+                b"x"
+            });
+            match server.receive(peer, &m.to_vec().unwrap(), 0) {
+                Event::Request(id, _) => server
+                    .complete(id, &Response::new(Code::CONTENT), 0)
+                    .is_some(),
+                _ => false,
+            }
+        };
+        assert!(run(1, Code::POST, 1));
+        // The same client, and many others.
+        for i in 0..5000 {
+            let code = if i % 2 == 0 { Code::GET } else { Code::FETCH };
+            assert!(run(1 + i % 50, code, 100 + i as u16));
+        }
+        assert!(!run(1, Code::POST, 1), "it ran again");
+    }
+}
+
+/// Also a client with many commands, or without a proof of its address, keeps them as long as there are reads.
+#[test]
+fn a_read_of_any_client_goes_before_a_command() {
+    for verify_addresses in [false, true] {
+        let config = Config {
+            max_exchanges: 200,
+            verify_addresses,
+            ..Config::default()
+        };
+        let mut server = Endpoint::<u32>::new(config, 1);
+        for peer in 2..200 {
+            server.trust(peer, 0);
+        }
+        let mut run = |peer, code, mid| {
+            let m = Message::new(Type::Confirmable, code, mid).to_vec();
+            match server.receive(peer, &m.unwrap(), 0) {
+                Event::Request(id, _) => server.complete(id, &Response::new(Code::CONTENT), 0),
+                _ => None,
+            }
+            .is_some()
+        };
+        for mid in 0..60 {
+            assert!(run(1, Code::POST, mid));
+        }
+        for peer in 2..200 {
+            assert!(run(peer, Code::GET, 1));
+        }
+        assert!(run(1, Code::POST, 60));
+        assert!(!run(1, Code::POST, 0), "it ran again, {verify_addresses}");
+    }
+}
+
 /// A FETCH can run again and a command cannot, so many large answers to FETCH must not take the
 /// place of the answer to a command.
 #[test]

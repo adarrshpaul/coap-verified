@@ -20,6 +20,9 @@ It takes about a minute. GitHub runs the long tests on your pull request.
 - Library code has no `unsafe`, `unwrap`, `expect` or `panic!`, because one packet must never stop a server. CI refuses them.
 - If you must silence a lint, use `#[expect(..., reason = "...")]`.
 - The core has no sockets, no clock and no dependencies without a feature. Rust 1.88 must build it.
+- CI repeats the tests of the library in an emulator that is hundreds of times slower. So a test with many random runs does
+  fewer there: `if cfg!(miri) { 3 } else { 300 }`.
+- Merge only after the job `all checks` is green. A branch rule for `main` that requires it makes GitHub refuse anything else.
 - A number in the documentation needs a command that reproduces it. If something isn't tested, write that.
 
 You may use AI tools. You're still responsible for each line, so read it, test it and be ready to explain it.

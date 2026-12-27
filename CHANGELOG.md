@@ -20,6 +20,7 @@
 - **`revoke` of a device without keys is an error.** It did nothing and said nothing, so a device whose keys you deleted
   first could go on while a server had them in memory. Revoke first, then delete the keys.
 - Gateway: one device or IP address gets a quarter of `COAP_MAX_IN_FLIGHT`. Before, one with slow requests could take all.
+- Gateway: an IPv6 network (/64) counts as one address for `COAP_RATE` and `COAP_MAX_IN_FLIGHT`.
 - `Endpoint`: if the store for large answers is full, the oldest one goes. Before, new clients got 4.08 after their command ran.
 - `RenewApp` and `TokenApp` with `serveUdp` or `serve_udp`: each observation that ended stayed in memory until the end of the
   program.
@@ -28,6 +29,18 @@
   feature `algorithms`. Now they are erased.
 
 ### Fixed
+- An error in `SecureApp` outside your handler, for example a store that does not answer, gave the client no answer, and each such
+  request kept its place for 4 minutes. With 64 of them, the device was locked out. Now it gets 5.00 at once, also over WebSocket.
+- `Endpoint` with a full table forgets GET and FETCH before commands. Before, 10,000 reads made a repeated POST run again.
+- An observation that the client cancelled before the first answer began after that answer. Over TCP it stayed until the end of
+  the connection. The same happened for a DTLS peer that was gone before the answer.
+- `notify` in TypeScript and Python with a slow handler: an observer could keep an old state, if the resource changed before
+  its first answer, or changed two times. Now the newest state arrives last.
+- `notify` in Python told one observer after the other, so an error of one, for example of its store, stopped it for all others.
+  Now all get it at the same time, and `notify` raises the first error at the end. In TypeScript, it also waits for all now.
+- `SecureApp`, `RenewApp` and `TokenApp`: `notify` raised "this request is over" if a client renewed or ended its observation
+  while the handler ran. In Python, the observers after it got nothing.
+- `SecureApp`, `RenewApp` and `TokenApp` over DTLS: an observation got no more notifications after the device got a new address.
 - `DtlsClient::new` took 2.4 ms, because each one tested the built-in cryptography. Now a program does this one time.
 - A payload that is not UTF-8 or not JSON gets 4.00 from `text()` and `json()` of the apps in Python and TypeScript. Python gave
   5.00 and accepted `NaN`, and TypeScript replaced the damaged bytes without a sign.

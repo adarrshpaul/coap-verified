@@ -624,3 +624,149 @@ test('a message to each observer does not search through all', async () => {
   for (const to of hosts[0].observers()) hosts[0].send(to, new CoapResponse('new'));
   assert.deepEqual([sent, looks], [50, 1]);
 });
+
+for (const kind of ['plain', 'renew', 'secure']) {
+  test(`slow handlers: the newest state arrives last, ${kind}`, async (t) => {
+    const use = closer(t);
+    const [state, waits, seen] = [{ value: 'old' }, [], []];
+    const inside = new CoapApp().get('/t', async () => {
+      const { value } = state;
+      await sleep(waits.shift() ?? 0);
+      return value;
+    }, { obs: true });
+    const keys = () => ({ name: 'c1', masterSecret: secret() });
+    const app = { plain: () => inside, renew: () => new RenewApp(inside, { keys }), secure: () => new SecureApp(inside, { keys, store: memoryStore() }) }[kind]();
+    let number = 0;
+    const numbers = kind === 'renew' ? 'renew' : { load: () => number, save: (n) => void (number = n) };
+    const options = kind === 'plain' ? {} : { keys: { masterSecret: secret(), clientId: bytes('c1'), numbers } };
+    const server = use(await serveUdp(app, { port: 0, verifyAddresses: false }));
+    const client = use(await connect(`coap://127.0.0.1:${server.port}`, options));
+    await client.get('/t');
+    const until = async (want) => {
+      for (let i = 0; i < 200 && seen.at(-1) !== want; i++) await sleep(20);
+      await sleep(100);
+      assert.equal(seen.at(-1), want, seen.join());
+    };
+    // A change while the first answer is on its way.
+    waits.push(200);
+    const values = client.observe('/t');
+    (async () => {
+      for await (const { response } of values) seen.push(Buffer.from(response.payload).toString());
+    })().catch(() => {});
+    await sleep(100);
+    state.value = 'new';
+    await server.notify('/t');
+    await until('new');
+    // Two changes, and the handler for the first one is slower.
+    waits.push(300);
+    state.value = '1';
+    const first = server.notify('/t');
+    await sleep(50);
+    state.value = '2';
+    await server.notify('/t');
+    await first;
+    await until('2');
+  });
+}
+
+test('an error of one observer does not stop the notifications of the others', async (t) => {
+  const use = closer(t);
+  let [state, slow, finished] = ['old', 0, 0];
+  const handler = async () => {
+    const value = state;
+    await sleep(slow);
+    finished++;
+    return value;
+  };
+  const app = new CoapApp().get('/t', handler, { obs: true });
+  const [store, broken] = [memoryStore(), new Set()];
+  let last;
+  const load = async (key) => {
+    if (broken.has(key)) throw new Error('no store');
+    last = key;
+    return store.load(key);
+  };
+  const keys = (kid) => ({ name: Buffer.from(kid).toString(), masterSecret: secret() });
+  const server = use(await serveUdp(new SecureApp(app, { keys, store: { ...store, load } }), { port: 0, verifyAddresses: false }));
+  const all = [];
+  for (let i = 0; i < 4; i++) {
+    let n = 0;
+    const numbers = { load: () => n, save: (v) => void (n = v) };
+    const client = use(await connect(`coap://127.0.0.1:${server.port}`, { keys: { masterSecret: secret(), clientId: bytes(`c${i}`), numbers } }));
+    const values = client.observe('/t');
+    await next(values, 'old');
+    if (i === 0) broken.add(last);
+    else all.push(values);
+  }
+  [state, slow, finished] = ['new', 100, 0];
+  await assert.rejects(server.notify('/t'), /no store/);
+  assert.ok(finished >= all.length, `notify ended after ${finished} of ${all.length}`);
+  for (const values of all) await next(values, 'new');
+});
+
+test('two observations of one encrypted device get a change at the same time', async (t) => {
+  const use = closer(t);
+  let [state, n] = ['old', 0];
+  const app = new CoapApp().get('/t', () => state, { obs: true });
+  const keys = () => ({ name: 'c1', masterSecret: secret() });
+  const server = use(await serveUdp(new SecureApp(app, { keys, store: memoryStore() }), { port: 0, verifyAddresses: false }));
+  const numbers = { load: () => n, save: (v) => void (n = v) };
+  const client = use(await connect(`coap://127.0.0.1:${server.port}`, { keys: { masterSecret: secret(), clientId: bytes('c1'), numbers } }));
+  const both = [client.observe('/t'), client.observe('/t')];
+  for (const values of both) await next(values, 'old');
+  for (const value of ['new', 'newer', 'newest']) {
+    state = value;
+    await server.notify('/t');
+    for (const values of both) await next(values, value);
+  }
+});
+
+test('an observation that is replaced while its handler runs sends nothing with the old keys', async () => {
+  const waits = [];
+  const inside = new CoapApp().get('/s', async () => (await waits.pop(), 's'), { obs: true });
+  class Fake extends SealedApp {
+    async open(request) {
+      let over = false;
+      const seal = (r) => {
+        assert.ok(!over, 'this request is over');
+        return r;
+      };
+      return { request, client: 'c1', seal, forget: () => (over = true) };
+    }
+  }
+  const app = new Fake(inside);
+  const raw = { method: 1, path: ['s'], query: [], options: [[6, new Uint8Array()]], payload: new Uint8Array(), token: bytes('t') };
+  const from = { address: 'a', port: 1 };
+  await app.dispatch(raw, undefined, true, undefined, from);
+  let go;
+  waits.push(new Promise((done) => (go = done)));
+  const late = app.changed({ raw, from }, ['s']);
+  await sleep(1);
+  assert.equal(waits.length, 0, 'the handler runs');
+  await app.dispatch({ ...raw }, undefined, true, undefined, from);
+  go();
+  assert.equal(await late, undefined);
+});
+
+test('a store that fails gives an answer, and the device can go on after that', async (t) => {
+  const use = closer(t);
+  t.mock.method(console, 'error', () => {});
+  const store = memoryStore();
+  let down = false;
+  const load = async (key) => {
+    if (down) throw new Error('no store');
+    return store.load(key);
+  };
+  const keys = () => ({ name: 'c1', masterSecret: secret() });
+  const app = new SecureApp(new CoapApp().get('/t', () => 'x'), { keys, store: { ...store, load } });
+  const server = use(await serveUdp(app, { port: 0, verifyAddresses: false }));
+  let n = 0;
+  const numbers = { load: () => n, save: (v) => void (n = v) };
+  const client = use(await connect(`coap://127.0.0.1:${server.port}`, { keys: { masterSecret: secret(), clientId: bytes('c1'), numbers } }));
+  await client.get('/t');
+  down = true;
+  // More than one device can have open at the same time.
+  for (let i = 0; i < 80; i++) await assert.rejects(client.get('/t'), /unprotected \(5\.00\)/);
+  down = false;
+  assert.equal((await client.get('/t')).text(), 'x');
+});

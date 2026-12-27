@@ -4,14 +4,13 @@ Needs aiocoap and `cargo build --example dns`.
 """
 
 import asyncio
-import socket
 import struct
 import subprocess
 
 import aiocoap
 from aiocoap import Code
 
-from programs import ours
+from programs import free_port, ours
 
 OURS = ours("dns")
 QUERY = bytes.fromhex("0000010000010000000000000765 78616d706c65036f7267 00001c0001")
@@ -50,9 +49,7 @@ async def main():
     loop = asyncio.get_running_loop()
     transport, dns = await loop.create_datagram_endpoint(Dns, local_addr=("127.0.0.1", 0))
     upstream = "%s:%d" % transport.get_extra_info("sockname")
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-        s.bind(("127.0.0.1", 0))
-        port = s.getsockname()[1]
+    port = free_port()
     mine = subprocess.Popen([*OURS, f"127.0.0.1:{port}", upstream], stdout=subprocess.PIPE)
     mine.stdout.readline()
     ctx = await aiocoap.Context.create_client_context()

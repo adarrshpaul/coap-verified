@@ -1,6 +1,7 @@
 # coap-verified
 
 [![CI](https://github.com/adarrshpaul/coap-verified/actions/workflows/ci.yml/badge.svg)](https://github.com/adarrshpaul/coap-verified/actions/workflows/ci.yml)
+[![Nightly search](https://github.com/adarrshpaul/coap-verified/actions/workflows/nightly.yml/badge.svg)](https://github.com/adarrshpaul/coap-verified/actions/workflows/nightly.yml)
 [![Mutation testing](https://github.com/adarrshpaul/coap-verified/actions/workflows/mutation.yml/badge.svg)](https://github.com/adarrshpaul/coap-verified/actions/workflows/mutation.yml)
 
 CoAP is the small UDP cousin of HTTP that sensors, locks and meters speak. This is a Rust implementation with packages
@@ -49,6 +50,7 @@ export const handler = app.lambda;
 ```
 
 ```python
+import os
 from coap_verified import App
 
 app = App(token=os.environ["COAP_TOKEN"])
@@ -68,13 +70,13 @@ our servers. Everything runs on GitHub, where you can read the logs.
 
 It is **not** formally verified as a whole. The proofs cover parsing of short messages, number encoding and the OSCORE
 replay window; [the evidence page](docs/EVIDENCE.md#what-the-proofs-cover) says exactly which inputs. No independent
-expert has reviewed the code, and we know of nobody who uses it in production. Of the clouds, only Cloudflare Workers has
-seen a [real run](docs/CLOUD.md#results), without direct UDP.
+expert has reviewed the code, and we know of nobody who uses it in production. Only AWS and Cloudflare Workers have seen a
+[real run](docs/CLOUD.md#results), both short, and Workers without direct UDP. Azure and Google Cloud have not.
 For Rust and Python, build from source: they aren't on crates.io or PyPI yet. `npm install coap-verified` gives you
 version 0.2, which has no DTLS.
 
-**We found and repaired many faults in our own code this way.** [All 36 entries](docs/EVIDENCE.md#what-the-judges-found)
-say what was wrong and what found it. Some were serious: a recorded "unlock" worked again after a power loss, and a flood
+**We found and repaired many faults in our own code this way.** [The list](docs/EVIDENCE.md#what-the-judges-found)
+says what was wrong and what found it. Some were serious: a recorded "unlock" worked again after a power loss, and a flood
 of messages could make a command run twice.
 
 ### Kinds of faults we test for
@@ -143,7 +145,7 @@ in a real account, [please send the result](docs/CLOUD.md), good or bad.
 | Cloudflare Workers, UDP (beta) | `{ connect: serveUdpFlow(app, { insecure: true }) }` | not available | aiocoap, local `workerd` runtime |
 | Workers, CoAP over WebSockets ([RFC 8323](https://www.rfc-editor.org/rfc/rfc8323)) | `{ fetch: app.fetch }` | not available | aiocoap, local `workerd` runtime |
 | AWS Lambda | `app.lambda` | `app.lambda_handler` | unit tests with sample events |
-| Azure Functions | `app.azure` | `app.azure_function` | unit tests (TypeScript only) |
+| Azure Functions | `app.azure` | `app.azure_function` | unit tests |
 | Google Cloud Run functions | `app.node` | `app.cloud_function` | unit tests with sample requests |
 
 The table says how CI checks each one. In a real cloud account, only Lambda and Workers have run, Workers behind
@@ -176,7 +178,8 @@ const server = await serveUdp(app);
 await server.notify('/door');
 ```
 
-In Python: `@app.get("/door", obs=True)`, `server = await app.serve_udp()` and `await server.notify("/door")`.
+In Python: `@app.get("/door", obs=True)`, `server = await app.serve_udp()` and `await server.notify("/door")`. If one observer has an error, the others still
+get the change, and then `notify` raises it.
 
 A device that sleeps behind a router can keep a WebSocket to a Worker open. The Worker pushes a change
 when you call `notify`, encrypted with OSCORE: [`worker-devices.mjs`](examples/typescript/worker-devices.mjs).

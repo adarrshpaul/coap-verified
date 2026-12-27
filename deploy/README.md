@@ -6,7 +6,7 @@ device ──DTLS/UDP──▶ coap-gateway ──HTTPS──▶ your function
                      Azure or any server      or Cloudflare
 ```
 
-> **Only the AWS module has run in a real cloud account**, for one short test ([results](../docs/CLOUD.md#results)). The
+> **Only the AWS module has run in a real cloud account**, for two short tests ([results](../docs/CLOUD.md#results)). The
 > other tests use mock cloud APIs. Try the modules in a test account first, and read the plan before you apply it. They
 > create resources that cost money.
 
@@ -114,7 +114,7 @@ extra_routes = [
   gateways, and `coap_forwarded_total` counts these packets.
 - **Network address translation:** if a router gives a sleeping device a new port, the session continues if the device uses
   DTLS Connection IDs, also with several gateways. `coap_address_changes_total` counts the
-  sessions that moved. All devices behind one address share `COAP_RATE`.
+  sessions that moved. All devices behind one address, or in one IPv6 network (/64), share `COAP_RATE`.
 - **Many devices:** the secret stores of AWS and Google Cloud have a limit of 64 KiB, about 1,000 devices with keys. For more, run
   the gateway with X.509 certificates (`COAP_TLS_*`). The modules do not set that up. To refuse a certificate
   before it ends, put its name into the file `COAP_REVOKED_FILE`. The gateway reads it each 2 seconds and closes the session.

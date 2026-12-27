@@ -5,20 +5,17 @@ Needs OURS=typescript or OURS=python, see programs.py, and coap-client (libcoap 
 
 import pathlib
 import shutil
-import socket
 import subprocess
 import tempfile
 
-from programs import ours, wait_for
+from programs import free_port, ours, wait_for
 
 SECRET = "0102030405060708090a0b0c0d0e0f10"
 tool = next(filter(None, (shutil.which(f"coap-client{end}") for end in ("-openssl", "-gnutls", ""))), None)
 assert tool, "coap-client is missing"
 tmp = pathlib.Path(tempfile.mkdtemp())
 (tmp / "conf").write_text(f'master_secret,hex,"{SECRET}"\nsender_id,ascii,"c"\nrecipient_id,hex,"53"\n')
-with socket.socket(type=socket.SOCK_DGRAM) as s:
-    s.bind(("127.0.0.1", 0))
-    port = s.getsockname()[1]
+port = free_port()
 server = subprocess.Popen([*ours("secure"), f"127.0.0.1:{port}"], stdout=subprocess.DEVNULL)
 try:
     wait_for(port, server)

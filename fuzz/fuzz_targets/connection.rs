@@ -74,6 +74,10 @@ fuzz_target!(|data: &[u8]| {
                 if let Some(t) = tickets.pop() {
                     c.respond(t, &r);
                 }
+                // A client has one observation for each token.
+                let mut tokens: Vec<_> = c.observers().map(|(_, r)| r.context.token()).collect();
+                tokens.sort_unstable();
+                assert!(tokens.windows(2).all(|t| t[0] != t[1]));
                 let all: Vec<_> = c.observers().map(|(t, _)| t).collect();
                 assert!(all.len() <= 2);
                 for t in all {
@@ -96,7 +100,7 @@ fuzz_target!(|data: &[u8]| {
                 let (block1, block2) = ([b1], [b2]);
                 let mut options = Vec::new();
                 for (bit, number, value) in [
-                    (1, N::OBSERVE, &b""[..]),
+                    (1, N::OBSERVE, &b"\x01"[..usize::from(flags >> 3 & 1)]),
                     (2, N::BLOCK2, &block2[..]),
                     (4, N::BLOCK1, &block1[..]),
                 ] {

@@ -7,23 +7,20 @@ import secrets
 import socket
 import subprocess
 import sys
+import tempfile
 import time
+
+from programs import free_port
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 TS, PY = ROOT / "examples/typescript", ROOT / "examples/python"
 TOKEN = {"COAP_TOKEN": "interop"}
 
 
-def free_port(kind):
-    with socket.socket(socket.AF_INET, kind) as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
-
-
-UDP = {n: free_port(socket.SOCK_DGRAM) for n in ("rust", "fixed", "python", "node", "gw_py", "gw_node", "gw_cf", "gw_dev", "cf_udp", "cf_tight", "cf_dev")}
-TCP = {n: free_port(socket.SOCK_STREAM) for n in ("python", "node", "cf", "ws", "cf_udp", "cf_tight", "cf_dev", "queue")}
+UDP = {n: free_port() for n in ("rust", "fixed", "python", "node", "gw_py", "gw_node", "gw_cf", "gw_dev", "cf_udp", "cf_tight", "cf_dev")}
+TCP = {n: free_port() for n in ("python", "node", "cf", "ws", "cf_udp", "cf_tight", "cf_dev", "queue")}
 IDLE = 2
-# New keys for each run: the local Durable Objects keep their data on the disk.
+STATE = tempfile.TemporaryDirectory()
 DEVICES = json.dumps({name: secrets.token_hex(16) for name in ("door1", "lamp1", "door2", "lamp2", "push")})
 
 
@@ -39,7 +36,8 @@ def gateway(udp, tcp):
 
 def wrangler(tcp, *args):
     port = str(TCP[tcp])
-    cmd = ["npx", "--yes", "wrangler@4", "dev", "--ip", "127.0.0.1", "--port", port, "--inspector-port", "0"]
+    # In one folder, two of them can start at the same time and find the database locked.
+    cmd = ["npx", "--yes", "wrangler@4", "dev", "--ip", "127.0.0.1", "--port", port, "--inspector-port", "0", "--persist-to", f"{STATE.name}/{tcp}"]
     return [*cmd, *args], TS, {"WRANGLER_SEND_METRICS": "false", "CI": "1"}
 
 

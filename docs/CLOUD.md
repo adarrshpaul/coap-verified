@@ -68,7 +68,7 @@ removed. "Real programs" means that the finished programs ran, on one computer.
 | A device is removed while it is connected | Built: `COAP_REVOKED_FILE`, read each 2 seconds. OSCORE: at once | Real programs: `secure.py`. Simulated |
 | Large answers to a stolen address | Built with Echo: small answers until the new address is proven | `cid.py`. RFC 9853 does the same inside DTLS, and OpenSSL does not have it |
 | The answer leaves from the wrong address of the server | Built | `gateway/src/net.rs`, with four addresses on Linux in CI |
-| Proxies without state (RFC 8974) | **Not built.** We have no forwarding proxy | Long tokens themselves work |
+| Proxies without state (RFC 8974) | **Not built.** Our forwarding proxy (`proxy`) keeps its open requests in memory | Long tokens and `stateless` work: `extended_tokens`, `src/stateless.rs` |
 
 ### Cloudflare Workers
 

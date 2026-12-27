@@ -777,3 +777,177 @@ async def test_a_message_to_each_observer_does_not_search_through_all(use):
     for to in inner.observers():
         inner.send(to, (69, [], b"new"))
     assert (server.sent, server.looks) == (50, 1)
+
+
+@pytest.mark.parametrize("kind", ["plain", "renew", "secure"])
+def test_with_slow_handlers_the_newest_state_arrives_last(kind):
+    @scenario
+    async def run(use):
+        state, waits, seen = ["old"], [], []
+        app = App()
+
+        @app.get("/t", obs=True)
+        async def t(_):
+            value = state[0]
+            await asyncio.sleep(waits.pop(0) if waits else 0)
+            return value
+
+        keys = lambda *_: DeviceKeys("c1", SECRET)  # noqa: E731
+        served = {
+            "plain": lambda: app,
+            "renew": lambda: RenewApp(app, keys=keys),
+            "secure": lambda: SecureApp(app, keys=keys, store=MemoryStore()),
+        }[kind]()
+        numbers = {"plain": None, "renew": "renew", "secure": Numbers()}[kind]
+        server = use(await served.serve_udp(port=0, verify_addresses=False))
+        mine = ClientKeys(SECRET, b"c1", numbers) if numbers else None
+        client = use(await connect(f"coap://127.0.0.1:{server.port}", keys=mine))
+        await client.get("/t")
+
+        async def look():
+            async for n in client.observe("/t"):
+                seen.append(n.response.text())
+
+        async def last(want):
+            for _ in range(200):
+                if seen and seen[-1] == want:
+                    break
+                await asyncio.sleep(0.02)
+            await asyncio.sleep(0.1)
+            assert seen[-1] == want, seen
+
+        # A change while the first answer is on its way.
+        waits.append(0.2)
+        task = asyncio.ensure_future(look())
+        await asyncio.sleep(0.1)
+        state[0] = "new"
+        await server.notify("/t")
+        await last("new")
+        # Two changes, and the handler for the first one is slower.
+        waits.append(0.3)
+        state[0] = "1"
+        first = asyncio.ensure_future(server.notify("/t"))
+        await asyncio.sleep(0.05)
+        state[0] = "2"
+        await server.notify("/t")
+        await first
+        await last("2")
+        task.cancel()
+
+    run()
+
+
+@scenario
+async def test_one_observer_does_not_stop_or_delay_the_others(use):
+    state, slow, broken = ["old"], [0.0], set()
+
+    class Store(MemoryStore):
+        def load(self, key):
+            if key in broken:
+                raise RuntimeError("no store")
+            return super().load(key)
+
+    app, store = App(), Store()
+
+    @app.get("/t", obs=True)
+    async def t(_):
+        value = state[0]
+        await asyncio.sleep(slow[0])
+        return value
+
+    served = SecureApp(app, keys=lambda kid, _=None: DeviceKeys(kid.decode(), SECRET), store=store)
+    server = use(await served.serve_udp(port=0, verify_addresses=False))
+    all_ = []
+    for i in range(8):
+        keys = ClientKeys(SECRET, b"c%d" % i, Numbers())
+        client = use(await connect(f"coap://127.0.0.1:{server.port}", keys=keys))
+        values = client.observe("/t")
+        await until(values, "old")
+        if i == 0:
+            broken.update(store._rows)
+        all_.append(values)
+    state[0], slow[0] = "new", 0.3
+    begin = time.monotonic()
+    with pytest.raises(RuntimeError, match="no store"):
+        await server.notify("/t")
+    assert time.monotonic() - begin < 1.5
+    for values in all_[1:]:
+        await until(values, "new")
+
+
+@scenario
+async def test_two_observations_of_one_encrypted_device_get_a_change_at_the_same_time(use):
+    state = ["old"]
+    app = App()
+    app.get("/t", obs=True)(lambda _: state[0])
+    served = SecureApp(app, keys=lambda *_: DeviceKeys("c1", SECRET), store=MemoryStore())
+    server = use(await served.serve_udp(port=0, verify_addresses=False))
+    client = use(await connect(f"coap://127.0.0.1:{server.port}", keys=ClientKeys(SECRET, b"c1", Numbers())))
+    both = [client.observe("/t"), client.observe("/t")]
+    for values in both:
+        await until(values, "old")
+    for value in ["new", "newer", "newest"]:
+        state[0] = value
+        await server.notify("/t")
+        for values in both:
+            await until(values, value)
+
+
+@scenario
+async def test_an_observation_that_is_replaced_while_its_handler_runs_sends_nothing_with_the_old_keys(use):
+    from coap_verified import _sealed
+    from coap_verified._app import Observed, Sender
+
+    class Fake(_sealed.SealedApp):
+        async def _open(self, raw):
+            over = []
+
+            def seal(r):
+                assert not over, "this request is over"
+                return r
+
+            return _sealed.Opened(raw, "c1", seal, lambda: over.append(1)), None
+
+    inside, waits = App(), []
+
+    @inside.get("/s", obs=True)
+    async def s(_):
+        if waits:
+            await waits.pop().wait()
+        return "s"
+
+    app = Fake(inside)
+    raw, sender = (1, ["s"], [], [(6, b"")], b""), Sender("a", 1, b"t")
+    await app._dispatch(raw, None, True, None, sender)
+    go = asyncio.Event()
+    waits.append(go)
+    late = asyncio.create_task(app._changed(Observed(raw, sender, None), ["s"]))
+    await asyncio.sleep(0.01)
+    await app._dispatch(raw, None, True, None, sender)
+    go.set()
+    assert await late is None
+
+
+@scenario
+async def test_a_store_that_fails_gives_an_answer_and_the_device_can_go_on_after_that(use):
+    down = []
+
+    class Store(MemoryStore):
+        def load(self, key):
+            if down:
+                raise RuntimeError("no store")
+            return super().load(key)
+
+    app = App()
+    app.get("/t")(lambda _: "x")
+    served = SecureApp(app, keys=lambda *_: DeviceKeys("c1", SECRET), store=Store())
+    server = use(await served.serve_udp(port=0, verify_addresses=False))
+    client = use(await connect(f"coap://127.0.0.1:{server.port}", keys=ClientKeys(SECRET, b"c1", Numbers())))
+    await client.get("/t")
+    down.append(1)
+    # More than one device can have open at the same time.
+    for _ in range(80):
+        with pytest.raises(RequestError, match=r"unprotected.*5\.00"):
+            await client.get("/t")
+    down.clear()
+    assert (await client.get("/t")).text() == "x"

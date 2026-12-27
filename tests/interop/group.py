@@ -10,7 +10,6 @@ Needs `aiocoap[oscore]` and `cargo build --example group --features group`.
 import asyncio
 import os
 import pathlib
-import socket
 import subprocess
 import time
 
@@ -22,6 +21,8 @@ from cryptography.hazmat.primitives.asymmetric import ec
 import cbor2
 
 from udp_only import udp_server
+
+from programs import free_port
 
 PROGRAM = pathlib.Path(__file__).resolve().parents[2] / "target/debug/examples/group"
 checks = 0
@@ -54,12 +55,6 @@ def group(n, key=None):
         b"group 1", bytes([7]) * 16, bytes([9]) * 8, bytes([n]), key or member(n)[0], member(key and 3 or n)[1],
         {bytes([i]): member(i)[1] for i in (1, 2, 3) if i != n}, b"the group manager",
     )
-
-
-def free_port():
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
 
 
 async def ask(uri, context, code, payload=b""):

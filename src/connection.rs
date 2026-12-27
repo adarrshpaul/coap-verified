@@ -391,6 +391,11 @@ impl Connection {
         };
         // A new request with the token of an observation ends or replaces the observation.
         self.observers.retain(|_, r| r.context.token() != p.token);
+        for w in self.waiting.values_mut() {
+            if w.context.token() == p.token {
+                w.observe = None;
+            }
+        }
         let ((), method, options) = transfer_key(&(), request.method, &request.options);
         let key = ((), method, options);
         if let Err(response) = self.upload(&mut request, bert, &key) {

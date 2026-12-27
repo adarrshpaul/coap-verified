@@ -32,8 +32,9 @@ fn audit(p: &Proxy<u8, u8>) {
 /// Clients ask, observe, change and go away. Servers answer in any order, or not at all.
 #[test]
 fn the_tables_agree_after_each_step() {
+    let (seeds, steps): (u64, u32) = if cfg!(miri) { (3, 60) } else { (300, 200) };
     let mut observations = 0;
-    for seed in 1..=300_u64 {
+    for seed in 1..=seeds {
         let mut random = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
         let mut next = |n: u64| {
             random ^= random << 13;
@@ -52,7 +53,7 @@ fn the_tables_agree_after_each_step() {
         let mut p = Proxy::<u8, u8>::new(settings, 1);
         let (mut now, mut mid, mut version) = (0, 0_u16, 0_u32);
         let mut asked: Vec<(u8, Message)> = Vec::new();
-        for _ in 0..200 {
+        for _ in 0..steps {
             mid += 1;
             let who = next(3) as u8;
             match next(8) {
@@ -134,7 +135,7 @@ fn the_tables_agree_after_each_step() {
         assert!(p.endpoint.is_empty());
     }
     assert!(
-        observations > 10_000,
+        cfg!(miri) || observations > 10_000,
         "{observations}: the test is too easy"
     );
 }

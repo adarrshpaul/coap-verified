@@ -116,10 +116,12 @@ export abstract class SealedApp extends CoapApp {
   }
 
   override async changed(to: Observed, path: string[]): Promise<CoapResponse | undefined> {
-    const watch = this.#watches.get(keyOf(to.from, to.raw));
+    const key = keyOf(to.from, to.raw);
+    const watch = this.#watches.get(key);
     if (!watch) return undefined;
     const r = await this.#app.changed(observed(watch), path);
-    return r && this.#seal(watch, r);
+    // The client can have ended it in the meantime. Then its keys are gone.
+    return r && this.#watches.get(key) === watch ? this.#seal(watch, r) : undefined;
   }
 
   /** Sends the state again to each observer. The end of its keys ends the observation. */
@@ -128,7 +130,7 @@ export abstract class SealedApp extends CoapApp {
       for (const [to, watch] of this.#open(host)) {
         const { raw, identity, from } = observed(watch);
         const r = await this.#app.dispatch(raw, identity, true, undefined, from);
-        host.send(to, this.#seal(watch, r));
+        if (this.#watches.get(keyOf(to.from, to.raw)) === watch) host.send(to, this.#seal(watch, r));
       }
     }
   }
@@ -164,4 +166,4 @@ export abstract class SealedApp extends CoapApp {
 }
 
 const observed = (w: Watch): Observed => ({ raw: w.opened.request, from: w.from, identity: w.opened.client });
-const keyOf = (from: Sender, raw: RawRequest) => `${from.port} ${from.address} ${hex(raw.token ?? new Uint8Array())}`;
+const keyOf = (from: Sender, raw: RawRequest) => `${from.session ?? `${from.port} ${from.address}`} ${hex(raw.token ?? new Uint8Array())}`;

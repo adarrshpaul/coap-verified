@@ -25,6 +25,8 @@ export interface Sender {
   /** With the zone, if it is link-local: `fe80::1%en0`. */
   address: string;
   port: number;
+  /** With DTLS: a name for the session, which stays the same if the device gets a new address. */
+  session?: string;
 }
 
 /** An open observation. */
@@ -394,7 +396,12 @@ export class CoapApp {
     if (decision.kind === 'reply') return decision.bytes;
     if (decision.kind === 'close') return 'close';
     if (decision.kind === 'ignore') return undefined;
-    const r = await this.dispatch(decision, identity);
+    const r = await this.dispatch(decision, identity).catch((error) => {
+      // HTTP has its own answer for this. The client of a WebSocket would wait.
+      if (mode !== WEBSOCKET) throw error;
+      console.error('CoAP request failed', error);
+      return new CoapResponse(null, { code: '5.00' });
+    });
     const id = Math.floor(Math.random() * 65536);
     const reply = core.respond(message, mode, this.recognize, parseCode(r.code), r.options, r.payload, id);
     // Empty: the client asked for no response (RFC 7967).

@@ -1,11 +1,12 @@
 import * as core from '#wasm';
-import type { CoapApp, CoapResponse, Observed, RawRequest, Sender } from './app.js';
+import { CoapResponse, type CoapApp, type Observed, type RawRequest, type Sender } from './app.js';
 import { parseCode } from './message.js';
 
 interface Datagram {
   peer: string;
   bytes: Uint8Array;
 }
+const OBSERVE = 6;
 type Numbered = RawRequest & { id: number; peer: string };
 
 /** The sender of a datagram, from the text that the server uses for it. */
@@ -23,6 +24,10 @@ export class Engine {
   readonly #leave: () => void;
   #closed = false;
   readonly #running = new Set<Promise<void>>();
+  /** The paths that changed while a request to observe has no answer yet. */
+  readonly #starting = new Set<string[][]>();
+  /** For each `notify` that runs: the observers that already have a newer state. */
+  readonly #notifying = new Set<Set<number>>();
   /** Requests so far, without repetitions. */
   requests = 0;
 
@@ -100,13 +105,32 @@ export class Engine {
   async notify(path: string): Promise<void> {
     if (this.#closed) return;
     const wanted = path.split('/').filter(Boolean);
-    await Promise.all(
-      this.#observers().map(async (to) => {
-        const r = await this.#app.changed(to, wanted);
-        if (r && !this.#closed) this.#notify((to.raw as Numbered).id, r);
-      }),
-    );
-    this.#schedule();
+    for (const missed of this.#starting) missed.push(wanted);
+    await this.#tell(this.#observers(), wanted);
+  }
+
+  /** A handler can be slow. So an older `notify` must not send its state after a newer one. */
+  async #tell(observers: Observed[], path: string[]): Promise<void> {
+    const older = [...this.#notifying];
+    const done = new Set<number>();
+    this.#notifying.add(done);
+    try {
+      const all = await Promise.allSettled(
+        observers.map(async (to) => {
+          const r = await this.#app.changed(to, path);
+          const { id } = to.raw as Numbered;
+          if (!r || this.#closed || done.has(id)) return;
+          for (const ids of older) ids.add(id);
+          this.#notify(id, r);
+          this.#schedule();
+        }),
+      );
+      // An error of one observer, for example of its store, must not stop the others.
+      const failed = all.find((r) => r.status === 'rejected');
+      if (failed) throw failed.reason;
+    } finally {
+      this.#notifying.delete(done);
+    }
   }
 
   /** Waits for the handlers that run now. */
@@ -124,10 +148,26 @@ export class Engine {
   }
 
   async #run(raw: Numbered, from?: Sender): Promise<void> {
-    const r = await this.#app.dispatch(raw, this.#identity(raw.peer), true, undefined, from);
+    const missed: string[][] = [];
+    if (raw.options.some(([n]) => n === OBSERVE)) this.#starting.add(missed);
+    let r: CoapResponse;
+    try {
+      r = await this.#app.dispatch(raw, this.#identity(raw.peer), true, undefined, from);
+    } catch (error) {
+      // For example a store that does not answer. A request without an answer keeps its place for 4 minutes.
+      console.error('CoAP request failed', error);
+      r = new CoapResponse(null, { code: '5.00' });
+    } finally {
+      this.#starting.delete(missed);
+    }
     if (this.#closed) return;
     this.#sendOne(this.#endpoint.complete(raw.id, parseCode(r.code), r.options, r.payload, now()));
     this.#schedule();
+    if (missed.length === 0) return;
+    // The answer can have the state before the change.
+    const token = String(raw.token);
+    const started = this.#observers().filter((to) => (to.raw as Numbered).peer === raw.peer && String(to.raw.token) === token);
+    await Promise.all(missed.map((path) => this.#tell(started, path)));
   }
 
   #sendOne(sent: Datagram | undefined): void {

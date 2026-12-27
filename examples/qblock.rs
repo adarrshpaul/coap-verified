@@ -108,9 +108,9 @@ fn main() -> std::io::Result<()> {
         .option(N::URI_PATH, b"core")
         .option(N::Q_BLOCK2, &[0x0e]);
     let bytes = probe.to_vec().expect("a valid message");
-    let answer = (0..4).find_map(|_| {
+    let answer = (0..8).find_map(|_| {
         socket.send(&bytes).ok()?;
-        let len = wait(&socket, &mut buf, 0, Some(2000))?;
+        let len = wait(&socket, &mut buf, 0, Some(1000))?;
         Message::parse(&buf[..len]).ok()
     });
     match answer.map(|m| m.code) {

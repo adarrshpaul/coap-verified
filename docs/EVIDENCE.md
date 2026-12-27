@@ -13,7 +13,7 @@ still open.
 | Kani, a model checker | Can any input break a rule? | 7 proofs hold | `cargo kani --features oscore` |
 | aiocoap clients | Is the server correct if the network loses 15% of the packets? | No wrong answer and no request that ran two times. In the last two runs of 180 exchanges, 359 were correct and 1 ended with a timeout | `python tests/interop/chaos.py` |
 | Eclipse Californium, the Java reference | Does our server pass the ETSI plugtests? | 46 of 46 | `python tests/interop/etsi.py` |
-| lakers, Mbed TLS, OpenSSL, aiocoap and libcoap | Do other implementations work with ours? | 12 server setups; DTLS of the gateway 23 checks, its Connection IDs 18; DTLS of the library 12 with shared keys and 20 with certificates in each language (22 in Rust); TCP 16, TLS 14, OSCORE with seven algorithms and `Proxy-Uri` 27, EDHOC 13, Q-Block 12, groups 11 | [`tests/interop`](../tests/interop) |
+| lakers, Mbed TLS, OpenSSL, aiocoap and libcoap | Do other implementations work with ours? | 14 setups of server and gateway; DTLS of the gateway 26 checks, its Connection IDs 18; DTLS of the library 12 with shared keys and 20 with certificates in each language (22 in Rust); TCP 16, TLS 14, OSCORE with seven algorithms and `Proxy-Uri` 27, EDHOC 13, Q-Block 12, groups 11 | [`tests/interop`](../tests/interop) |
 | The heap itself | Can an attacker fill the memory? | At most 25 MiB in 8 attacks, each in 2 modes | `cargo test --release --test memory_limits -- --nocapture` |
 | Mutation testing | If someone breaks the code, do the tests see it? | First run on the server, client and parser: 999 of 1,401 changes caught, 92 missed, 13 did not end, 297 did not compile. We then added tests. Run on all modules, commit `12258ae`, 11 of 12 parts (one stopped): 1,407 changes that compile, 1,192 noticed (85%, with 20 tests that did not end), 215 missed, most in Q-Block, the server limits, EDHOC and groups. The programs in `tests/interop` do not count in this run. For example, only the test with aiocoap protects the signature of a group message. Then we added tests and tried the missed changes again. Our script cannot repeat 29 of them. Of the other 186, the tests noticed 156 and missed 30. We read those 30: about half cannot change what the code does | [`mutation.yml`](../.github/workflows/mutation.yml) |
 | A second, simple server | Does our server do the same as a slow server of about 200 lines that only follows the rules? | 100,000 random conversations with 4.4 million requests: no difference. A run of 400,000 before the last repairs: no difference | `MODEL_RUNS=100000 cargo test --release --test model` |
@@ -100,6 +100,22 @@ except where the table says something else. The faults in the cluster and the st
 The big-endian test also found a difference in `coap-lite` 0.13.3, which we use only for comparison: it reads large
 option numbers in the wrong byte order there. We skip that comparison on such processors.
 
+## Fifth round: two things at the same time
+
+Every test passed again. The tests before this round did one thing after the other, with fast handlers and stores that work.
+And our simple server had the same mistake as the real one, so the comparison of both saw nothing. Other faults that we
+repaired since the fourth round are in the [changelog](../CHANGELOG.md).
+
+| Fault | Found by |
+|---|---|
+| An observation that the client cancelled before the first answer began after that answer. Over TCP it stayed until the end of the connection. | reading, then the random recount of all tables and the fuzzer |
+| `notify` in TypeScript and Python with a slow handler: an observer could keep an old state. | test with slow handlers |
+| `notify` in Python: an error of one observer, for example of its store, stopped the notification of all others. | test with a store that fails |
+| With encryption (OSCORE) inside DTLS, an observation got no more notifications after the device got a new address. | test that joins both |
+| **If the store of `SecureApp` failed for a moment, the server gave no answer, and each request kept its place for 4 minutes.** A busy device got nothing in that time, also after the store worked again. | test with a store that fails |
+| Many GETs made the server forget a command, which then ran again if it was repeated. Our comparison of servers showed this, and we had only written it down. | reading our own list of open faults |
+| The gateway counted each IPv6 address, so one client with a /64 network had no real limit. We knew this one, it was in SECURITY.md. | reading |
+
 ## What the proofs cover
 
 Kani checks all possible inputs of a limited size, not examples ([`src/proofs.rs`](../src/proofs.rs)):
@@ -130,7 +146,7 @@ The fuzzer permits only these, and each one is a line in
 ## Still open
 
 - **No independent person has reviewed the code**, and no expert has reviewed OSCORE, Group OSCORE, EDHOC and DTLS.
-- Nobody uses it in production that we know of. In a real cloud account, only AWS (one short test) and the Cloudflare Worker (without direct UDP) have run ([results](CLOUD.md#results)). [CLOUD.md](CLOUD.md) lists what is missing for each cloud.
+- Nobody uses it in production that we know of. In a real cloud account, only AWS (two short tests) and the Cloudflare Worker (without direct UDP) have run ([results](CLOUD.md#results)). [CLOUD.md](CLOUD.md) lists what is missing for each cloud.
 - No test with real radio hardware (Thread, 6LoWPAN).
 - [CHECKLIST.md](CHECKLIST.md) lists 22 properties, and what is missing in each.
 - [SECURITY.md](SECURITY.md) lists the attacks that still work, in each area under "Open".

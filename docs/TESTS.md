@@ -11,7 +11,7 @@
 
 `scripts/check.sh clean` deletes the build output.
 
-- **Fuzzing:** libcoap and our parser read the same random bytes. Sixteen targets, each with and without debug checks. One of
+- **Fuzzing:** libcoap and our parser read the same random bytes. 17 fuzz targets, each with and without debug checks. One of
   them gets behind the encryption, where random bytes never come.
 - **After a crash:** `scripts/fuzz.sh` runs the input again alone, makes it smaller, and lists the failures by place.
   `scripts/fuzz_coverage.sh` shows what no input reaches, each night in the summary of the run.
@@ -28,7 +28,7 @@
 | Random and damaged messages, compared field by field with the `coap-lite` parser | [`codec_properties`](../tests/codec_properties.rs) |
 | Server side of 28 scenarios from the ETSI CoAP#4 list, our own reading | [`etsi_scenarios`](../tests/etsi_scenarios.rs) |
 | Simulated networks with 25% loss, duplicates and reordering: a request never runs two times | [`network_scenarios`](../tests/network_scenarios.rs) |
-| 29 attacks with well-formed messages | [`attacks`](../tests/attacks.rs) |
+| 33 attacks with well-formed messages | [`attacks`](../tests/attacks.rs) |
 | Our parser and libcoap with the same random bytes; random sequences for the server and the client | [`fuzz`](../fuzz) |
 | Proofs for all inputs of a limited size | [`proofs.rs`](../src/proofs.rs) |
 | The heap during 8 attacks | [`memory_limits`](../tests/memory_limits.rs) |
@@ -42,7 +42,7 @@
 | CoAP over TCP: streams cut at any byte, bodies up to 40 kB in both directions, peers that never read | [`connection`](../tests/connection.rs) |
 | CoAP over TCP and TLS with aiocoap and libcoap, each as client and as server | [`tcp.py`](../tests/interop/tcp.py), [`tls.py`](../tests/interop/tls.py) |
 | Floods, limits, bad uploads, expiry | [`network_scenarios`](../tests/network_scenarios.rs), [`server_rules`](../tests/server_rules.rs) |
-| The independent aiocoap client against seven server setups | [`tests/interop`](../tests/interop) |
+| The independent aiocoap client against ten server setups | [`tests/interop`](../tests/interop) |
 | The independent libcoap client with DTLS: wrong keys, false certificates, removed devices, loss, floods, shutdown | [`secure.py`](../tests/interop/secure.py) |
 | DTLS attacks: false addresses, replay, damaged records, handshake floods | gateway: [`dtls.rs`](../gateway/src/dtls.rs), library: [`dtls`](../tests/dtls.rs), and with random attacks [`dtls`](../fuzz/fuzz_targets/dtls.rs) |
 | DTLS of the library with libcoap, as client and as server, in three languages | [`dtls.py`](../tests/interop/dtls.py) |
@@ -67,7 +67,7 @@
 | DNS over CoAP, also with false and damaged DNS answers | [`dns`](../tests/dns.rs), [`dns.py`](../tests/interop/dns.py) |
 | CBOR, SenML, multipart and problem details | [`data_formats`](../tests/data_formats.rs) |
 | The client, directory, proxy, tokens and key renewal in TypeScript and Python, over real sockets | [`network.test.mjs`](../bindings/typescript/test/network.test.mjs), [`test_network.py`](../bindings/python/tests/test_network.py) |
-| The same in both packages with aiocoap and libcoap: 57 checks for each language | [`programs.py`](../tests/interop/programs.py) |
+| The same in both packages with aiocoap and libcoap: 58 checks for each language | [`programs.py`](../tests/interop/programs.py) starts them for `renew.py`, `ace.py`, `dns.py`, `proxy.py` and `rd.py` |
 | Link lists and the translation to HTTP | [`links_and_http`](../tests/links_and_http.rs) |
 | EDHOC with lakers and aiocoap, Q-Block with libcoap, groups with aiocoap | [`edhoc.py`](../tests/interop/edhoc.py), [`qblock.py`](../tests/interop/qblock.py), [`group.py`](../tests/interop/group.py) |
 | DTLS Connection IDs with Mbed TLS: gateway and library | [`cid.py`](../tests/interop/cid.py), [`cid_library.py`](../tests/interop/cid_library.py) |

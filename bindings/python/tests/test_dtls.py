@@ -5,7 +5,19 @@ import subprocess
 
 import pytest
 
-from coap_verified import App, Certificate, Certificates, RequestError, SharedKey, connect
+from coap_verified import (
+    App,
+    Certificate,
+    Certificates,
+    ClientKeys,
+    DeviceKeys,
+    RequestError,
+    SecureApp,
+    SharedKey,
+    connect,
+)
+from coap_verified.renew import RenewApp
+from coap_verified.stores import MemoryStore
 
 KEY = b"\7" * 16
 LARGE = bytes(i * 7 % 251 for i in range(20_000))
@@ -245,3 +257,34 @@ async def test_wrong_settings_are_refused(use, pki):
 def test_secrets_are_not_in_the_text(pki):
     for thing in SharedKey("a", KEY), pki.device:
         assert "PRIVATE" not in repr(thing) and "x07" not in repr(thing)
+
+
+@scenario
+async def test_encrypted_apps_an_observation_continues_after_a_new_address(use, pki):
+    secret, last = b"\1" * 16, [0]
+
+    class Numbers:
+        def load(self):
+            return last[0]
+
+        def save(self, limit):
+            last[0] = limit
+
+    keys = lambda *_: DeviceKeys("c1", secret)  # noqa: E731
+    for make, numbers in [
+        (lambda app: RenewApp(app, keys=keys), "renew"),
+        (lambda app: SecureApp(app, keys=keys, store=MemoryStore()), Numbers()),
+    ]:
+        lamp = Lamp()
+        server = use(await make(lamp.app).serve_dtls(port=0, devices={"lamp-7": KEY}))
+        path = use(await Router(server.port).open())
+        mine = ClientKeys(secret, b"c1", numbers)
+        client = use(await connect(f"coaps://127.0.0.1:{path.port}", dtls=SharedKey("lamp-7", KEY), keys=mine))
+        values = client.observe("/lamp")
+        assert (await values.__anext__()).response.text() == "off"
+        await path.move()
+        await client.get("/lamp")
+        lamp.value = "on"
+        await server.notify("/lamp")
+        assert (await asyncio.wait_for(values.__anext__(), 3)).response.text() == "on"
+        await values.aclose()

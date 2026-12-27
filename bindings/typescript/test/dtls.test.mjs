@@ -9,7 +9,8 @@ import { after, test } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { connect } from '../dist/client.js';
 import { serveDtls } from '../dist/dtls.js';
-import { CoapApp } from '../dist/index.js';
+import { CoapApp, SecureApp, memoryStore } from '../dist/index.js';
+import { RenewApp } from '../dist/renew.js';
 
 const KEY = new Uint8Array(16).fill(7);
 const LARGE = Uint8Array.from({ length: 20_000 }, (_, i) => (i * 7) % 251);
@@ -209,4 +210,31 @@ test('a client that you close ends its requests', async (t) => {
   const request = client.get('/who');
   setTimeout(() => client.close(), 50);
   await assert.rejects(request, failure('closed'));
+});
+
+test('encrypted apps: an observation continues after a new address', async (t) => {
+  const use = closer(t);
+  const secret = new Uint8Array(16).fill(1);
+  const keys = () => ({ name: 'c1', masterSecret: secret });
+  for (const make of [(app) => new RenewApp(app, { keys }), (app) => new SecureApp(app, { keys, store: memoryStore() })]) {
+    const { app, state } = lamp();
+    const served = make(app);
+    const server = use(await serveDtls(served, { port: 0, devices: { 'lamp-7': KEY } }));
+    const path = use(await router(server.port));
+    let number = 0;
+    const numbers = served instanceof RenewApp ? 'renew' : { load: () => number, save: (n) => void (number = n) };
+    const client = use(await connect(`coaps://127.0.0.1:${path.port}`, {
+      dtls: { identity: 'lamp-7', key: KEY },
+      keys: { masterSecret: secret, clientId: Uint8Array.of(1), numbers },
+    }));
+    const values = client.observe('/lamp');
+    assert.equal(text((await values.next()).value.response), 'off');
+    await path.move();
+    await client.get('/lamp');
+    state.value = 'on';
+    await server.notify('/lamp');
+    const next = (await Promise.race([values.next(), sleep(3000)]))?.value;
+    assert.equal(next && text(next.response), 'on', served.constructor.name);
+    await values.return();
+  }
 });

@@ -4,19 +4,15 @@ python3 cid_library.py PATH_OF_CID_CLIENT   (see cid_client.c)
 Needs `cargo build --example dtls --features dtls`.
 """
 
-import contextlib
 import re
-import socket
 import subprocess
 import sys
 
-from programs import ours, wait_for
+from programs import free_port, ours, wait_for
 
 KEY = b"public test key!".hex()
 SUITES = "TLS-PSK-WITH-AES-128-CCM-8", "TLS-ECDHE-PSK-WITH-CHACHA20-POLY1305-SHA256"
-with contextlib.closing(socket.socket(type=socket.SOCK_DGRAM)) as s:
-    s.bind(("127.0.0.1", 0))
-    port = str(s.getsockname()[1])
+port = str(free_port())
 server = subprocess.Popen([*ours("dtls"), "serve", f"127.0.0.1:{port}"], stdout=subprocess.PIPE, text=True)
 
 
