@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import secrets
+import time
 from dataclasses import dataclass, field
 from typing import Any, AsyncGenerator, Dict, Optional, Protocol, Sequence, Tuple, Union
 
@@ -14,7 +15,7 @@ from ._socket import close_socket
 from ._values import Handle, call, raw_response
 
 METHODS = {"GET": 1, "POST": 2, "PUT": 3, "DELETE": 4, "FETCH": 5, "PATCH": 6, "IPATCH": 7}
-ETAG, ACCEPT, BLOCK2, OSCORE, ECHO = 4, 17, 23, 9, 252
+ETAG, MAX_AGE, ACCEPT, BLOCK2, OSCORE, ECHO = 4, 14, 17, 23, 9, 252
 MAX_TRIES = 4
 
 Plain = Dict[str, Any]
@@ -359,8 +360,17 @@ class Client(asyncio.DatagramProtocol):
             self._listeners[id] = listener
             try:
                 self._step(step)
+                fresh: Optional[float] = None
                 while True:
-                    event = await listener.next()
+                    try:
+                        left = None if fresh is None else max(fresh - time.monotonic(), 0)
+                        event = await asyncio.wait_for(listener.next(), left)
+                    except asyncio.TimeoutError:
+                        event = {"kind": "stale"}
+                    else:
+                        # The core cannot see the Max-Age inside the encryption.
+                        if channel and event["kind"] == "stale":
+                            continue
                     kind = event["kind"]
                     if kind == "stale":
                         stale = True
@@ -392,6 +402,9 @@ class Client(asyncio.DatagramProtocol):
                         # a copy is a replay.
                         break
                     stale = False
+                    if channel and observed:
+                        age = _find(answer, MAX_AGE)
+                        fresh = time.monotonic() + (60 if age is None else int.from_bytes(age, "big"))
                     yield answer
                     if not (observes and good and observed):
                         return

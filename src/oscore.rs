@@ -821,6 +821,9 @@ fn is_command(method: Code) -> bool {
 
 /// The large answers to the last commands, for the next blocks. The oldest one goes first.
 const MAX_ANSWERS: usize = 8;
+/// Bytes of all of them, except that the newest one always stays.
+// shortcut: they stay until the next large answers, drop them by time if many devices need the memory.
+const MAX_ANSWER_BYTES: usize = 128 * 1024;
 
 struct Answer {
     /// What a request for the next block repeats: method, path, query and Accept.
@@ -1416,11 +1419,16 @@ impl<C: Cipher> Context<C> {
         let (text, notification) = split_response(binding.reply.as_ref(), response)?;
         if let (Some(command), Some(reply)) = (binding.command.take(), &binding.reply) {
             if reply.is_cut(response, &inner_policy(reply)) {
-                if self.answers.len() == MAX_ANSWERS {
-                    self.answers.pop_front();
-                }
                 let response = response.clone();
                 self.answers.push_back(Answer { command, response });
+                let size = |a: &VecDeque<Answer>| {
+                    a.iter().map(|a| a.response.payload.len()).sum::<usize>()
+                };
+                while self.answers.len() > MAX_ANSWERS
+                    || (self.answers.len() > 1 && size(&self.answers) > MAX_ANSWER_BYTES)
+                {
+                    self.answers.pop_front();
+                }
             }
         }
         // The nonce of the request is good for one response only.

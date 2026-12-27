@@ -296,6 +296,36 @@ async def test_observations_that_end_do_not_fill_the_store(use):
 
 
 @scenario
+async def test_an_encrypted_observation_goes_on_after_the_server_starts_again(use):
+    state, store = [""], MemoryStore()
+    keys = lambda *_: DeviceKeys("c1", SECRET)  # noqa: E731
+
+    def app():
+        a = App()
+        a.get("/t", obs=True)(lambda _: Response(state[0].encode(), options=[(14, b"\1")]))
+        return a
+
+    cases = [(lambda: SecureApp(app(), keys=keys, store=store), Numbers()), (lambda: RenewApp(app(), keys=keys), "renew")]
+    for make, numbers in cases:
+        state[0] = "before"
+        old = await make().serve_udp(port=0)
+        port = old.port
+        client = use(await connect(f"coap://127.0.0.1:{port}", keys=ClientKeys(SECRET, b"c1", numbers)))
+        values = client.observe("/t")
+        await until(values, "before")
+        old.close()
+        await asyncio.sleep(0.1)
+        state[0] = "after"
+        server = use(await make().serve_udp(port=port))
+        assert (await values.__anext__()).stale
+        await until(values, "after")
+        state[0] = "later"
+        await server.notify("/t")
+        await until(values, "later")
+        await values.aclose()
+
+
+@scenario
 async def test_an_observation_goes_on_after_the_server_starts_again(use):
     state = ["before"]
 

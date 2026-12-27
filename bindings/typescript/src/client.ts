@@ -13,6 +13,7 @@ const OBSERVE = 6;
 const CONTENT_FORMAT = 12;
 const ACCEPT = 17;
 const ETAG = 4;
+const MAX_AGE = 14;
 const BLOCK2 = 23;
 const OSCORE = 9;
 const ECHO = 252;
@@ -342,6 +343,8 @@ export class CoapClient {
       let newest: Parameters<Listener>[0] | undefined;
       let wake = () => {};
       const hear: Listener = (event) => {
+        // The core cannot see the Max-Age inside the encryption.
+        if (sealed && event.kind === 'stale') return;
         newest = event;
         wake();
       };
@@ -352,6 +355,7 @@ export class CoapClient {
       this.#listeners.set(id, hear);
       this.#step(step);
       let again = false;
+      let old: ReturnType<typeof setTimeout> | undefined;
       try {
         while (!again) {
           while (!newest && !signal?.aborted) await new Promise<void>((resolve) => (wake = resolve));
@@ -391,10 +395,17 @@ export class CoapClient {
             break;
           }
           stale = false;
+          if (sealed && observed) {
+            clearTimeout(old);
+            const age = answer.options.find(([n]) => n === MAX_AGE)?.[1].reduce((n, b) => n * 256 + b, 0) ?? 60;
+            // A timer cannot wait longer than 2^31 ms.
+            old = setTimeout(() => ((newest ??= { kind: 'stale' } as Parameters<Listener>[0]), wake()), Math.min(age * 1000, 2 ** 31 - 1));
+          }
           yield { answer };
           if (!observes || answer.code >> 5 !== 2 || !observed) return;
         }
       } finally {
+        clearTimeout(old);
         signal?.removeEventListener('abort', abort);
         this.#listeners.delete(id);
         if (!this.#closed) this.#step(this.#client.call('cancel', id, now()));

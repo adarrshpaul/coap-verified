@@ -223,6 +223,36 @@ test('observations that end do not fill the store', async (t) => {
   assert.equal(JSON.parse(record).observers.length, 1);
 });
 
+test('an encrypted observation goes on after the server starts again', async (t) => {
+  const use = closer(t);
+  const keys = () => ({ name: 'c1', masterSecret: secret() });
+  const store = memoryStore();
+  let state = 'before';
+  const app = () => new CoapApp().get('/t', () => new CoapResponse(state, { options: [[14, Uint8Array.of(1)]] }), { obs: true });
+  let n = 0;
+  const cases = [
+    [() => new SecureApp(app(), { keys, store }), { load: () => n, save: (v) => void (n = v) }],
+    [() => new RenewApp(app(), { keys }), 'renew'],
+  ];
+  for (const [make, numbers] of cases) {
+    state = 'before';
+    const old = await serveUdp(make(), { port: 0 });
+    const client = use(await connect(`coap://127.0.0.1:${old.port}`, { keys: { masterSecret: secret(), clientId: bytes('c1'), numbers } }));
+    const values = client.observe('/t');
+    await next(values, 'before');
+    old.close();
+    await sleep(100);
+    state = 'after';
+    const server = use(await serveUdp(make(), { port: old.port }));
+    assert.equal((await values.next()).value.stale, true);
+    await next(values, 'after');
+    state = 'later';
+    await server.notify('/t');
+    await next(values, 'later');
+    await values.return();
+  }
+});
+
 test('an observation goes on after the server starts again', async (t) => {
   const use = closer(t);
   let state = 'before';
