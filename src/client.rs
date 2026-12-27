@@ -50,8 +50,8 @@ struct Pending {
     request: Message,
     mid: u16,
     /// Each message has a fresh token, so that a late response to an earlier one does not match
-    /// (RFC 9175 section 4.2).
-    token: u64,
+    /// (RFC 9175 section 4.2). `None`: not sent yet, so no response can match.
+    token: Option<u64>,
     /// Notifications have the token of the registration.
     observe_token: Option<u64>,
     stale_at: Option<u64>,
@@ -236,7 +236,7 @@ impl Client {
         let pending = Pending {
             request,
             mid: 0,
-            token: 0,
+            token: None,
             observe_token: None,
             stale_at: None,
             bytes: Vec::new(),
@@ -274,7 +274,8 @@ impl Client {
             request.options.retain(|(n, _)| *n != N::OBSERVE);
             request.msg_type = Type::NonConfirmable;
             request.message_id = MessageId(self.message_id());
-            request.token = p.observe_token.unwrap_or(p.token).to_be_bytes().to_vec();
+            let token = p.observe_token.or(p.token).unwrap_or_default();
+            request.token = token.to_be_bytes().to_vec();
             let request = request.option(N::OBSERVE, &[1]);
             self.out.extend(request.to_vec().ok());
         }
@@ -341,7 +342,7 @@ impl Client {
             return;
         };
         p.mid = mid;
-        p.token = token;
+        p.token = Some(token);
         if m.options.iter().any(|(n, _)| *n == N::OBSERVE) {
             p.observe_token = Some(token);
         }
@@ -426,7 +427,7 @@ impl Client {
                 return;
             }
             // A piggybacked response must also have the correct token.
-            if m.token != p.token.to_be_bytes() {
+            if p.token.is_none_or(|token| m.token != token.to_be_bytes()) {
                 return;
             }
         }
@@ -440,7 +441,7 @@ impl Client {
         let id = <[u8; 8]>::try_from(&m.token[..]).map(u64::from_be_bytes);
         let id = id.ok().and_then(|token| {
             let mut all = self.pending.iter();
-            let found = all.find(|(_, p)| p.token == token || p.observe_token == Some(token));
+            let found = all.find(|(_, p)| p.token == Some(token) || p.observe_token == Some(token));
             found.map(|(id, _)| *id)
         });
         let id = id.filter(|_| m.code.is_response());
@@ -597,7 +598,7 @@ impl Client {
         let event = ClientEvent::Response(RequestId(id), response);
         if observing.is_some() {
             p.waiting = false;
-            p.token = p.observe_token.unwrap_or(p.token);
+            p.token = p.observe_token.or(p.token);
             p.stale_at = Some(now + max_age * 1000);
             self.events.push_back(event);
         } else {

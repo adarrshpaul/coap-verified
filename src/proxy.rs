@@ -458,6 +458,8 @@ impl<P: Ord + Clone + core::hash::Hash, T: Ord + Clone> Proxy<P, T> {
         let Some(client) = self.servers.get_mut(&server) else {
             return;
         };
+        // Also for an observation that starts again: until the answer, it has a time limit.
+        up.live = false;
         up.late = now + self.settings.timeout_ms;
         let method = Code::from_u8(up.key.method);
         let mut message = Message::new(msg_type, method, 0).payload(&up.key.payload);
@@ -591,7 +593,6 @@ impl<P: Ord + Clone + core::hash::Hash, T: Ord + Clone> Proxy<P, T> {
             }
             return self.drop_observers(now);
         }
-        up.live = false;
         for waiter in waiters {
             self.answer(&up.key, waiter, &response, now);
         }
@@ -659,6 +660,7 @@ impl<P: Ord + Clone + core::hash::Hash, T: Ord + Clone> Proxy<P, T> {
             response = response.option(N::OBSERVE, &[]);
         }
         let before = self.endpoint.newest_observer();
+        let count = self.endpoint.observer_count();
         self.complete(waiter.id, &response, now);
         let new = self
             .endpoint
@@ -667,6 +669,10 @@ impl<P: Ord + Clone + core::hash::Hash, T: Ord + Clone> Proxy<P, T> {
         let up = live.and_then(|n| self.upstream.get_mut(&(key.target.clone(), n)));
         if let Some((up, new)) = up.zip(new) {
             up.observers.insert(new);
+            // The client used the token of its older observation, so that one is over.
+            if self.endpoint.observer_count() == count {
+                self.drop_observers(now);
+            }
         }
     }
 

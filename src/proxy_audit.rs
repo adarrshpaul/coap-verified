@@ -5,6 +5,8 @@ use super::*;
 use alloc::string::ToString;
 
 fn audit(p: &Proxy<u8, u8>) {
+    let (entries, bytes) = p.cache.len();
+    assert!(entries <= 2 && bytes <= p.settings.max_cache_bytes, "cache");
     for (key, number) in &p.open {
         let up = &p.upstream[&(key.target, *number)];
         assert!(!up.live && up.key == *key, "open");
@@ -41,6 +43,7 @@ fn the_tables_agree_after_each_step() {
         };
         let mut settings = Settings {
             max_cache_entries: 2,
+            max_cache_bytes: 1_000,
             max_servers: 2,
             ..Settings::default()
         };
@@ -85,11 +88,14 @@ fn the_tables_agree_after_each_step() {
                     let code = if request.code == Code::PUT {
                         Code::CHANGED
                     } else {
-                        [Code::CONTENT, Code::CONTENT, Code::CONTENT, Code::NOT_FOUND]
+                        [Code::CONTENT, Code::CONTENT, Code::VALID, Code::NOT_FOUND]
                             [next(4) as usize]
                     };
                     let mut m = Message::new(Type::NonConfirmable, code, mid);
                     m.token.clone_from(&request.token);
+                    m = m
+                        .option(N::ETAG, b"1")
+                        .option(2048 + 4 * next(500) as u16, b"x");
                     if observes && next(4) > 0 {
                         m = m.option_uint(N::OBSERVE, version);
                     }
@@ -110,9 +116,6 @@ fn the_tables_agree_after_each_step() {
                     _ => {}
                 }
             }
-            // An observer that moved to a different resource stays until the next cleaning.
-            p.drop_observers(now);
-            while p.action().is_some() {}
             audit(&p);
             observations += p.live.len();
         }
