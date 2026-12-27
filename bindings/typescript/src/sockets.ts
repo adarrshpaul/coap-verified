@@ -60,7 +60,11 @@ export async function answerSocket(
   if (sender && !(same(sender.kid, device.kid) && same(sender.kidContext, device.kidContext))) {
     return { close: true };
   }
-  const r = await app.answer(raw, `${connection} ${hex(raw.token)}`);
+  const r = await app.answer(raw, `${connection} ${hex(raw.token)}`).catch((error): PlainResponse => {
+    // For example a store that does not answer. The client would wait.
+    console.error('CoAP request failed', error);
+    return { code: 0xa0, options: [], payload: new Uint8Array() };
+  });
   const id = 0;
   const reply = core.respond(message, WEBSOCKET, app.recognize, r.code, r.options, r.payload, id);
   const proved = r.options.some(([n]) => n === OSCORE);

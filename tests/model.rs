@@ -98,9 +98,11 @@ impl Model {
                 all.any(|e| (e.peer, e.mid) == *k && e.command)
             };
             let places = 0..self.finished.len();
+            // The reads of all clients go first.
             let place = places
-                .filter(|i| !fair || own(&self.finished[*i]))
-                .min_by_key(|i| command(&self.finished[*i]));
+                .clone()
+                .find(|i| !command(&self.finished[*i]))
+                .or_else(|| places.clone().find(|i| !fair || own(&self.finished[*i])));
             let key = self.finished.remove(place.unwrap());
             self.exchanges.retain(|e| (e.peer, e.mid) != key);
         }

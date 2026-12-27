@@ -234,3 +234,27 @@ test('Azure Web PubSub: connect, observe, notify, disconnect', async () => {
   assert.equal(await app.notify(Buffer.from('door'), '/target'), 0);
   assert.equal(sent.length, 0);
 });
+
+test('a store that fails gives an answer on each kind of WebSocket', async (t) => {
+  t.mock.method(console, 'error', () => {});
+  const store = { ...memoryStore(), load: () => Promise.reject(new Error('no store')) };
+  const o = object(store);
+  const { bytes } = device('door').observe('target');
+  const ws = o.connect();
+  ws.sent.shift();
+  await o.send(ws, bytes);
+  assert.equal(ws.sent.shift()?.[1], 0xa0);
+
+  // The WebSocket of `app.fetch`, without a Durable Object.
+  const sent = [];
+  let receive;
+  globalThis.WebSocketPair = class {
+    0 = {};
+    1 = { accept() {}, send: (b) => sent.push(b), addEventListener: (_, f) => (receive = f) };
+  };
+  const headers = { upgrade: 'websocket', 'sec-websocket-protocol': 'coap' };
+  await o.app.fetch(new Request('https://gw/.well-known/coap', { headers }), {});
+  sent.shift();
+  await receive({ data: Uint8Array.from(bytes).buffer });
+  assert.equal(sent.shift()?.[1], 0xa0);
+});

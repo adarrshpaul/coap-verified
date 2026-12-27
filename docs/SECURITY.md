@@ -176,7 +176,7 @@ We found these with load tests, and by comparing the open connections of a serve
 | A function starts without its secret, and then everyone can call it over HTTP | **Fixed**: it does not start | `security.test.mjs`, `test_network.py` |
 | `revoke` after the keys of a device are deleted does nothing, and says nothing | **Fixed**: it is an error. Revoke first, then delete the keys | `secure-state.test.mjs` |
 | One source with slow requests takes all places of the gateway | **Fixed**: a quarter at most. **Open**: somebody with many addresses, if you use `COAP_LISTEN` without encryption | `one_source_cannot_take_all_places` |
-| Many reads fill the table, so that a repeated command runs again | **Fixed**: a GET or FETCH is forgotten before any command | `many_reads_cannot_cause_a_second_run_of_a_command` |
+| Many reads fill the table, so that a repeated command runs again | **Fixed**: a GET or FETCH is forgotten before any command | `many_reads_cannot_cause_a_second_run_of_a_command`, `a_read_of_any_client_goes_before_a_command` |
 | The store of `SecureApp` fails for a moment, and each device that asked then gets no answer for 4 minutes | **Fixed**: 5.00 at once, and the next request works | `network.test.mjs`, `test_network.py` |
 | Many new clients with large answers: the next ones get 4.08 after their command ran | **Fixed**: the oldest answer goes, not the newest | `many_new_clients_each_get_their_large_answer` |
 | A client with a valid key observes and goes away, again and again, and the memory grows (`RenewApp`, `TokenApp`) | **Fixed** | `network.test.mjs`, `test_network.py` |

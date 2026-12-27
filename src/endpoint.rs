@@ -784,7 +784,11 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
             self.forget(oldest);
         }
         while self.exchanges.len() >= max || self.exchange_bytes + size > max_bytes {
-            let oldest = self.finished_unverified.pop_first().map(|(_, id)| id);
+            let first = |of: &BTreeMap<Place, u64>| of.first_key_value().map(|(p, id)| (*p, *id));
+            let (unproven, proven) = (first(&self.finished_unverified), first(&self.finished));
+            // The reads of all clients, then the commands of addresses without proof.
+            let read = [unproven, proven].into_iter().flatten().find(|(p, _)| !p.0);
+            let oldest = read.or(unproven).map(|(_, id)| id);
             let oldest = oldest.or_else(|| self.oldest_finished(&peer))?;
             self.forget(oldest);
         }

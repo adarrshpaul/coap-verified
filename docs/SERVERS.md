@@ -52,7 +52,8 @@ request in µs: the median, then the smallest and the largest.
 - **coap-verified** is slower than libcoap and faster than go-coap. It remembers each request for about 4 minutes, so that a
   repeated command does not run again. This list has a limit, `max_exchanges` in `endpoint::Config`: 10,000 requests. If it is
   full, the oldest ones go, reads (GET, FETCH) before commands. So a repeated command can run again only after 10,000 other
-  **commands** in 4 minutes, or 5,000 if the clients did not prove their address (Echo or DTLS). If your server gets more, set a higher limit. It costs memory: with 1,000,000, the server used 210
+  **commands** in 4 minutes, or 5,000 if the clients did not prove their address (Echo or DTLS). Refused requests and blocks of
+  uploads count as commands here. If your server gets more, set a higher limit. It costs memory: with 1,000,000, the server used 210
   MiB after 256,000 requests, and not 6 MiB. The speed was about the same.
 - **go-coap** uses several processors. More requests per second then cost more processor time for each one. The row "one
   core" has `GOMAXPROCS=1`. When it has no space for an answer, it still knows the request and does not run it again.
