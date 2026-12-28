@@ -74,6 +74,7 @@ fn each_test_that_the_documents_name_exists() {
         "tests/common",
         "tests/cve_class_regressions",
         "bindings/shared/tests",
+        "dtls/tests",
     ] {
         for file in fs::read_dir(folder).unwrap() {
             let path = file.unwrap().path();

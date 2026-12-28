@@ -36,9 +36,10 @@ a repeated command does not run again. An upload in blocks that is not complete 
 again. Sessions without Connection IDs end, and so do all sessions if there is no other gateway.
 
 **Large downloads.** A function always returns the whole answer. The gateway keeps an answer to GET above 16 KB until the device
-has its last block, so the function runs one time for each download. All open downloads together have 64 MB, and equal files
-count one time. Without place, a device gets 5.03, and Max-Age says when to try again. For smaller answers, and for FETCH, the
-function runs again for each block.
+has its last block, or until it asks for nothing for 4 minutes. So the function runs one time for each download. All open
+downloads together have 64 MB, and equal files count one time. Without place, a device gets 5.03, and Max-Age says when to
+try again. For smaller answers, and for FETCH, the function runs again for each block. It also does if a device without
+encryption gets a new address or port, because the gateway does not know that it is the same one.
 
 **Several functions, one device (OSCORE).** `SecureApp` saves "this command is taken" with a compare-and-swap **before**
 it runs your handler. So a command runs at most one time, also if five copies start at the same moment, and no two
