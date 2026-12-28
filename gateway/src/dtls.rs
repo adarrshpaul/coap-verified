@@ -2,7 +2,7 @@
 //! this module has no socket: datagrams go in, datagrams and decrypted messages come out.
 
 use std::cmp::Reverse;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::hash::{BuildHasher, RandomState};
 use std::io::{self, Read, Write};
 use std::net::SocketAddr;
@@ -35,6 +35,9 @@ const MAX_HANDSHAKES: usize = 1000;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Without a free place, a handshake of this age ends for a new one.
 const HANDSHAKE_IS_SLOW: Duration = Duration::from_secs(5);
+/// In an update, one gateway gets the sessions of all others. Without OpenSSL a session needs 4 KB
+/// and not 95, so for each place this many of them are permitted.
+const MOVED: usize = 10;
 
 /// The mandatory suites of RFC 7252 section 9 are the two CCM_8 suites. OpenSSL permits their
 /// short tag only at security level 0, so weak keys are refused in `parse_devices` instead.
@@ -309,7 +312,7 @@ pub struct Dtls {
     handshakes: HashMap<Route, Handshake>,
     sessions: HashMap<SessionId, Session>,
     by_address: HashMap<Route, SessionId>,
-    by_cid: HashMap<Cid, SessionId>,
+    by_cid: BTreeMap<Cid, SessionId>,
     /// The first bytes of each connection ID: the gateway that has the session.
     cid_prefix: Vec<u8>,
     revoked: HashSet<String>,
@@ -421,7 +424,7 @@ impl Dtls {
             handshakes: HashMap::new(),
             sessions: HashMap::new(),
             by_address: HashMap::new(),
-            by_cid: HashMap::new(),
+            by_cid: BTreeMap::new(),
             cid_prefix: Vec::new(),
             revoked: HashSet::new(),
             max_sessions,
@@ -686,17 +689,17 @@ impl Dtls {
         if let Some(id) = before.filter(|id| self.sessions.get(id).is_some_and(ends)) {
             self.remove(id);
         }
-        if self.sessions.len() >= self.max_sessions {
+        let all = self.sessions.iter();
+        let large = all.filter(|(_, s)| matches!(s.layer, Layer::OpenSsl(_)));
+        if self.sessions.len() >= self.max_sessions && large.clone().count() >= self.max_sessions {
             // The device with the most sessions loses its oldest one. So one device, or one
             // stolen key, cannot end the sessions of all others.
             let mut count: HashMap<&str, usize> = HashMap::new();
-            for s in self.sessions.values() {
+            for (_, s) in large.clone() {
                 *count.entry(&s.identity).or_default() += 1;
             }
-            let oldest = self
-                .sessions
-                .iter()
-                .min_by_key(|(_, s)| (Reverse(count.get(&s.identity[..])), s.last_used));
+            let oldest =
+                large.min_by_key(|(_, s)| (Reverse(count.get(&s.identity[..])), s.last_used));
             if let Some(id) = oldest.map(|(id, _)| *id) {
                 self.remove(id);
             }
@@ -904,7 +907,7 @@ impl Dtls {
     /// Continues a session of a different gateway. The caller makes sure that this happens one time
     /// for each session. `None`: the device is not permitted here, or there is no space.
     pub fn adopt(&mut self, m: Moving, now: Instant) -> Option<SessionId> {
-        let full = self.sessions.len() >= self.max_sessions;
+        let full = self.sessions.len() / MOVED >= self.max_sessions;
         if full || self.by_cid.contains_key(&m.cid) || self.revoked.contains(&m.identity) {
             return None;
         }
@@ -941,6 +944,14 @@ impl Dtls {
 
     pub fn has(&self, cid: &cid::Cid) -> bool {
         self.by_cid.contains_key(cid)
+    }
+
+    /// Says if a session here has an ID that begins like this.
+    pub fn has_from(&self, gateway: &[u8]) -> bool {
+        let mut first = [0; cid::LEN];
+        first[..gateway.len()].copy_from_slice(gateway);
+        let next = self.by_cid.range(first..).next();
+        next.is_some_and(|(cid, _)| cid.starts_with(gateway))
     }
 
     /// The first bytes of the connection IDs that came from other gateways.
@@ -1531,5 +1542,40 @@ mod tests {
         }
         let d = encrypt(&mut quiet, b"alarm");
         assert_eq!(s.receive(addr(1), &d, now).messages.len(), 1);
+    }
+
+    /// In an update, one new gateway gets the sessions of all others.
+    #[test]
+    fn sessions_from_full_gateways_all_have_a_place() {
+        let (mut new, now) = (server(2), Instant::now());
+        let mut devices = Vec::new();
+        for gateway in 0..4 {
+            let mut old = server(2);
+            old.set_cid_prefix([gateway; 3]);
+            for port in [1, 2].map(|p| 10 * u16::from(gateway) + p) {
+                let mut c = DtlsClient::new(b"a", &KEY, 0).unwrap();
+                while let Some(d) = c.transmit() {
+                    for answer in old.receive(addr(port), &d, now).datagrams {
+                        c.receive(&answer, 0);
+                    }
+                }
+                assert!(c.send(b"first", 0));
+                old.receive(addr(port), &c.transmit().unwrap(), now);
+                devices.push((port, c));
+            }
+            for (_, session) in old.take_movable() {
+                assert!(new.adopt(session, now).is_some(), "gateway {gateway}");
+            }
+        }
+        // Handshakes still have two places, and only their sessions can lose one.
+        for port in 100..110 {
+            open(&mut new, port, now);
+        }
+        assert_eq!(new.len(), 8 + 2);
+        for (port, mut c) in devices {
+            assert!(c.send(b"hi", 0));
+            let out = new.receive(addr(port), &c.transmit().unwrap(), now);
+            assert_eq!(out.messages[0].1, b"hi");
+        }
     }
 }

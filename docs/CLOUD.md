@@ -30,7 +30,8 @@ The others ignore a new gateway until their next DNS lookup, which takes about 5
 devices make a new session. A device without Connection IDs must reach the same gateway each time.
 
 **Updates of a gateway.** A gateway that gets SIGTERM gives its DTLS sessions with Connection IDs to the newest other
-gateway, encrypted with a key from `COAP_CLUSTER_KEY`. The devices keep their session; a packet can get lost in that moment. The new gateway also gets the last answers, so
+gateway, encrypted with a key from `COAP_CLUSTER_KEY`. The devices keep their session; a packet can get lost in that moment. The new gateway has place for 10 times
+`COAP_MAX_SESSIONS` of them. It also gets the last answers, so
 a repeated command does not run again. Sessions without Connection IDs end, and so do all sessions if there is no other
 gateway.
 
@@ -61,8 +62,8 @@ removed. "Real programs" means that the finished programs ran, on one computer.
 | A device gets a new address in the middle of an upload | Built | Real programs: `cluster.py`, `cid.py` |
 | Each packet goes to a different server | Built | Real programs: `cluster.py`. Simulated |
 | A server pauses, another takes over, the first wakes up | Built for OSCORE | Simulated. The test also shows that a store without compare-and-swap fails |
-| A server is killed | Built. DTLS: new session. OSCORE: continues | Real programs: `cluster.py`. Simulated |
-| A server stops for an update | Built for sessions with a Connection ID: they move to another gateway. Others make a new session | Real programs: `cluster.py update` replaces three gateways one after the other under 12 devices, with no new handshake and no number used two times. Up to 2 of 40 questions of a device got no answer, so it must ask again, as CoAP does |
+| A server is killed | Built. DTLS: new session, after up to 93 seconds, when CoAP stops to repeat a message. OSCORE: continues | Real programs: `cluster.py`. Simulated |
+| A server stops for an update | Built for sessions with a Connection ID: they move to another gateway. Others make a new session | Real programs: `cluster.py update` replaces three gateways one after the other under 12 devices, with no new handshake and no number used two times. A packet can get lost at that moment, so the device must ask again, as CoAP does. `plant.py` replaces both gateways at the same moment under 300 sensors: each reading arrives one time |
 | Servers are added or removed | Built: `route::select` moves only the devices of that server | Test in `src/route.rs` |
 | One device sends too much | Built: limits for each address, and one object for each device | `memory_limits`; not measured in a cloud |
 | A device is removed while it is connected | Built: `COAP_REVOKED_FILE`, read each 2 seconds. OSCORE: at once | Real programs: `secure.py`. Simulated |

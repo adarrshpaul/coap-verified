@@ -104,7 +104,7 @@ extra_routes = [
 - **Metrics:** `http://GATEWAY:9090/metrics`, only from inside the network. Look at `coap_responses_total{class="5xx"}`,
   `coap_overloaded_total`, `coap_rate_limited_total` and `coap_handshake_failures_total`.
 - **An instance stops for an update:** with a cluster, it gives the sessions that use Connection IDs to another gateway. The
-  platform must wait some seconds after SIGTERM.
+  platform must wait `COAP_DRAIN` (20 seconds) and 10 more after SIGTERM. The modules for AWS and Google Cloud wait 40.
 - **An instance crashes, or a device has no Connection ID:** its devices must make a new DTLS session. Their CoAP library must do that after a timeout. A
   request that was in progress can run a second time on the new instance, so make handlers safe to repeat. With
   `oscore = true` it does not run a second time.
@@ -121,7 +121,8 @@ extra_routes = [
   The Google Cloud module sets it. A container on AWS Fargate or Azure Container Instances usually cannot, so use more gateways
   there. We did not measure this in a cloud.
 - **Memory:** each session needs about 95 KB. All other limits together need about 420 MB. The AWS and Azure
-  modules permit 2,000 sessions with 1 GB. For more, raise the memory and `COAP_MAX_SESSIONS` together.
+  modules permit 2,000 sessions with 1 GB. For more, raise the memory and `COAP_MAX_SESSIONS` together. After an update, one gateway
+  can have the sessions of all others, but these need only 4 KB each.
 - **Many devices:** the secret stores of AWS and Google Cloud have a limit of 64 KiB, about 1,000 devices with keys. For more, run
   the gateway with X.509 certificates (`COAP_TLS_*`). The modules do not set that up. To refuse a certificate
   before it ends, put its name into the file `COAP_REVOKED_FILE`. The gateway reads it each 2 seconds and closes the session.

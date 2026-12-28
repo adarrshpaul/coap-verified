@@ -8,6 +8,7 @@ the attacker sends with this address too. The checks:
 - hellos from strangers do not stop new sensors, also if each datagram needs 150 ms;
 - datagrams with the address of the plant do not stop the sensors that have a session;
 - strangers that never end their handshakes cannot use the memory of the gateway;
+- an update replaces all gateways behind a load balancer: no sensor has to connect again;
 - somebody with the key of one sensor cannot stop the uploads of the others.
 
 python plant.py        needs `cargo build -p coap-gateway`, and uvicorn
@@ -26,6 +27,7 @@ import time
 
 from coap_verified import App, RequestError, SharedKey, connect, encode
 from coap_verified._dtls import SecureLink
+from cluster import Balancer
 from programs import ROOT, free_port, hello, wait_for
 
 SENSORS, NEW, STEADY = 1500, 20, 20
@@ -50,7 +52,7 @@ def function(port):
 
     @app.get("/stats")
     def stats(_):
-        return json.dumps({"readings": len(readings), "uploads": uploads})
+        return json.dumps({"readings": len(readings), "calls": sum(readings.values()), "uploads": uploads})
 
     uvicorn.run(app, host="127.0.0.1", port=port, log_level="error", backlog=4096)
 
@@ -94,27 +96,37 @@ class Strangers:
 
 
 async def main():
-    udp, http = free_port(), free_port()
-    environment = {
-        "PATH": os.environ["PATH"],
-        "COAP_TARGET": f"http://127.0.0.1:{http}/",
-        "COAP_TOKEN": "plant",
-        "COAPS_LISTEN": f"127.0.0.1:{udp}",
-        "COAP_ADMIN_LISTEN": f"127.0.0.1:{free_port()}",
-        "COAP_DEVICES": json.dumps(KEYS),
-    }
-    programs = [subprocess.Popen([sys.executable, __file__, str(http)])]
-    try:
+    http, other = free_port(), free_port()
+    programs = [subprocess.Popen([sys.executable, __file__, str(port)]) for port in (http, other)]
+
+    def start(**settings):
+        port = free_port()
+        environment = {
+            "PATH": os.environ["PATH"],
+            "COAP_TARGET": f"http://127.0.0.1:{http}/",
+            "COAP_TOKEN": "plant",
+            "COAPS_LISTEN": f"127.0.0.1:{port}",
+            "COAP_ADMIN_LISTEN": f"127.0.0.1:{free_port()}",
+            "COAP_DEVICES": json.dumps(KEYS),
+        }
         gateway = os.environ.get("GATEWAY", ROOT / "target/debug/coap-gateway")
-        programs.append(subprocess.Popen([gateway], env=environment, stderr=subprocess.DEVNULL))
-        wait_for(udp, programs[1])
+        programs.append(subprocess.Popen([gateway], env=environment | settings, stderr=subprocess.DEVNULL))
+        wait_for(port, programs[-1])
+        return port, programs[-1]
+
+    try:
         # Many networks can send together, so the limit of one network does not count here.
-        udp2 = free_port()
-        environment |= {"COAPS_LISTEN": f"127.0.0.1:{udp2}", "COAP_ADMIN_LISTEN": f"127.0.0.1:{free_port()}", "COAP_RATE": "0"}
-        programs.append(subprocess.Popen([gateway], env=environment, stderr=subprocess.DEVNULL))
-        wait_for(udp2, programs[2])
-        greedy(udp2, programs[2].pid)
-        await attack(udp)
+        port, program = start(COAP_RATE="0")
+        greedy(port, program.pid)
+        inside = [free_port() for _ in range(4)]
+        cluster = {
+            "COAP_CLUSTER_PEERS": ",".join(f"127.0.0.1:{p}" for p in inside),
+            "COAP_CLUSTER_KEY": "ab" * 32,
+            "COAP_TARGET": f"http://127.0.0.1:{other}/",
+            "COAP_MAX_SESSIONS": "200",
+        }
+        await update(lambda: start(COAP_CLUSTER_LISTEN=f"127.0.0.1:{inside.pop()}", **cluster))
+        await attack(start()[0])
     finally:
         for p in programs:
             p.send_signal(signal.SIGKILL)
@@ -149,10 +161,47 @@ def greedy(port, pid):
     check("strangers cannot use the memory", used < 40, f"{used:.0f} MB for 100 handshakes")
 
 
-async def attack(port):
-    def key(i):
-        return SharedKey(f"sensor-{i}", bytes.fromhex(KEYS[f"sensor-{i}"]))
+def key(i):
+    return SharedKey(f"sensor-{i}", bytes.fromhex(KEYS[f"sensor-{i}"]))
 
+
+async def update(start):
+    """As a cloud does it: two new gateways start, the balancer sends all packets there, and then both
+    old ones get SIGTERM. 300 sensors send all the time, and no gateway has places for all of them."""
+    old = [start(), start()]
+    balancer = Balancer([port for port, _ in old])
+    balancer.start()
+    waits, stop = [], False
+
+    async def sensor(i):
+        client, n = await connect(f"coaps://127.0.0.1:{balancer.udp}", dtls=key(i)), 0
+        while not stop:
+            begin, n = time.time(), n + 1
+            while (await client.post("/telemetry", f"{n}")).code != "2.04":
+                await asyncio.sleep(0.5)
+            waits.append(time.time() - begin)
+            await asyncio.sleep(1)
+        return client
+
+    sensors = [asyncio.create_task(sensor(i)) for i in range(300)]
+    await asyncio.sleep(3)
+    new = [await asyncio.to_thread(start), await asyncio.to_thread(start)]
+    await asyncio.sleep(2)
+    balancer.ports = [port for port, _ in new]
+    await asyncio.sleep(1)
+    for _, program in old:
+        program.send_signal(signal.SIGTERM)
+    await asyncio.sleep(8)
+    stop = True
+    clients = await asyncio.gather(*sensors)
+    slow = sum(w > 5 for w in waits)
+    # One packet of a sensor can get lost at that moment, and then it needs 2 to 3 seconds.
+    check("in an update, all sensors keep their session and get answers", slow < 5, f"{slow} of {len(waits)} readings needed more than 5 s")
+    got = json.loads((await clients[0].get("/stats")).payload)
+    check("each reading arrives one time", got["calls"] == got["readings"] == len(waits), f"{got['calls']} calls")
+
+
+async def attack(port):
     async def sensor(i):
         return await connect(f"coaps://127.0.0.1:{port}", dtls=key(i))
 

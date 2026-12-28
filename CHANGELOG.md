@@ -74,6 +74,13 @@
   new clients had to prove their address again for each request.
 - The gateway remembers 100,000 requests. Before, with more than 40 commands each second, a command that a device repeated
   after some minutes could run again.
+- **Gateways in a cluster: after each update, devices got no answer for 5 seconds.** The gateway that has the sessions of a
+  stopped one still sent their packets there. Of 1,000 sensors that send every 5 seconds, about 480 had to repeat a message
+  after each update, and waited up to 9 seconds. Now these are about 15, with one repetition.
+- **Gateways in a cluster: in an update with many devices, many of them lost their session**, and noticed it only after up to 93
+  seconds. One gateway gets the sessions of all others, but it had place for only `COAP_MAX_SESSIONS`, and all had to arrive in
+  3 seconds: with a tenth of a processor, 2,195 of 4,000 got lost, and with a whole one 9,807 of 16,000. Now none. A moved session
+  needs 4 KB and not 95, so there is place for 10 times `COAP_MAX_SESSIONS`, and the old gateway goes on until all have arrived.
 - Gateway: a gateway that stops wrote "moved" in its log for sessions that had no place at the next one. Now it counts them as
   lost.
 - Gateway: if no function listens at the address, the device gets 5.03 with a time to try again. Before, it got 5.02.

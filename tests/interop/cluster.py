@@ -225,6 +225,9 @@ def main():
             check("no device gets the name of a different one", not wrong, wrong[:3])
             lost = [sum(x != f"2.05 cid=1 small {name}" for x in r) for name, r in results]
             print(f"    questions without a good answer, of 40 for each device in 3 updates: {lost}")
+            # One packet can get lost at the change. But the new gateway has the session at once.
+            rows = [" ".join(r) for _, r in results]
+            check("no device waits for two answers one after the other", not any("timeout timeout" in r for r in rows), lost)
             check("no number and no nonce goes out two times", len(balancer.nonces) > 700 and not balancer.reused, balancer.reused[:3])
 
             # The answer was lost, and then the gateway stopped. The command must not run again.
@@ -248,4 +251,5 @@ def main():
     print("all passed")
 
 
-main()
+if __name__ == "__main__":
+    main()
