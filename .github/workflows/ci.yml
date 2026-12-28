@@ -382,8 +382,10 @@ jobs:
         with:
           toolchain: nightly
           components: miri, rust-src
+      # `timeout` fails with the name of the test that is too slow. The limit of the job says only
+      # "cancelled".
       - run: >
-          cargo miri test --target ${{ matrix.target }} --lib --test codec_properties
+          timeout 25m cargo miri test --target ${{ matrix.target }} --lib --test codec_properties
           --test parser_regressions --test rfc7252_unit_tests --test pockets --test fixed --test model
         env:
           MIRIFLAGS: -Zmiri-disable-isolation

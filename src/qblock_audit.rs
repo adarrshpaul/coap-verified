@@ -197,7 +197,7 @@ fn the_memory_limits_are_exact() {
     };
     let sizes = [1, 10, 25, 49, 50, 51, 99, 100, 101];
     let mut lists: Vec<Vec<(u8, usize)>> = vec![vec![]];
-    for _ in 0..3 {
+    for _ in 0..if cfg!(miri) { 2 } else { 3 } {
         let longer = lists.iter().flat_map(|l| {
             [1, 2]
                 .into_iter()
@@ -229,11 +229,11 @@ fn the_memory_limits_are_exact() {
                 let some = all.iter().filter(|(_, t)| both || !t.2);
                 some.map(|(k, t)| (k.0, t.0)).collect::<Vec<_>>()
             };
-            let text = format!("{old:?} + {size}: {all:?}");
-            assert_eq!(room, fits(&sizes(&old, false), size), "{text}");
-            assert!(!room || fits(&sizes(&all, true), size), "{text}");
-            assert_eq!(sizes(&all, false), sizes(&old, false), "{text}");
-            assert!(!fits(list, size) || all == old, "{text}");
+            let text = || format!("{old:?} + {size}: {all:?}");
+            assert_eq!(room, fits(&sizes(&old, false), size), "{}", text());
+            assert!(!room || fits(&sizes(&all, true), size), "{}", text());
+            assert_eq!(sizes(&all, false), sizes(&old, false), "{}", text());
+            assert!(!fits(list, size) || all == old, "{}", text());
             *if room { &mut yes } else { &mut no } += 1;
         }
     }
