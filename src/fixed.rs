@@ -46,7 +46,7 @@ use core::hash::Hash;
 use crate::block::BlockValue;
 use crate::codec::{CoapEncoder, CoapPacket};
 use crate::error::CoapError;
-use crate::hash::{echo_value, etag_of, same_secret};
+use crate::hash::{echo_value, etag_of, fingerprint, same_secret};
 use crate::message::{Code, MessageId, Type};
 use crate::option::{decode_uint, encode_uint, CoapOption, OptionNumber as N};
 
@@ -125,6 +125,8 @@ impl Reply<'_> {
 struct Slot<P, const PACKET: usize> {
     peer: P,
     mid: u16,
+    /// Of the request, see [`fingerprint`].
+    same: [u8; 8],
     expires: u64,
     len: usize,
     bytes: [u8; PACKET],
@@ -277,8 +279,10 @@ impl<
                 _ => 0,
             };
         }
+        let same = fingerprint(&self.secret, bytes);
         for slot in self.slots.iter().flatten() {
-            if slot.peer == peer && slot.mid == mid && slot.expires > now {
+            let id = slot.peer == peer && slot.mid == mid;
+            if id && slot.same == same && slot.expires > now {
                 let Some(out) = out.get_mut(..slot.len) else {
                     return 0;
                 };
@@ -301,6 +305,7 @@ impl<
             self.slots[slot] = Some(Slot {
                 peer,
                 mid,
+                same,
                 expires: now + life,
                 len: answer,
                 bytes,

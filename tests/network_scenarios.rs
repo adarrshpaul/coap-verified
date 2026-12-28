@@ -354,6 +354,57 @@ fn message_ids_are_free_after_the_exchange_lifetime() {
         .is_none());
 }
 
+/// A sensor with a battery starts again for each reading, and some libraries then begin with the same
+/// message ID each time. The next reading is not a copy of the first one.
+#[test]
+fn a_sensor_that_starts_again_loses_no_reading() {
+    let mut e: Endpoint<u32> = Endpoint::new(trusted(), 1);
+    let mut got = vec![];
+    // The network can also repeat an old one late.
+    for value in ["21.5", "21.5", "21.6", "ALARM", "ALARM", "21.5", "21.6"] {
+        let m = Message::new(Type::Confirmable, Code::POST, 1).payload(value.as_bytes());
+        if let Event::Request(id, r) = e.receive(1, &m.to_vec().unwrap(), 0) {
+            got.push(String::from_utf8(r.payload).unwrap());
+            e.complete(id, &Response::new(Code::CHANGED), 0).unwrap();
+        }
+    }
+    assert_eq!(got, ["21.5", "21.6", "ALARM"]);
+}
+
+/// RFC 7252 section 4.4: the client would ignore a notification with an ID that it knows.
+#[test]
+fn a_busy_server_does_not_use_a_message_id_again_for_one_client() {
+    let config = Config {
+        max_observers: 1,
+        ..trusted()
+    };
+    let mut e: Endpoint<u32> = Endpoint::new(config, 1);
+    let ask = |t| Message::new(t, Code::GET, 1);
+    let watch = ask(Type::Confirmable).option(N::OBSERVE, b"");
+    let Event::Request(id, _) = e.receive(0, &watch.to_vec().unwrap(), 0) else {
+        panic!()
+    };
+    let on = Response::content(0, b"on").option(N::OBSERVE, b"");
+    e.complete(id, &on, 0).unwrap();
+    let observer = e.observers().next().unwrap().0;
+    let notify = |e: &mut Endpoint<u32>| {
+        let (_, bytes) = e.notify(observer, &on, 0).unwrap();
+        let mid = Message::parse(&bytes).unwrap().message_id.0;
+        let ack = Message::new(Type::Acknowledgement, Code::EMPTY, mid);
+        e.receive(0, &ack.to_vec().unwrap(), 0);
+        mid
+    };
+    let first = notify(&mut e);
+    let other = ask(Type::NonConfirmable).to_vec().unwrap();
+    for client in 1..=65_535 {
+        let Event::Request(id, _) = e.receive(client, &other, 0) else {
+            panic!()
+        };
+        e.complete(id, &Response::new(Code::CONTENT), 0).unwrap();
+    }
+    assert_ne!(notify(&mut e), first);
+}
+
 fn block(mid: u16, num: u32, more: bool, payload: &[u8]) -> Vec<u8> {
     let b = BlockValue::new(num, more, 0).unwrap();
     Message::new(Type::Confirmable, Code::PUT, mid)

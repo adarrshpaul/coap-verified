@@ -13,6 +13,7 @@ use alloc::vec::Vec;
 
 use crate::block::BlockValue;
 use crate::endpoint::{ACK_TIMEOUT_MS, EXCHANGE_LIFETIME_MS, MAX_RETRANSMIT};
+use crate::hash::fingerprint;
 use crate::message::{Code, MessageId, Type};
 use crate::option::{decode_uint, encode_uint, OptionNumber as N};
 use crate::owned::{understands, Message, OwnedOption};
@@ -78,9 +79,9 @@ pub struct Client {
     pending: BTreeMap<u64, Pending>,
     out: VecDeque<Vec<u8>>,
     events: VecDeque<ClientEvent>,
-    /// Message IDs of received Confirmable responses, to answer duplicates the same way, and when
-    /// the server can use each one again.
-    seen: VecDeque<(u16, u64)>,
+    /// The received Confirmable responses, to answer duplicates the same way, and when the server can
+    /// use each message ID again.
+    seen: VecDeque<([u8; 8], u64)>,
     /// Confirmable requests that wait for their turn.
     queue: VecDeque<u64>,
     /// Proof of our address for the next request.
@@ -431,9 +432,11 @@ impl Client {
                 return;
             }
         }
+        // The caller knows that this is the server. So no secret is necessary.
+        let same = fingerprint(&[0; 16], bytes);
         if m.msg_type == Type::Confirmable {
             self.seen.retain(|(_, until)| *until > now);
-            if self.seen.iter().any(|(seen, _)| *seen == mid) {
+            if self.seen.iter().any(|(seen, _)| *seen == same) {
                 self.out.push_back(empty(Type::Acknowledgement, mid));
                 return;
             }
@@ -451,7 +454,7 @@ impl Client {
             // A Reset also ends an observation that we do not know (RFC 7641 section 3.6). Nobody
             // keeps it: else a stray message could make us refuse a real one with the same ID.
             let reply = if id.is_some() {
-                self.seen.push_back((mid, now + EXCHANGE_LIFETIME_MS));
+                self.seen.push_back((same, now + EXCHANGE_LIFETIME_MS));
                 Type::Acknowledgement
             } else {
                 Type::Reset

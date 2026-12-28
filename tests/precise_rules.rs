@@ -219,6 +219,25 @@ fn an_acknowledged_request_waits_one_time_for_its_response() {
     assert_eq!(c.event(), Some(ClientEvent::TimedOut(id)));
 }
 
+/// A server that sends many messages can use an ID again too early.
+#[test]
+fn a_new_response_with_a_used_message_id_is_not_lost() {
+    let mut c = new_client();
+    for value in ["1", "2"] {
+        c.send(con(Code::GET, 0, "x"), 0);
+        let mut r = Message::new(Type::Confirmable, Code::CONTENT, 500).payload(value.as_bytes());
+        r.token = one(&mut c).token;
+        for _ in 0..2 {
+            give(&mut c, r.clone(), 0);
+            assert_eq!(one(&mut c).msg_type, Type::Acknowledgement);
+        }
+        let Some(ClientEvent::Response(_, r)) = c.event() else {
+            panic!("no answer {value}")
+        };
+        assert_eq!((r.payload, c.event()), (value.into(), None));
+    }
+}
+
 #[test]
 fn separate_responses_are_acknowledged_each_time_and_given_one_time() {
     let mut c = new_client();

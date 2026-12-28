@@ -17,6 +17,13 @@ pub(crate) fn echo_value<P: Hash + ?Sized>(secret: &[u8; 16], peer: &P, period: 
     h.finish().to_be_bytes()
 }
 
+/// A message that is repeated has the same bytes, and so the same value. A client that restarts can
+/// use a message ID again for a new message.
+pub(crate) fn fingerprint(secret: &[u8; 16], message: &[u8]) -> [u8; 8] {
+    // No period of `echo_value` has this number.
+    echo_value(secret, message, u64::MAX)
+}
+
 /// Compares two secrets. The time does not show where they differ.
 pub(crate) fn same_secret(a: &[u8], b: &[u8]) -> bool {
     let difference = a.iter().zip(b).fold(0, |d, (x, y)| d | (x ^ y));

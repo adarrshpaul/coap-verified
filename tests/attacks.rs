@@ -1108,3 +1108,35 @@ fn many_clients_of_one_network_can_observe_and_wait() {
         assert_eq!(accepted.count(), 300, "observe: {observe}");
     }
 }
+
+/// A computer with many ports proves the address of each one.
+#[test]
+fn many_proofs_of_one_computer_do_not_hide_those_of_others() {
+    let config = Config {
+        max_exchanges: 100,
+        ..Config::default()
+    };
+    let mut server: Endpoint<(u8, u16)> = Endpoint::new(config, 1);
+    let mut proved = |peer| {
+        let ask = |mid| Message::new(Type::Confirmable, Code::GET, mid);
+        let first = ask(1).option(N::OBSERVE, b"").to_vec().unwrap();
+        let Event::Request(id, _) = server.receive(peer, &first, 0) else {
+            panic!()
+        };
+        let (_, bytes) = server
+            .complete(id, &Response::content(0, b"on"), 0)
+            .unwrap();
+        let answer = Message::parse(&bytes).unwrap();
+        let echo = answer.options.iter().find(|(n, _)| *n == N::ECHO).unwrap();
+        let again = ask(2).option(N::ECHO, &echo.1).to_vec().unwrap();
+        let Event::Request(id, _) = server.receive(peer, &again, 0) else {
+            panic!()
+        };
+        server
+            .complete(id, &Response::content(0, b"on"), 0)
+            .unwrap();
+        server.is_trusted(&peer, 0)
+    };
+    assert!((0..1000).all(|port| proved((0, port))));
+    assert!((1..20).all(|device| proved((device, 0))));
+}

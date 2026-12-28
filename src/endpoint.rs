@@ -20,7 +20,7 @@ use core::hash::Hash;
 
 use crate::block::BlockValue;
 use crate::codec::CoapPacket;
-use crate::hash::{echo_value, same_secret};
+use crate::hash::{echo_value, fingerprint, same_secret};
 use crate::message::{Code, Type};
 use crate::option::OptionNumber as N;
 use crate::owned::OwnedOption;
@@ -144,9 +144,15 @@ enum State {
 /// Then the order in which they finished.
 type Place = (bool, u64);
 
+/// The message ID of a request, and its [`fingerprint`].
+type Mid = (u16, [u8; 8]);
+
+/// The fingerprint of a request from a different server: [`Endpoint::restore`] does not know it.
+const ANY: [u8; 8] = [0; 8];
+
 struct Exchange<P> {
     peer: P,
-    mid: u16,
+    mid: Mid,
     ack_at: Option<u64>,
     expires: u64,
     /// Where to store a large response for later blocks.
@@ -356,7 +362,7 @@ pub struct Endpoint<P> {
     exchanges: BTreeMap<u64, Exchange<P>>,
     exchange_bytes: usize,
     observer_bytes: usize,
-    by_mid: BTreeMap<(P, u16), u64>,
+    by_mid: BTreeMap<(P, Mid), u64>,
     finished: BTreeMap<Place, u64>,
     /// The same requests by client: their places in `finished`, and their bytes.
     finished_of: BTreeMap<P, (BTreeSet<Place>, usize)>,
@@ -381,10 +387,12 @@ pub struct Endpoint<P> {
     observer_by_token: BTreeMap<(P, Vec<u8>), u64>,
     /// Peers that proved their address, and until when.
     verified: BTreeMap<P, u64>,
+    /// The same, with the oldest proof first.
+    oldest_proof: BTreeSet<(u64, P)>,
     observe_seq: u32,
     next_id: u64,
     next_place: u64,
-    next_mid: u16,
+    next_mid: [u16; 256],
     random: u64,
     secret: [u8; 16],
 }
@@ -492,10 +500,11 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
             observers: BTreeMap::new(),
             observer_by_token: BTreeMap::new(),
             verified: BTreeMap::new(),
+            oldest_proof: BTreeSet::new(),
             observe_seq: 0,
             next_id: 0,
             next_place: 0,
-            next_mid: (seed >> 16) as u16,
+            next_mid: [0; 256],
             random: seed | 1,
         }
     }
@@ -503,13 +512,15 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
     /// The requests of `peer` that must not run again. Use it to move a client to a different
     /// server. A request that still runs is in the list without a reply.
     pub fn answered(&self, peer: &P, now: u64) -> Vec<Answered> {
-        let of_peer = (peer.clone(), 0)..=(peer.clone(), u16::MAX);
-        let ids = self.by_mid.range(of_peer);
-        let known = ids.filter_map(|(key, id)| Some((key.1, self.exchanges.get(id)?)));
+        let of_peer = (peer.clone(), (0, ANY))..=(peer.clone(), (u16::MAX, [u8::MAX; 8]));
+        let ids = self.by_mid.range(of_peer).map(|(_, id)| *id);
+        // The newest first: `restore` keeps one for each message ID.
+        let ids: BTreeSet<u64> = ids.collect();
+        let known = ids.iter().rev().filter_map(|id| self.exchanges.get(id));
         known
-            .filter(|(_, e)| e.expires > now)
-            .map(|(message_id, e)| Answered {
-                message_id,
+            .filter(|e| e.expires > now)
+            .map(|e| Answered {
+                message_id: e.mid.0,
                 reply: match &e.state {
                     State::Done { reply } => reply.clone(),
                     State::Processing { .. } => None,
@@ -522,23 +533,15 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
     /// proved its address there.
     pub fn restore(&mut self, peer: &P, answered: Vec<Answered>, now: u64) {
         for a in answered {
-            if self.by_mid.contains_key(&(peer.clone(), a.message_id)) {
+            let mid = (a.message_id, ANY);
+            let of_id = (peer.clone(), mid)..=(peer.clone(), (mid.0, [u8::MAX; 8]));
+            if self.by_mid.range(of_id).next().is_some() {
                 continue;
             }
             let size = a.reply.as_ref().map_or(0, Vec::len);
             let state = State::Done { reply: a.reply };
             let peer = peer.clone();
-            self.remember(
-                peer,
-                a.message_id,
-                true,
-                None,
-                None,
-                state,
-                size,
-                false,
-                now,
-            );
+            self.remember(peer, mid, true, None, None, state, size, false, now);
         }
     }
 
@@ -554,10 +557,11 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
     /// Processes one datagram. `now` is a monotonic time in milliseconds.
     pub fn receive(&mut self, peer: P, bytes: &[u8], now: u64) -> Event {
         let header = CoapPacket::parse(bytes).ok();
+        let mid = header.as_ref().map_or(0, |p| p.message_id.0);
+        let mid = (mid, fingerprint(&self.secret, bytes));
         if let Some(p) = &header {
-            let key = (peer.clone(), p.message_id.0);
             if matches!(p.msg_type, Type::Acknowledgement | Type::Reset) {
-                let Some(&id) = self.outgoing_by_mid.get(&key) else {
+                let Some(&id) = self.outgoing_by_mid.get(&(peer, mid.0)) else {
                     return Event::None;
                 };
                 self.drop_outgoing(id);
@@ -570,15 +574,12 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
                     .and_then(|r| self.notify(ObserverId(id), &r, now))
                     .map_or(Event::None, |(_, bytes)| Event::Send(bytes));
             }
-            if let Some(event) = self.duplicate(&key, now) {
+            if let Some(event) = self.duplicate(&peer, mid, now) {
                 return event;
             }
         }
         match classify(bytes, &self.config.policy) {
-            Incoming::Request(request) => {
-                let mid = header.map_or(0, |p| p.message_id.0);
-                self.admit(peer, mid, request, now)
-            }
+            Incoming::Request(request) => self.admit(peer, mid, request, now),
             Incoming::Reply(bytes) => Event::Send(bytes),
             Incoming::Ignore | Incoming::Close => Event::None,
         }
@@ -595,9 +596,8 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
         let Ok(p) = CoapPacket::parse(bytes) else {
             return Event::None;
         };
-        let mid = p.message_id.0;
-        if p.msg_type != Type::NonConfirmable || self.duplicate(&(peer.clone(), mid), now).is_some()
-        {
+        let mid = (p.message_id.0, fingerprint(&self.secret, bytes));
+        if p.msg_type != Type::NonConfirmable || self.duplicate(&peer, mid, now).is_some() {
             return Event::None;
         }
         let Incoming::Request(mut request) = classify(bytes, &self.config.policy) else {
@@ -628,8 +628,13 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
         self.waiting.insert(id, (peer, bytes));
     }
 
-    fn duplicate(&mut self, key: &(P, u16), now: u64) -> Option<Event> {
-        let id = *self.by_mid.get(key)?;
+    fn duplicate(&mut self, peer: &P, mid: Mid, now: u64) -> Option<Event> {
+        let mut key = (peer.clone(), mid);
+        let same = self.by_mid.get(&key).copied();
+        let id = same.or_else(|| {
+            key.1 .1 = ANY;
+            self.by_mid.get(&key).copied()
+        })?;
         let exchange = self.exchanges.get_mut(&id)?;
         if exchange.expires <= now {
             self.forget(id);
@@ -647,12 +652,12 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
                 if let Some(at) = exchange.ack_at.take() {
                     self.timers.remove(&(at, Timer::Ack(id)));
                 }
-                Event::Send(empty(Type::Acknowledgement, key.1))
+                Event::Send(empty(Type::Acknowledgement, mid.0))
             }
         })
     }
 
-    fn admit(&mut self, peer: P, mid: u16, mut request: Request, now: u64) -> Event {
+    fn admit(&mut self, peer: P, mid: Mid, mut request: Request, now: u64) -> Event {
         let unverified = !self.is_verified(&peer, &request, now);
         if self.config.policy.forward {
             // RFC 9175 section 2.3: a proxy removes its own value and forwards that of the server.
@@ -857,18 +862,23 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
     fn answer(
         &mut self,
         peer: P,
-        mid: u16,
+        mid: Mid,
         context: ReplyContext,
         response: &Response,
         unverified: bool,
         now: u64,
     ) -> Event {
-        let fresh = self.message_id();
+        let confirmable = context.is_confirmable();
+        // An acknowledgement has the ID of the request.
+        let fresh = if confirmable {
+            0
+        } else {
+            self.message_id(&peer)
+        };
         let mut bytes = context.reply(response, &self.config.policy, fresh);
         if unverified && bytes.len() > UNVERIFIED_LIMIT {
             bytes = context.reply(response, &small(&self.config.policy), fresh);
         }
-        let confirmable = context.is_confirmable();
         let state = State::Done {
             reply: (confirmable && !bytes.is_empty()).then(|| bytes.clone()),
         };
@@ -894,7 +904,7 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
     fn remember(
         &mut self,
         peer: P,
-        mid: u16,
+        mid: Mid,
         confirmable: bool,
         ack_at: Option<u64>,
         store_as: Option<TransferKey<P>>,
@@ -1074,17 +1084,19 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
         response: &Response,
         now: u64,
     ) -> Option<(P, Vec<u8>)> {
-        let fresh = self.message_id();
         let peer = self.exchanges.get(&id.0)?.peer.clone();
         let challenge = self.challenge(&peer, now);
         let first = (peer.clone(), Vec::new());
         let observing = self.observer_by_token.range(first..);
         let observing = observing.take_while(|(k, _)| k.0 == peer).count();
         // Another registration with the same token can have finished in the meantime.
-        let token = match &self.exchanges.get(&id.0)?.state {
-            State::Processing { context, .. } => context.token().to_vec(),
+        let (token, has_id) = match &self.exchanges.get(&id.0)?.state {
+            State::Processing { context, acked, .. } => {
+                (context.token().to_vec(), context.is_confirmable() && !acked)
+            }
             State::Done { .. } => return None,
         };
+        let fresh = if has_id { 0 } else { self.message_id(&peer) };
         let same_token = self.observer_by_token.get(&(peer.clone(), token)).copied();
         let owner = self.owner(&peer);
         let size = match &self.exchanges.get(&id.0)?.state {
@@ -1157,7 +1169,7 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
         let cut = context.is_cut(response, policy);
         let (bytes, reply) = if separate {
             let bytes = context.reply_as(response, policy, Type::Confirmable, fresh);
-            (bytes, Some(empty(Type::Acknowledgement, exchange.mid)))
+            (bytes, Some(empty(Type::Acknowledgement, exchange.mid.0)))
         } else {
             let bytes = context.reply(response, policy, fresh);
             let reply = (context.is_confirmable() && !bytes.is_empty()).then(|| bytes.clone());
@@ -1295,7 +1307,7 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
             let key = transfer_key(&peer, Code::FETCH, &observer.request.options);
             self.keep(key, &response, false, now);
         }
-        let mid = self.message_id();
+        let mid = self.message_id(&peer);
         let bytes = context.reply_as(&response, &self.config.policy, Type::Confirmable, mid);
         if last {
             self.cancel(id);
@@ -1311,18 +1323,25 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
     /// this before [`Endpoint::receive`] for each datagram of the peer.
     pub fn trust(&mut self, peer: P, now: u64) {
         const VERIFIED_MS: u64 = 300_000;
-        if self.verified.len() >= self.config.max_exchanges {
-            self.verified.retain(|_, until| *until > now);
+        self.distrust(&peer);
+        // The newest proof always gets a place. A client that lost its place must only repeat the proof.
+        while let Some((until, old)) = self.oldest_proof.first() {
+            if *until > now && self.verified.len() < self.config.max_exchanges {
+                break;
+            }
+            self.verified.remove(old);
+            self.oldest_proof.pop_first();
         }
-        if self.verified.len() < self.config.max_exchanges || self.verified.contains_key(&peer) {
-            self.verified.insert(peer, now + VERIFIED_MS);
-        }
+        self.oldest_proof.insert((now + VERIFIED_MS, peer.clone()));
+        self.verified.insert(peer, now + VERIFIED_MS);
     }
 
     /// Ends the effect of [`Endpoint::trust`], for example when the address of a DTLS session
     /// changed.
     pub fn distrust(&mut self, peer: &P) {
-        self.verified.remove(peer);
+        if let Some(until) = self.verified.remove(peer) {
+            self.oldest_proof.remove(&(until, peer.clone()));
+        }
     }
 
     /// Who sent this request. `None`: it is too old.
@@ -1363,7 +1382,7 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
         response: &Response,
         now: u64,
     ) -> Vec<u8> {
-        let mid = self.message_id();
+        let mid = self.message_id(peer);
         let bytes = crate::qblock::response_bytes(Type::Confirmable, mid, token, response);
         self.next_id += 1;
         self.send_reliably(self.next_id - 1, peer.clone(), mid, bytes.clone(), now);
@@ -1415,7 +1434,7 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
                         e.ack_at = None;
                         if let State::Processing { acked, .. } = &mut e.state {
                             *acked = true;
-                            out.push((e.peer.clone(), empty(Type::Acknowledgement, e.mid)));
+                            out.push((e.peer.clone(), empty(Type::Acknowledgement, e.mid.0)));
                         }
                     }
                 }
@@ -1453,9 +1472,14 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
         }
     }
 
-    pub(crate) fn message_id(&mut self) -> u16 {
-        self.next_mid = self.next_mid.wrapping_add(1);
-        self.next_mid
+    /// A client must not get the same ID two times in 247 seconds (RFC 7252 section 4.4). With one
+    /// counter for all clients, that is 265 messages per second. So each of the 256 counters is for
+    /// some of them. The start is secret, or a client could guess the IDs of the others.
+    pub(crate) fn message_id(&mut self, peer: &P) -> u16 {
+        let [counter, high, low, ..] = echo_value(&self.secret, peer, u64::MAX);
+        let next = &mut self.next_mid[usize::from(counter)];
+        *next = next.wrapping_add(1);
+        next.wrapping_add(u16::from_be_bytes([high, low]))
     }
 
     /// 0 to 1000 ms: ACK_RANDOM_FACTOR is 1.5. The generator is xorshift64.

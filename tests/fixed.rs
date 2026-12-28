@@ -99,6 +99,16 @@ fn a_repeated_post_runs_once_and_gets_the_same_answer() {
 }
 
 #[test]
+fn a_client_that_starts_again_can_use_its_message_ids_again() {
+    let mut n = Node::new();
+    let post = |body: &[u8]| con(Code::POST, 1, "reverse").payload(body);
+    for (body, answer) in [(b"on ", b" no"), (b"off", b"ffo"), (b"on ", b" no")] {
+        assert_eq!(n.give(1, &post(body), 0).unwrap().payload, answer);
+    }
+    assert_eq!(n.calls, 2, "the last one was a copy of the first one");
+}
+
+#[test]
 fn without_memory_no_change_can_run_twice() {
     let mut n = Node::verified();
     let put = |mid| con(Code::PUT, mid, "reverse");

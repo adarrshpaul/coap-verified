@@ -10,7 +10,7 @@ use libfuzzer_sys::fuzz_target;
 fuzz_target!(|data: &[u8]| {
     let mut server = FixedServer::<u8, 6, 200, 2, 300, 3>::new(1);
     let (mut rest, mut now, mut out) = (data, 0u64, [0; 200]);
-    let mut ran: HashMap<(u8, u16), u64> = HashMap::new();
+    let mut ran: HashMap<(u8, &[u8]), u64> = HashMap::new();
     while let [what, len, tail @ ..] = rest {
         let (bytes, tail) = tail.split_at(usize::from(*len).min(tail.len()));
         rest = tail;
@@ -23,7 +23,7 @@ fuzz_target!(|data: &[u8]| {
                 } else {
                     145_000
                 };
-                let before = ran.insert((peer, p.message_id.0), now + life);
+                let before = ran.insert((peer, bytes), now + life);
                 assert!(before.is_none_or(|until| until <= now), "ran again");
             }
             reply.observe = Some(1);

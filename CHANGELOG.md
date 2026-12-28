@@ -46,6 +46,13 @@
   feature `algorithms`. Now they are erased.
 
 ### Fixed
+- **A sensor that starts again no longer loses readings.** Some libraries for small devices begin with the same message ID
+  each time. The server then took the next reading for a copy of the first one, for 4 minutes: it answered 2.04 and did not
+  call your handler. Now a copy must also have the same bytes. `FixedServer` and `Client` had the same fault.
+- A server with more than 265 messages each second to all its clients used a message ID again too early, and a client could
+  ignore a notification. Now each client has its own numbers.
+- `Endpoint` always remembers the newest proof of an address. Before, one computer with 10,000 ports could fill the list, and all
+  new clients had to prove their address again for each request.
 - The gateway remembers 100,000 requests. Before, with more than 40 commands each second, a command that a device repeated
   after some minutes could run again.
 - Gateway: if no function listens at the address, the device gets 5.03 with a time to try again. Before, it got 5.02.

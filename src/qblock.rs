@@ -367,15 +367,15 @@ impl<P: Ord + Clone + Hash> QServer<P> {
             blocks(&m.options, N::Q_BLOCK1),
             blocks(&m.options, N::Q_BLOCK2),
         ) else {
-            return self.refuse(&m, Code::BAD_REQUEST);
+            return self.refuse(&peer, &m, Code::BAD_REQUEST);
         };
         if mixed || q1.len() > 1 {
-            return self.refuse(&m, Code::BAD_OPTION);
+            return self.refuse(&peer, &m, Code::BAD_OPTION);
         }
         let ascending = q2.windows(2).all(|w| w[0].num() < w[1].num());
         let same_size = q2.windows(2).all(|w| w[0].szx() == w[1].szx());
         if !ascending || !same_size || q2.len() > MAX_PAYLOADS as usize {
-            return self.refuse(&m, Code::BAD_REQUEST);
+            return self.refuse(&peer, &m, Code::BAD_REQUEST);
         }
         m.options.retain(|(n, _)| *n != N::Q_BLOCK2);
         let mut upload = None;
@@ -415,7 +415,7 @@ impl<P: Ord + Clone + Hash> QServer<P> {
         let later = blocks.as_ref().is_some_and(|b| !b.1.is_empty());
         if later && !matches!(m.code, Code::GET | Code::FETCH) {
             // The request must not run again only to make its response again.
-            return self.refuse(&m, Code::REQUEST_ENTITY_INCOMPLETE);
+            return self.refuse(&peer, &m, Code::REQUEST_ENTITY_INCOMPLETE);
         }
         if !q2.is_empty() {
             m.options.retain(|(n, _)| *n != N::OBSERVE);
@@ -461,22 +461,22 @@ impl<P: Ord + Clone + Hash> QServer<P> {
     ) -> Result<Vec<u8>, Event> {
         let size = first(&m.options, N::SIZE1).and_then(decode_uint);
         let (Some(size), Some(_)) = (size, first(&m.options, N::REQUEST_TAG)) else {
-            return Err(self.refuse(m, Code::BAD_REQUEST));
+            return Err(self.refuse(peer, m, Code::BAD_REQUEST));
         };
         let size = size as usize;
         let confirmable = m.msg_type == Type::Confirmable;
         if !self.uploads.contains_key(key) {
             if size > self.config.max_body {
-                return Err(self.refuse(m, Code::REQUEST_ENTITY_TOO_LARGE));
+                return Err(self.refuse(peer, m, Code::REQUEST_ENTITY_TOO_LARGE));
             }
             // The list of blocks also needs memory.
             let cost = size + size.div_ceil(block.size()) + message_size(m);
             let used = self.uploads.iter().map(|(k, u)| (&k.0, u.size));
             if !has_space(used, peer, cost, &self.config) {
-                return Err(self.refuse(m, Code::SERVICE_UNAVAILABLE));
+                return Err(self.refuse(peer, m, Code::SERVICE_UNAVAILABLE));
             }
             let Some(receiver) = Receiver::new(size, block.szx(), now) else {
-                return Err(self.refuse(m, Code::BAD_REQUEST));
+                return Err(self.refuse(peer, m, Code::BAD_REQUEST));
             };
             let upload = Upload {
                 receiver,
@@ -508,7 +508,7 @@ impl<P: Ord + Clone + Hash> QServer<P> {
         let step = u.receiver.insert(block, &m.payload, now).filter(|_| fits);
         let Some(step) = step else {
             self.uploads.remove(key);
-            return Err(self.refuse(m, Code::BAD_REQUEST));
+            return Err(self.refuse(peer, m, Code::BAD_REQUEST));
         };
         u.last = m.clone();
         u.last.payload.clear();
@@ -532,7 +532,7 @@ impl<P: Ord + Clone + Hash> QServer<P> {
             Step::Wait | Step::GiveUp => return Err(Event::None),
         };
         let token = m.token.clone();
-        Err(Event::Send(self.non(&token, &response)))
+        Err(Event::Send(self.non(peer, &token, &response)))
     }
 
     /// Continues a stored response. False if there is none.
@@ -684,25 +684,25 @@ impl<P: Ord + Clone + Hash> QServer<P> {
             let bytes = if confirmable {
                 self.endpoint.push_reliably(&peer, &token, &r, now)
             } else {
-                self.non(&token, &r)
+                self.non(&peer, &token, &r)
             };
             out.push((peer, bytes));
         }
         out
     }
 
-    fn non(&mut self, token: &[u8], r: &Response) -> Vec<u8> {
-        let mid = self.endpoint.message_id();
+    fn non(&mut self, peer: &P, token: &[u8], r: &Response) -> Vec<u8> {
+        let mid = self.endpoint.message_id(peer);
         response_bytes(Type::NonConfirmable, mid, token, r)
     }
 
-    fn refuse(&mut self, m: &Message, code: Code) -> Event {
+    fn refuse(&mut self, peer: &P, m: &Message, code: Code) -> Event {
         let r = Response::new(code);
         Event::Send(match m.msg_type {
             Type::Confirmable => {
                 response_bytes(Type::Acknowledgement, m.message_id.0, &m.token, &r)
             }
-            _ => self.non(&m.token, &r),
+            _ => self.non(peer, &m.token, &r),
         })
     }
 }

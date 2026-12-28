@@ -21,9 +21,9 @@ this page does not exist.
 | 4.2 | Never answer an Acknowledgement or a Reset | `a_reset_or_ack_never_causes_an_answer` |
 | 4.2 | Retransmission with a timeout that doubles, 4 times | `retransmission_times`, `client_retransmission_times` |
 | 4.3 | A bad Non-confirmable message is ignored | `a_bad_non_request_is_dropped`, `a_non_confirmable_request_with_an_unknown_critical_option_gets_no_answer` |
-| 4.4 | A message ID is not used again within 247 seconds | Server: `message_ids_are_free_after_the_exchange_lifetime`. **Open** above about 265 messages per second to the same peer: the 65,536 numbers are not enough |
+| 4.4 | A message ID is not used again within 247 seconds | Server: `message_ids_are_free_after_the_exchange_lifetime`, `a_busy_server_does_not_use_a_message_id_again_for_one_client`. **Open** above about 265 messages per second to the same peer: the 65,536 numbers are not enough. Our server and client then still see a new message, because its bytes are different |
 | 4.4 | An Acknowledgement or Reset must match ID and address | `an_acknowledgement_is_for_the_message_with_its_id`. Your program checks the address for the client |
-| 4.5 | A repeated request does not run again | `a_repeated_post_runs_once_and_gets_the_same_answer`, `heavy_loss_never_runs_a_request_twice`, `many_reads_cannot_cause_a_second_run_of_a_command`. **Open** if the table is full of commands |
+| 4.5 | A repeated request does not run again | `a_repeated_post_runs_once_and_gets_the_same_answer`, `heavy_loss_never_runs_a_request_twice`, `many_reads_cannot_cause_a_second_run_of_a_command`. **Open** if the table is full of commands. A copy has the same ID and the same bytes. The RFC looks only at the ID, but some small devices start again with the same one: `a_sensor_that_starts_again_loses_no_reading` |
 | 4.7 | One request without an answer at a time (NSTART) | `the_client_does_not_flood_the_server` |
 | 4.7 | At most 1 byte per second to a silent peer (PROBING_RATE) | **Open**: your program must limit Non-confirmable requests |
 | 4.8.1 | No smaller ACK_TIMEOUT | It is a constant: `client_retransmission_times` |
