@@ -275,6 +275,8 @@ resource "aws_ecs_task_definition" "gateway" {
     ]
     environment = [
       { name = "COAPS_LISTEN", value = "0.0.0.0:5684" },
+      # A session needs about 95 KB, and a full memory of requests 150 MB. With more memory above, permit more.
+      { name = "COAP_MAX_SESSIONS", value = "2000" },
       { name = "COAP_ADMIN_LISTEN", value = "0.0.0.0:9090" },
       { name = "COAP_CLUSTER_LISTEN", value = "0.0.0.0:5685" },
       { name = "COAP_CLUSTER_PEERS", value = "gateway.${var.name}.internal:5685" },

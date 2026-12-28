@@ -115,7 +115,9 @@ extra_routes = [
 - **Network address translation:** if a router gives a sleeping device a new port, the session continues if the device uses
   DTLS Connection IDs, also with several gateways. `coap_address_changes_total` counts the
   sessions that moved. Each device with a DTLS session has its own `COAP_RATE`. New devices behind one address, or
-  in one IPv6 network (/64), share one.
+  in one IPv6 network (/64), share one. Packets that go to another gateway of the cluster share one more.
+- **Memory:** each session needs about 95 KB. The AWS module permits 2,000 sessions for each task of 512 MB. For more, raise
+  `memory` and `COAP_MAX_SESSIONS` together.
 - **Many devices:** the secret stores of AWS and Google Cloud have a limit of 64 KiB, about 1,000 devices with keys. For more, run
   the gateway with X.509 certificates (`COAP_TLS_*`). The modules do not set that up. To refuse a certificate
   before it ends, put its name into the file `COAP_REVOKED_FILE`. The gateway reads it each 2 seconds and closes the session.

@@ -450,3 +450,41 @@ fn a_recorded_cookie_soon_has_no_use() {
         assert_eq!(answer[13] != 3, good, "after {wait} ms");
     }
 }
+
+/// One computer returns the cookie from many ports, and never ends a handshake.
+#[test]
+fn one_client_cannot_take_all_places_for_handshakes() {
+    let mut s = server(Limits {
+        handshakes: 20,
+        ..Limits::default()
+    });
+    s.set_owner(|address| address / 1000);
+    let mut c = client(0);
+    let mut connected = false;
+    for step in 0..4 {
+        let now = 450 * step;
+        for port in 0..30 {
+            let mut stranger = client(0);
+            for _ in 0..2 {
+                while let Some(d) = stranger.transmit() {
+                    s.receive(1000 + 30 * step as u32 + port, &d, now);
+                }
+                while let Some((_, d)) = s.transmit() {
+                    stranger.receive(&d, 0);
+                    // Only the question for a cookie gets an answer.
+                    if d[13] != 3 {
+                        while stranger.transmit().is_some() {}
+                    }
+                }
+            }
+        }
+        while let Some(d) = c.transmit() {
+            s.receive(1, &d, now);
+        }
+        while let Some((_, d)) = s.transmit() {
+            c.receive(&d, now);
+        }
+        connected |= std::iter::from_fn(|| c.event()).any(|e| e == ClientEvent::Connected);
+    }
+    assert!(connected);
+}

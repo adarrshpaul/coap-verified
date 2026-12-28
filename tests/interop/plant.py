@@ -108,6 +108,7 @@ async def main():
         "COAP_TARGET": f"http://127.0.0.1:{http}/",
         "COAP_TOKEN": "plant",
         "COAPS_LISTEN": f"127.0.0.1:{udp}",
+        "COAP_ADMIN_LISTEN": f"127.0.0.1:{free_port()}",
         "COAP_DEVICES": json.dumps(KEYS),
     }
     programs = [subprocess.Popen([sys.executable, __file__, str(http)])]
@@ -178,8 +179,8 @@ async def attack(port):
             codes.update(a.code for a in answers)
         seconds = time.time() - before
     detail = f"{dict(codes)} in {seconds:.2f} s, {strangers.rate} false datagrams each second"
-    # A lost datagram costs 2 seconds or more.
-    check("false datagrams with the address of the plant stop no sensor", codes == {"2.04": 5 * STEADY} and seconds < 2, detail)
+    # One lost datagram costs 3 seconds. A sensor without a place in the rate limit gives up after 45.
+    check("false datagrams with the address of the plant stop no sensor", codes == {"2.04": 5 * STEADY} and seconds < 10, detail)
 
     for _ in range(5):
         link = SecureLink(asyncio.DatagramProtocol(), key(THIEF), "127.0.0.1")

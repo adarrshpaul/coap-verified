@@ -211,10 +211,7 @@ impl UdpEndpoint {
             ..Config::default()
         };
         let mut endpoint = Endpoint::new(config, u128::from_be_bytes(secret));
-        endpoint.set_owner(|peer: &String| match peer.split_once(' ') {
-            Some((_, name)) if !name.is_empty() => shared::owner(name),
-            _ => peer.clone(),
-        });
+        endpoint.set_owner(|peer: &String| shared::owner(peer));
         Ok(Self(endpoint))
     }
 

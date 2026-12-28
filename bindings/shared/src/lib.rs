@@ -300,15 +300,18 @@ pub(crate) fn message_from(v: &Value) -> Result<Message> {
     })
 }
 
-/// Who pays for the memory of a peer of [`Endpoint`](coap_verified::endpoint::Endpoint): the device
-/// with this name, or the network of this address. Then one client with many sessions or ports
-/// cannot take the places of all others.
-pub fn owner(name: &str) -> String {
+/// Who pays for the memory of a peer of [`Endpoint`](coap_verified::endpoint::Endpoint) or
+/// `DtlsServer`. A peer is a number, a space, and the name of the device or its address. The answer
+/// is this name, or the network of this address. Then one client with many sessions or ports cannot
+/// take the places of all others. Without a name, each peer is a different client.
+pub fn owner(peer: &str) -> String {
+    let name = peer.split_once(' ').map_or(peer, |(_, name)| name);
     let address = name.split('%').next().and_then(|a| a.parse().ok());
-    address.map_or_else(
-        || name.into(),
-        |a| coap_verified::uri::network(a).to_string(),
-    )
+    match address {
+        Some(a) => coap_verified::uri::network(a).to_string(),
+        None if name.is_empty() => peer.into(),
+        None => name.into(),
+    }
 }
 
 #[cfg(test)]
@@ -316,8 +319,10 @@ mod tests {
     #[test]
     fn addresses_of_one_network_have_one_owner() {
         let owner = super::owner;
-        assert_eq!(owner("2001:db8::1"), owner("2001:db8::2%en0"));
-        assert_ne!(owner("192.0.2.1"), owner("192.0.2.2"));
-        assert_eq!(owner("lamp 7"), "lamp 7");
+        assert_eq!(owner("1 2001:db8::1"), owner("2 2001:db8::2%en0"));
+        assert_eq!(owner("1 192.0.2.1"), owner("192.0.2.1"));
+        assert_ne!(owner("1 192.0.2.1"), owner("1 192.0.2.2"));
+        assert_eq!(owner("7 the lamp"), owner("8 the lamp"));
+        assert_ne!(owner("7 "), owner("8 "));
     }
 }

@@ -1040,3 +1040,37 @@ fn one_stolen_key_cannot_end_the_large_answers_of_others() {
     }
     assert_eq!(post((1, 0), 2, 1, 2000), Some(Code::CONTENT));
 }
+
+/// One key with many sessions, and requests that never end or observations.
+#[test]
+fn one_stolen_key_cannot_take_all_places_for_requests_and_observations() {
+    for observe in [false, true] {
+        let mut server = devices(Config {
+            verify_addresses: false,
+            max_exchanges: 400,
+            max_observers: 400,
+            ..Config::default()
+        });
+        let mut get = |peer| {
+            let mut m = Message::new(Type::Confirmable, Code::GET, 1);
+            if observe {
+                m = m.option(N::OBSERVE, b"");
+            }
+            let Event::Request(id, _) = server.receive(peer, &m.to_vec().unwrap(), 0) else {
+                return false;
+            };
+            if !observe {
+                return true;
+            }
+            let r = Response::content(0, b"on").option(N::OBSERVE, b"");
+            let (_, bytes) = server.complete(id, &r, 0).unwrap();
+            let answer = Message::parse(&bytes).unwrap();
+            // A client that cannot observe still gets the value.
+            assert_eq!(answer.code, Code::CONTENT);
+            answer.options.iter().any(|(n, _)| *n == N::OBSERVE)
+        };
+        let thief = (0..1000).filter(|i| get((0, *i))).count();
+        assert_eq!(thief, 100, "observe: {observe}");
+        assert!((1..4).all(|device| get((device, 0))));
+    }
+}

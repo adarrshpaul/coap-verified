@@ -475,6 +475,7 @@ pub struct DtlsServer<P> {
     own: Option<Certificate>,
     checker: Option<Arc<Checker>>,
     limits: Limits,
+    owner: fn(&P) -> P,
     clock: Clock,
     handshakes: HashMap<P, Handshake>,
     sessions: HashMap<SessionId, Session<P>>,
@@ -559,6 +560,7 @@ impl<P: Clone + Eq + Hash> DtlsServer<P> {
             own: None,
             checker: None,
             limits,
+            owner: P::clone,
             clock: Clock::new(now),
             handshakes: HashMap::new(),
             sessions: HashMap::new(),
@@ -595,6 +597,11 @@ impl<P: Clone + Eq + Hash> DtlsServer<P> {
         self.config = settings.build()?;
         self.own = Some(own.clone());
         Ok(self)
+    }
+
+    /// Says which addresses are the same client, see [`Endpoint::set_owner`](crate::endpoint::Endpoint::set_owner).
+    pub fn set_owner(&mut self, owner: fn(&P) -> P) {
+        self.owner = owner;
     }
 
     /// Open sessions.
@@ -713,7 +720,8 @@ impl<P: Clone + Eq + Hash> DtlsServer<P> {
 
     /// Makes place for one more handshake. A young one of a device that returned its cookie stays:
     /// when many devices connect at the same moment, else none of them would ever finish.
-    fn has_place(&mut self) -> bool {
+    /// The client with the most handshakes gives a place to one with fewer.
+    fn has_place(&mut self, from: &P) -> bool {
         if self.handshakes.len() < self.limits.handshakes.max(1) {
             return true;
         }
@@ -721,9 +729,22 @@ impl<P: Clone + Eq + Hash> DtlsServer<P> {
             .handshakes
             .iter()
             .min_by_key(|(_, h)| (h.verified, h.started));
-        let ends = oldest.filter(|(_, h)| {
-            !h.verified || self.clock.now.saturating_sub(h.started) >= HANDSHAKE_IS_SLOW
+        let false_one = oldest.filter(|(_, h)| !h.verified);
+        let mut used = HashMap::new();
+        for address in self.handshakes.keys() {
+            *used.entry((self.owner)(address)).or_insert(0) += 1;
+        }
+        let own = used.get(&(self.owner)(from)).copied().unwrap_or(0);
+        let most = used.iter().max_by_key(|(_, count)| **count);
+        let most = most.filter(|(_, count)| **count > own + 1);
+        let of_most = most.and_then(|(owner, _)| {
+            let all = self.handshakes.iter();
+            let its = all.filter(|(address, _)| (self.owner)(address) == *owner);
+            its.min_by_key(|(_, h)| h.started)
         });
+        let slow =
+            oldest.filter(|(_, h)| self.clock.now.saturating_sub(h.started) >= HANDSHAKE_IS_SLOW);
+        let ends = false_one.or(of_most).or(slow);
         let ends = ends.map(|(address, _)| address.clone());
         ends.is_some_and(|a| self.handshakes.remove(&a).is_some())
     }
@@ -764,7 +785,7 @@ impl<P: Clone + Eq + Hash> DtlsServer<P> {
         let ends = failed || out.connected || other || asked;
         if !ends && !goes_on {
             self.handshakes.remove(&from);
-            if !self.has_place() {
+            if !self.has_place(&from) {
                 // The device repeats its message.
                 return;
             }

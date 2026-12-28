@@ -43,7 +43,11 @@ impl From<reqwest::Error> for Failure {
         if e.is_timeout() {
             Self::Timeout
         } else if e.is_connect() {
-            // It got nothing, so it did not run.
+            // It got nothing, so it did not run. The address or the certificate can also be wrong.
+            eprintln!(
+                "error: no connection to the function: {:?}",
+                e.without_url()
+            );
             Self::Busy
         } else {
             // The URL can contain a secret. Keep it out of the log.

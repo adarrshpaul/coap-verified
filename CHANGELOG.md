@@ -19,7 +19,10 @@
 - **Gateway: datagrams with the false address of a plant stopped its sensors**, because they used the rate limit of that address.
   Now each device with a session has its own limit of `COAP_RATE`.
 - **One stolen key with many sessions could stop the uploads of all others**, and push out their remembered commands. All
-  sessions of a device, and without DTLS all ports of a network, now share the part of one client. New: `Endpoint::set_owner`.
+  sessions of a device, and without DTLS all ports of a network, now share the part of one client, also for slow requests and
+  observations: a quarter of the places. New: `Endpoint::set_owner` and `DtlsServer::set_owner`.
+- **Gateway on AWS: one stolen key could open sessions until the task had no memory.** A session needs about 95 KB, so the
+  default of 10,000 sessions did not fit in 512 MB. The module now sets `COAP_MAX_SESSIONS` to 2,000.
 - **Proxy: one client could stop the name lookups of all others** with names that have a slow DNS server. In TypeScript and
   Python, a client now has two lookups at a time, and all share an answer for 30 seconds. While two names of clients without an
   address proof are open, the next such client gets 4.01 with an Echo option, also in Rust. New: `uri::network` and `Endpoint::peer`.

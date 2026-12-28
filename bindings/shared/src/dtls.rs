@@ -110,7 +110,7 @@ fn locked(keys: &Keys) -> MutexGuard<'_, BTreeMap<Vec<u8>, Vec<u8>>> {
     keys.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The address of a device is a text that only the other language understands.
+/// The address of a device is a text: the port, a space, and the IP address.
 struct Server {
     dtls: DtlsServer<String>,
     keys: Keys,
@@ -129,6 +129,7 @@ impl Server {
         let keys = Keys::default();
         let list = keys.clone();
         let mut dtls = DtlsServer::new(limits, move |id| locked(&list).get(id).cloned(), now)?;
+        dtls.set_owner(|address: &String| crate::owner(address));
         let ca = optional(&v, "client_ca", roots)?;
         match optional(&v, "certificate", certificate)? {
             Some(own) => dtls = dtls.with_certificate(&own, ca.as_ref())?,

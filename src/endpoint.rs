@@ -366,6 +366,9 @@ pub struct Endpoint<P> {
     unverified: (usize, usize),
     /// The requests in progress of each peer.
     busy: BTreeMap<P, BTreeSet<u64>>,
+    /// The number and the bytes of those requests, and of the observations, of each owner.
+    busy_of: BTreeMap<P, (usize, usize)>,
+    observers_of: BTreeMap<P, (usize, usize)>,
     outgoing: BTreeMap<u64, Outgoing<P>>,
     outgoing_by_mid: BTreeMap<(P, u16), u64>,
     /// Answers to multicast requests that wait for their random time.
@@ -387,14 +390,40 @@ pub struct Endpoint<P> {
     secret: [u8; 16],
 }
 
+/// One more place of `size` bytes for this owner.
+fn take<P: Ord>(used: &mut BTreeMap<P, (usize, usize)>, owner: P, size: usize) {
+    let (count, bytes) = used.entry(owner).or_default();
+    *count += 1;
+    *bytes += size;
+}
+
+fn give_back<P: Ord>(used: &mut BTreeMap<P, (usize, usize)>, owner: &P, size: usize) {
+    if let Some((count, bytes)) = used.get_mut(owner) {
+        *count -= 1;
+        *bytes -= size;
+        if *count == 0 {
+            used.remove(owner);
+        }
+    }
+}
+
 impl<P: Ord + Clone + Hash> Endpoint<P> {
     /// Says which peers are the same client, for example all sessions of one device, or all ports of
     /// one [`network`](crate::uri::network): `owner` gives the same value for them. When memory is
-    /// full, all of them together get the share of one client. Call it before the first datagram.
+    /// full, all of them together get the share of one client. They never get more than a quarter of the
+    /// places for requests in progress, and for observations. Call it before the first datagram.
     pub fn set_owner(&mut self, owner: fn(&P) -> P) {
         self.uploads.owner = owner;
         self.responses.owner = owner;
         self.fetched.owner = owner;
+    }
+
+    /// One owner can have a quarter of the places, but each peer can always have its own ones.
+    fn has_share(&self, used: Option<&(usize, usize)>, places: usize, size: usize) -> bool {
+        used.is_none_or(|(count, bytes)| {
+            *count < self.config.max_per_peer
+                || *count < places / 4 && bytes + size <= self.config.max_exchange_bytes / 4
+        })
     }
 
     fn owner(&self, peer: &P) -> P {
@@ -419,6 +448,8 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
             finished_unverified: BTreeMap::new(),
             unverified: (0, 0),
             busy: BTreeMap::new(),
+            busy_of: BTreeMap::new(),
+            observers_of: BTreeMap::new(),
             outgoing: BTreeMap::new(),
             outgoing_by_mid: BTreeMap::new(),
             waiting: BTreeMap::new(),
@@ -642,6 +673,8 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
 
         // Before the last block ends the upload, because the client will try again.
         let busy = self.busy.get(&peer).map_or(0, BTreeSet::len) >= self.config.max_per_peer;
+        let used = self.busy_of.get(&self.owner(&peer));
+        let busy = busy || !self.has_share(used, self.config.max_exchanges, 0);
         if busy && !block1.is_some_and(BlockValue::more) {
             return Event::None;
         }
@@ -696,6 +729,7 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
     /// The client cancels, or is gone, before the first answer. Else the observation would start
     /// after that. Without a token, this is for all requests of the peer.
     fn cancel_waiting(&mut self, peer: &P, token: Option<&[u8]>) {
+        let owner = self.owner(peer);
         for id in self.busy.get(peer).into_iter().flatten() {
             let Some(e) = self.exchanges.get_mut(id) else {
                 continue;
@@ -710,6 +744,9 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
                 let size = observe.take().as_ref().map_or(0, request_size);
                 e.size -= size;
                 self.exchange_bytes -= size;
+                if let Some((_, bytes)) = self.busy_of.get_mut(&owner) {
+                    *bytes -= size;
+                }
                 if e.unverified {
                     self.unverified.1 -= size;
                 }
@@ -841,6 +878,11 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
         if size > max_bytes {
             return None;
         }
+        let owner = self.owner(&peer);
+        let busy = matches!(state, State::Processing { .. });
+        if busy && !self.has_share(self.busy_of.get(&owner), max, size) {
+            return None;
+        }
         // False addresses can use half of the table. So they cannot make this server forget
         // the newest requests of real clients, which would then run again if they are repeated.
         while unverified
@@ -876,6 +918,7 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
             finished = true;
         } else {
             self.busy.entry(peer.clone()).or_default().insert(id);
+            take(&mut self.busy_of, owner, size);
         }
         self.by_mid.insert((peer.clone(), mid), id);
         self.exchange_bytes += size;
@@ -941,7 +984,9 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
     }
 
     /// One request of this peer is no longer in progress.
-    fn idle(&mut self, peer: &P, id: u64) {
+    fn idle(&mut self, peer: &P, id: u64, size: usize) {
+        let owner = self.owner(peer);
+        give_back(&mut self.busy_of, &owner, size);
         if let Some(ids) = self.busy.get_mut(peer) {
             ids.remove(&id);
             if ids.is_empty() {
@@ -955,7 +1000,7 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
             return;
         };
         if matches!(e.state, State::Processing { .. }) {
-            self.idle(&e.peer, id);
+            self.idle(&e.peer, id, e.size);
         }
         self.exchange_bytes -= e.size;
         if e.unverified {
@@ -1012,6 +1057,13 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
             State::Done { .. } => return None,
         };
         let same_token = self.observer_by_token.get(&(peer.clone(), token)).copied();
+        let owner = self.owner(&peer);
+        let size = match &self.exchanges.get(&id.0)?.state {
+            State::Processing { observe, .. } => observe.as_ref().map_or(0, request_size),
+            State::Done { .. } => 0,
+        };
+        let used = self.observers_of.get(&owner);
+        let has_share = self.has_share(used, self.config.max_observers, size);
         let mut replaced = None;
         let mut outgoing = id.0;
         let exchange = self.exchanges.get_mut(&id.0)?;
@@ -1023,12 +1075,12 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
         else {
             return None;
         };
-        let observer_size = observe.as_ref().map_or(0, request_size);
         let accepted = response.code.class == 2
             && response.options.iter().any(|(n, _)| *n == N::OBSERVE)
             && self.observers.len() < self.config.max_observers
             && observing < self.config.max_per_peer
-            && self.observer_bytes + observer_size <= self.config.max_exchange_bytes;
+            && has_share
+            && self.observer_bytes + size <= self.config.max_exchange_bytes;
         let observe = observe.take().filter(|_| accepted);
         let mut response = response.clone();
         response.options.retain(|(n, _)| *n != N::OBSERVE);
@@ -1039,9 +1091,10 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
                 peer: exchange.peer.clone(),
                 next: None,
                 request,
-                size: observer_size,
+                size,
             };
-            self.observer_bytes += observer_size;
+            self.observer_bytes += size;
+            take(&mut self.observers_of, owner, size);
             let key = (exchange.peer.clone(), context.token().to_vec());
             replaced = same_token;
             // A Reset or no answer to a separate response also ends the observation.
@@ -1097,7 +1150,7 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
             self.keep(key, response, unverified, now);
         }
         self.finish(id.0, command);
-        self.idle(&peer, id.0);
+        self.idle(&peer, id.0, before);
         if let Some(old) = replaced {
             self.cancel(ObserverId(old));
         }
@@ -1168,6 +1221,8 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
     /// Ends an observation without a message to the client.
     pub fn cancel(&mut self, id: ObserverId) {
         if let Some(o) = self.observers.remove(&id.0) {
+            let owner = self.owner(&o.peer);
+            give_back(&mut self.observers_of, &owner, o.size);
             let key = (o.peer, o.request.context.token().to_vec());
             if self.observer_by_token.get(&key) == Some(&id.0) {
                 self.observer_by_token.remove(&key);

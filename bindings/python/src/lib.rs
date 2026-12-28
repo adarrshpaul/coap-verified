@@ -164,11 +164,7 @@ impl UdpEndpoint {
             ..Config::default()
         };
         let mut endpoint = Endpoint::new(config, secret);
-        endpoint.set_owner(|peer: &Peer| match peer.0.split_once(' ') {
-            Some((_, name)) if !name.is_empty() => (coap_verified_shared::owner(name), 0),
-            Some(_) => peer.clone(),
-            None => (coap_verified_shared::owner(&peer.0), 0),
-        });
+        endpoint.set_owner(|peer: &Peer| (coap_verified_shared::owner(&peer.0), 0));
         Self(endpoint)
     }
 

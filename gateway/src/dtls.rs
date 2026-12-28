@@ -9,6 +9,7 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use coap_verified::hello::Hello;
+use coap_verified::uri::network;
 use openssl::error::ErrorStack;
 use openssl::ex_data::Index;
 use openssl::hash::MessageDigest;
@@ -531,16 +532,29 @@ impl Dtls {
     /// Makes place for one more handshake. A young one of a device that returned its cookie stays:
     /// when a whole plant connects at the same moment, else none of them would ever finish. A device
     /// without a place repeats its hello.
-    fn has_place(&mut self, now: Instant) -> bool {
+    /// The network with the most handshakes gives a place to one with fewer.
+    fn has_place(&mut self, peer: Route, now: Instant) -> bool {
         if self.handshakes.len() < MAX_HANDSHAKES {
             return true;
         }
         let info = self.info;
         let all = self.handshakes.iter();
         let oldest = all.min_by_key(|(_, h)| (h.verified(info), h.started));
-        let ends = oldest.filter(|(_, h)| {
-            !h.verified(info) || now.duration_since(h.started) >= HANDSHAKE_IS_SLOW
+        let false_one = oldest.filter(|(_, h)| !h.verified(info));
+        let mut used = HashMap::new();
+        for r in self.handshakes.keys() {
+            *used.entry(network(r.peer.ip())).or_insert(0) += 1;
+        }
+        let own = used.get(&network(peer.peer.ip())).copied().unwrap_or(0);
+        let most = used.iter().max_by_key(|(_, count)| **count);
+        let most = most.filter(|(_, count)| **count > own + 1);
+        let of_most = most.and_then(|(owner, _)| {
+            let all = self.handshakes.iter();
+            let its = all.filter(|(r, _)| network(r.peer.ip()) == *owner);
+            its.min_by_key(|(_, h)| h.started)
         });
+        let slow = oldest.filter(|(_, h)| now.duration_since(h.started) >= HANDSHAKE_IS_SLOW);
+        let ends = false_one.or(of_most).or(slow);
         let ends = ends.map(|(a, _)| *a);
         ends.is_some_and(|a| self.handshakes.remove(&a).is_some())
     }
@@ -571,7 +585,7 @@ impl Dtls {
             self.handshakes.remove(&peer);
         }
         if !self.handshakes.contains_key(&peer) {
-            if !self.has_place(now) {
+            if !self.has_place(peer, now) {
                 return out;
             }
             let Ok(mut tls) = self.connection(peer) else {
@@ -1187,6 +1201,39 @@ mod tests {
         let mut part = first_hello();
         part[24] -= 1;
         assert_eq!(s.payer(&addr(4), &part), Payer::Stranger);
+    }
+
+    /// One computer returns the cookie from many ports, and never ends a handshake.
+    #[test]
+    fn one_address_cannot_take_all_places_for_handshakes() {
+        let (mut s, start) = (server(10), Instant::now());
+        let from = |port| Route::from(std::net::SocketAddr::from(([198, 51, 100, 1], port)));
+        let mut c = client("a", &KEY, "PSK-AES128-CCM8");
+        let (strange, mut port) = (first_hello(), 0);
+        for step in 0..6 {
+            let now = start + Duration::from_millis(450 * step);
+            let done = c.connect().is_ok();
+            for _ in 0..1200 {
+                port += 1;
+                // With the cookie for this port, at the place after the empty session ID.
+                let cookie = cookie(&s.cookie_key, from(port), 0).unwrap();
+                let mut d = strange.clone();
+                d[60] = cookie.len() as u8;
+                d.splice(61..61, cookie);
+                for at in [12, 16, 24] {
+                    d[at] += 32;
+                }
+                s.receive(from(port), &d, now);
+            }
+            assert!(s.handshakes.len() >= MAX_HANDSHAKES - 1);
+            for d in std::mem::take(&mut c.get_mut().output) {
+                let out = s.receive(addr(1), &d, now);
+                c.get_mut().input.extend(out.datagrams);
+            }
+            assert!(step < 3 || done);
+        }
+        assert_eq!(s.len(), 1);
+        assert!(s.handshakes.len() <= MAX_HANDSHAKES);
     }
 
     #[test]
