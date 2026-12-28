@@ -28,7 +28,9 @@ fn a_clock_that_jumps_back_breaks_nothing() {
     let (mut server, mut client) = (trusting(), Client::new(1, 10_000));
     let mut now = 10_000_000;
     let mut answers = 0;
-    for round in 0..200u64 {
+    // The emulator of CI needs a second or more for each round.
+    let rounds = if cfg!(miri) { 20 } else { 200 };
+    for round in 0..rounds {
         client.send(get(0), now);
         // One hour back, then forward again.
         now = if round % 2 == 0 {
@@ -59,7 +61,7 @@ fn a_clock_that_jumps_back_breaks_nothing() {
             answers += u32::from(matches!(e, ClientEvent::Response(..)));
         }
     }
-    assert_eq!(answers, 200);
+    assert_eq!(answers, rounds);
     while let Some(at) = server.next_deadline() {
         server.poll(at);
     }
