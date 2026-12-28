@@ -510,8 +510,12 @@ impl Dtls {
     /// A session that this datagram can belong to. A device with a connection ID must use it (RFC 9146
     /// section 3).
     fn session_of(&self, peer: &Route, datagram: &[u8]) -> Option<SessionId> {
-        if datagram.first() == Some(&cid::TLS12_CID) {
-            return cid::of(datagram).and_then(|c| self.by_cid.get(&c).copied());
+        // A device that did not get our last message of the handshake sends its own again. There, the
+        // records without an ID come first.
+        let mut records = cid::records(datagram, cid::LEN).into_iter();
+        let id = records.find_map(cid::of);
+        if id.is_some() || datagram.first() == Some(&cid::TLS12_CID) {
+            return id.and_then(|c| self.by_cid.get(&c).copied());
         }
         let id = self.by_address.get(peer).copied();
         id.filter(|id| self.sessions.get(id).is_some_and(|s| s.link.is_none()))
@@ -993,6 +997,8 @@ fn who(
 
 #[cfg(test)]
 mod tests {
+    use coap_verified::dtls::{ClientEvent, DtlsClient};
+
     use super::*;
 
     const KEY: [u8; 16] = [7; 16];
@@ -1336,6 +1342,37 @@ mod tests {
         }
         assert_eq!(s.len(), 1);
         assert!(s.handshakes.len() <= MAX_HANDSHAKES);
+    }
+
+    /// Our own client: it uses a connection ID, and OpenSSL cannot.
+    #[test]
+    fn a_device_that_did_not_get_our_last_message_gets_it_again() {
+        let (mut s, now) = (server(10), Instant::now());
+        let mut c = DtlsClient::new(b"a", &KEY, 0).unwrap();
+        let mut answers = 0;
+        for _ in 0..3 {
+            while let Some(d) = c.transmit() {
+                for answer in s.receive(addr(1), &d, now).datagrams {
+                    answers += 1;
+                    // Question for the cookie, hello of the server, end of the handshake.
+                    if answers != 3 {
+                        c.receive(&answer, 0);
+                    }
+                }
+            }
+        }
+        assert_eq!((answers, s.len(), c.event()), (3, 1, None));
+        let later = c.next_deadline().unwrap();
+        c.poll(later);
+        let again = c.transmit().unwrap();
+        assert!(matches!(s.payer(&addr(1), &again), Payer::Device(_)));
+        for answer in s.receive(addr(1), &again, now).datagrams {
+            c.receive(&answer, later);
+        }
+        assert_eq!(c.event(), Some(ClientEvent::Connected));
+        assert!(c.send(b"hi", later));
+        let out = s.receive(addr(1), &c.transmit().unwrap(), now);
+        assert_eq!(out.messages[0].1, b"hi");
     }
 
     #[test]
