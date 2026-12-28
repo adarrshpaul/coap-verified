@@ -106,9 +106,19 @@ fn audit(e: &Endpoint<u8>) {
             assert!(list.iter().filter(|t| t.0 == *peer).count() <= c.max_per_peer);
         }
     }
-    assert!(e.exchanges.len() <= c.max_exchanges && e.verified.len() <= c.max_exchanges);
-    let proofs = e.verified.iter().map(|(peer, until)| (*until, *peer));
-    assert_eq!(e.oldest_proof, proofs.collect());
+    assert!(e.exchanges.len() <= c.max_exchanges && e.proofs.all.len() <= c.max_exchanges);
+    let proofs = || e.proofs.all.iter();
+    let of_peer = proofs().map(|(n, (peer, _))| (*peer, *n)).collect();
+    assert_eq!(e.proofs.of_peer, of_peer, "one proof for each peer");
+    let mut of_owner = BTreeMap::<u8, BTreeSet<u64>>::new();
+    for (n, (peer, _)) in proofs() {
+        of_owner.entry(e.owner(peer)).or_default().insert(*n);
+    }
+    let most = of_owner.iter();
+    let most = most.map(|(owner, its)| (its.len(), Reverse(*its.first().unwrap()), *owner));
+    assert_eq!(e.proofs.most, most.collect(), "owners by count");
+    assert_eq!(e.proofs.of_owner, of_owner, "proofs of an owner");
+    assert!(proofs().is_sorted_by_key(|(_, (_, until))| *until));
     assert_eq!(e.outgoing.len(), e.outgoing_by_mid.len());
     let timers = e.exchanges.len()
         + e.exchanges.values().filter(|x| x.ack_at.is_some()).count()
@@ -313,7 +323,54 @@ fn a_proof_of_address_has_a_limited_life() {
     assert_eq!(known(&mut e, 3), [true, false, true], "the oldest one goes");
     assert_eq!(known(&mut e, 300_002), [false, false, true]);
     e.trust(2, 300_003);
-    assert_eq!(e.verified.len(), 1, "old ones need no memory");
+    assert_eq!(e.proofs.all.len(), 1, "old ones need no memory");
+}
+
+/// The same rule with a list that is searched each time, which is slow but simple.
+#[test]
+fn proofs_are_the_same_as_in_a_simple_list() {
+    const MAX: usize = 12;
+    let (seeds, steps): (u64, u32) = if cfg!(miri) { (2, 60) } else { (40, 2000) };
+    let mut ended = [0, 0];
+    for seed in 1..=seeds {
+        let mut random = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let mut below = |n: u64| {
+            random ^= random << 13;
+            random ^= random >> 7;
+            random ^= random << 17;
+            (random >> 11) % n
+        };
+        let mut proofs = Proofs::<u8>::new();
+        proofs.owner = |peer| peer / 8;
+        let (mut simple, mut now) = (Vec::<(u8, u64)>::new(), 0);
+        for _ in 0..steps {
+            // The first owner has the most peers.
+            let peers = [8, 40][below(2) as usize];
+            let peer = below(peers) as u8;
+            now += below(30);
+            simple.retain(|(p, _)| *p != peer);
+            if below(8) == 0 {
+                proofs.remove(&peer);
+            } else {
+                proofs.insert(peer, now + 200, MAX, now);
+                simple.push((peer, now + 200));
+                simple.retain(|(_, until)| *until > now);
+                while simple.len() > MAX {
+                    let count = |p: u8| simple.iter().filter(|(q, _)| q / 8 == p / 8).count();
+                    let most = simple.iter().map(|(p, _)| count(*p)).max().unwrap();
+                    let old = simple.iter().position(|(p, _)| count(*p) == most).unwrap();
+                    ended[usize::from(old > 0)] += 1;
+                    simple.remove(old);
+                }
+            }
+            for p in 0..40 {
+                let valid = simple.iter().any(|(q, until)| *q == p && *until > now);
+                assert_eq!(proofs.is_valid(&p, now), valid, "{p} at {now}, seed {seed}");
+            }
+            assert!(proofs.all.len() <= MAX && proofs.of_owner.len() == proofs.most.len());
+        }
+    }
+    assert!(cfg!(miri) || ended.iter().all(|n| *n > 500), "{ended:?}");
 }
 
 /// RFC 7252 section 4.8: the first repeat after 2 to 3 seconds, and then two times as long.

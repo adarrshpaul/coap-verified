@@ -16,6 +16,7 @@
 
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
+use core::cmp::Reverse;
 use core::hash::Hash;
 
 use crate::block::BlockValue;
@@ -385,16 +386,102 @@ pub struct Endpoint<P> {
     fetched: Transfers<P, Response>,
     observers: BTreeMap<u64, Observer<P>>,
     observer_by_token: BTreeMap<(P, Vec<u8>), u64>,
-    /// Peers that proved their address, and until when.
-    verified: BTreeMap<P, u64>,
-    /// The same, with the oldest proof first.
-    oldest_proof: BTreeSet<(u64, P)>,
+    proofs: Proofs<P>,
     observe_seq: u32,
     next_id: u64,
     next_place: u64,
     next_mid: [u16; 256],
     random: u64,
     secret: [u8; 16],
+}
+
+/// Peers that proved their address. Each proof has a number, and a later one has a higher number.
+struct Proofs<P> {
+    of_peer: BTreeMap<P, u64>,
+    /// The peer, and the end of its proof.
+    all: BTreeMap<u64, (P, u64)>,
+    of_owner: BTreeMap<P, BTreeSet<u64>>,
+    /// The owners: the last one has the most proofs. Of two with the same count, it has the oldest.
+    most: BTreeSet<(usize, Reverse<u64>, P)>,
+    next: u64,
+    /// See [`Endpoint::set_owner`].
+    owner: fn(&P) -> P,
+}
+
+impl<P: Ord + Clone> Proofs<P> {
+    fn new() -> Self {
+        Self {
+            of_peer: BTreeMap::new(),
+            all: BTreeMap::new(),
+            of_owner: BTreeMap::new(),
+            most: BTreeSet::new(),
+            next: 0,
+            owner: P::clone,
+        }
+    }
+
+    fn is_valid(&self, peer: &P, now: u64) -> bool {
+        let proof = self.of_peer.get(peer).and_then(|n| self.all.get(n));
+        proof.is_some_and(|(_, until)| *until > now)
+    }
+
+    /// The newest proof always gets a place. When there are more than `max`, the owner with the most
+    /// loses its oldest one. So one computer with many addresses cannot end the proofs of others.
+    fn insert(&mut self, peer: P, until: u64, max: usize, now: u64) {
+        let n = self.next;
+        self.next += 1;
+        let old = self.of_peer.insert(peer.clone(), n);
+        self.change(&peer, |its| {
+            if let Some(old) = old {
+                its.remove(&old);
+            }
+            its.insert(n);
+        });
+        if let Some(old) = old {
+            self.all.remove(&old);
+        }
+        self.all.insert(n, (peer, until));
+        while let Some((oldest, (_, until))) = self.all.first_key_value() {
+            let n = match self.most.last() {
+                _ if *until <= now => oldest,
+                Some((_, Reverse(n), _)) if self.all.len() > max => n,
+                _ => return,
+            };
+            let Some((peer, _)) = self.all.get(n) else {
+                return;
+            };
+            let peer = peer.clone();
+            self.remove(&peer);
+        }
+    }
+
+    fn remove(&mut self, peer: &P) {
+        if let Some(n) = self.of_peer.remove(peer) {
+            self.all.remove(&n);
+            self.change(peer, |its| {
+                its.remove(&n);
+            });
+        }
+    }
+
+    /// Changes the list of the owner of `peer`, and the place of this owner in `most`.
+    fn change(&mut self, peer: &P, change: impl FnOnce(&mut BTreeSet<u64>)) {
+        let owner = (self.owner)(peer);
+        let its = self.of_owner.entry(owner.clone()).or_default();
+        let count = its.len();
+        if let Some(n) = its.first() {
+            self.most.remove(&(count, Reverse(*n), owner.clone()));
+        }
+        change(its);
+        match its.first() {
+            Some(n) => {
+                self.most.insert((its.len(), Reverse(*n), owner));
+            }
+            None => {
+                self.of_owner.remove(&owner);
+            }
+        }
+    }
 }
 
 /// The number and the bytes of the things that each owner has, and of all together.
@@ -453,11 +540,13 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
     /// Says which peers are the same client, for example all sessions of one device, or all ports of
     /// one [`network`](crate::uri::network): `owner` gives the same value for them. When memory is
     /// full, all of them together get the share of one client. They cannot take the last quarter of
-    /// the places for requests in progress, and for observations. Call it before the first datagram.
+    /// the places for requests in progress, and for observations. The client with the most proven
+    /// addresses loses its oldest proof first. Call this before the first datagram.
     pub fn set_owner(&mut self, owner: fn(&P) -> P) {
         self.uploads.owner = owner;
         self.responses.owner = owner;
         self.fetched.owner = owner;
+        self.proofs.owner = owner;
     }
 
     fn can_wait(&self, owner: &P, size: usize) -> bool {
@@ -499,8 +588,7 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
             fetched: Transfers::new(),
             observers: BTreeMap::new(),
             observer_by_token: BTreeMap::new(),
-            verified: BTreeMap::new(),
-            oldest_proof: BTreeSet::new(),
+            proofs: Proofs::new(),
             observe_seq: 0,
             next_id: 0,
             next_place: 0,
@@ -1323,25 +1411,15 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
     /// this before [`Endpoint::receive`] for each datagram of the peer.
     pub fn trust(&mut self, peer: P, now: u64) {
         const VERIFIED_MS: u64 = 300_000;
-        self.distrust(&peer);
-        // The newest proof always gets a place. A client that lost its place must only repeat the proof.
-        while let Some((until, old)) = self.oldest_proof.first() {
-            if *until > now && self.verified.len() < self.config.max_exchanges {
-                break;
-            }
-            self.verified.remove(old);
-            self.oldest_proof.pop_first();
-        }
-        self.oldest_proof.insert((now + VERIFIED_MS, peer.clone()));
-        self.verified.insert(peer, now + VERIFIED_MS);
+        let max = self.config.max_exchanges;
+        // A client that lost its place must only repeat the proof.
+        self.proofs.insert(peer, now + VERIFIED_MS, max, now);
     }
 
     /// Ends the effect of [`Endpoint::trust`], for example when the address of a DTLS session
     /// changed.
     pub fn distrust(&mut self, peer: &P) {
-        if let Some(until) = self.verified.remove(peer) {
-            self.oldest_proof.remove(&(until, peer.clone()));
-        }
+        self.proofs.remove(peer);
     }
 
     /// Who sent this request. `None`: it is too old.
@@ -1362,7 +1440,7 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
 
     /// The peer proved its address earlier, or no proof is necessary.
     pub fn is_trusted(&self, peer: &P, now: u64) -> bool {
-        !self.config.verify_addresses || self.verified.get(peer).is_some_and(|until| *until > now)
+        !self.config.verify_addresses || self.proofs.is_valid(peer, now)
     }
 
     pub(crate) fn remembers(&self, id: ExchangeId) -> bool {
