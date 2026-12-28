@@ -10,6 +10,7 @@ import pathlib
 import random
 import shutil
 import socket
+import struct
 import sys
 import time
 
@@ -70,6 +71,16 @@ def wait_for(port, process, seconds=30):
             except ConnectionRefusedError:
                 time.sleep(0.05)
     raise SystemExit("our server did not start")
+
+
+def hello(parts=False, cookie=b""):
+    """The first message of a handshake. `parts`: it says that more of it follows."""
+    body = b"\xfe\xfd" + os.urandom(32) + bytes([0, len(cookie)]) + cookie + b"\0\2\xc0\xa8\1\0"
+    size = struct.pack(">I", len(body))[1:]
+    whole = struct.pack(">I", len(body) + parts)[1:]
+    number = bool(cookie)
+    message = b"\1" + whole + bytes([0, number, 0, 0, 0]) + size + body
+    return b"\x16\xfe\xfd" + bytes(7) + bytes([number]) + struct.pack(">H", len(message)) + message
 
 
 class Relay(asyncio.DatagramProtocol):

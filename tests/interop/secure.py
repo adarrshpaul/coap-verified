@@ -17,7 +17,7 @@ import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-from programs import free_port
+from programs import free_port, hello
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 CLIENT = next(
@@ -166,10 +166,21 @@ def limits(url):
     devices = json.dumps({"sensor-1": KEY})
     g = Gateway(routes, COAP_DEVICES=devices, COAP_RATE=20, COAP_DRAIN=10)
     try:
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-            for _ in range(500):
-                s.sendto(b"\x16junk", ("127.0.0.1", g.udp))
-        wait_until("rate limit", lambda: g.metric("coap_rate_limited_total") > 300)
+        with socket.socket(type=socket.SOCK_DGRAM) as s:
+            s.settimeout(5)
+            s.connect(("127.0.0.1", g.udp))
+            s.send(hello())
+            question = s.recv(2000)
+            # Nobody pays for a datagram without this proof of the address: it can be false.
+            proven = hello(cookie=question[28 : 28 + question[27]])
+
+            def flood():
+                # A busy computer loses datagrams if there are too many at once.
+                for _ in range(50):
+                    s.send(proven)
+                return g.metric("coap_rate_limited_total") > 300
+
+            wait_until("rate limit", flood)
         check("a flood is limited", True)
         time.sleep(1.1)
         check("service continues after the flood", g.ask("me") == "sensor-1")

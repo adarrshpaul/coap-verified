@@ -26,7 +26,7 @@ import time
 
 from coap_verified import App, RequestError, SharedKey, connect, encode
 from coap_verified._dtls import SecureLink
-from programs import ROOT, free_port, wait_for
+from programs import ROOT, free_port, hello, wait_for
 
 SENSORS, NEW, STEADY = 1500, 20, 20
 TOTAL = SENSORS + NEW + STEADY + 10
@@ -59,16 +59,6 @@ def check(name, ok, detail=""):
     print("ok  " if ok else "FAIL", name, detail, flush=True)
     if not ok:
         raise SystemExit(1)
-
-
-def hello(parts=False, cookie=b""):
-    """The first message of a handshake. `parts`: it says that more of it follows."""
-    body = b"\xfe\xfd" + os.urandom(32) + bytes([0, len(cookie)]) + cookie + b"\0\2\xc0\xa8\1\0"
-    size = struct.pack(">I", len(body))[1:]
-    whole = struct.pack(">I", len(body) + parts)[1:]
-    number = bool(cookie)
-    message = b"\1" + whole + bytes([0, number, 0, 0, 0]) + size + body
-    return b"\x16\xfe\xfd" + bytes(7) + bytes([number]) + struct.pack(">H", len(message)) + message
 
 
 class Strangers:
