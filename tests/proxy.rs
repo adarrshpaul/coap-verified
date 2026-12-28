@@ -671,7 +671,7 @@ fn the_question_of_the_server_goes_to_the_client() {
 #[test]
 fn false_addresses_cannot_start_many_name_lookups() {
     let mut proxy = Proxy::<u8, String>::new(Settings::default(), 7);
-    let mut send = |proxy: &mut Proxy<u8, String>, who: u8, uri: &str, echo: Option<Vec<u8>>| {
+    let send = |proxy: &mut Proxy<u8, String>, who: u8, uri: &str, echo: Option<Vec<u8>>| {
         let mut m = get(uri);
         m.message_id.0 = u16::from(who) + if echo.is_some() { 1000 } else { 0 };
         m.options.extend(echo.map(|v| (N::ECHO, v)));
