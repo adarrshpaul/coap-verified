@@ -1070,7 +1070,41 @@ fn one_stolen_key_cannot_take_all_places_for_requests_and_observations() {
             answer.options.iter().any(|(n, _)| *n == N::OBSERVE)
         };
         let thief = (0..1000).filter(|i| get((0, *i))).count();
-        assert_eq!(thief, 100, "observe: {observe}");
+        assert_eq!(thief, 300, "observe: {observe}");
         assert!((1..4).all(|device| get((device, 0))));
+    }
+}
+
+/// All clients behind one router are one owner. Without an attack, they can use most places.
+#[test]
+fn many_clients_of_one_network_can_observe_and_wait() {
+    for observe in [false, true] {
+        let mut server: Endpoint<u32> = Endpoint::new(
+            Config {
+                verify_addresses: false,
+                max_exchanges: 400,
+                max_observers: 400,
+                ..Config::default()
+            },
+            1,
+        );
+        server.set_owner(|_| 0);
+        let accepted = (0..300).filter(|peer| {
+            let mut m = Message::new(Type::Confirmable, Code::GET, 1);
+            if observe {
+                m = m.option(N::OBSERVE, b"");
+            }
+            let Event::Request(id, _) = server.receive(*peer, &m.to_vec().unwrap(), 0) else {
+                return false;
+            };
+            if !observe {
+                return true;
+            }
+            let r = Response::content(0, b"on").option(N::OBSERVE, b"");
+            let (_, bytes) = server.complete(id, &r, 0).unwrap();
+            let answer = Message::parse(&bytes).unwrap();
+            answer.options.iter().any(|(n, _)| *n == N::OBSERVE)
+        });
+        assert_eq!(accepted.count(), 300, "observe: {observe}");
     }
 }

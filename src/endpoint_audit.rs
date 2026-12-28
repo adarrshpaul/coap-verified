@@ -33,16 +33,15 @@ fn audit(e: &Endpoint<u8>) {
         assert_eq!(x.size, real, "size of an exchange");
     }
     assert_eq!(e.busy, busy, "requests in progress");
-    let mut of = [BTreeMap::new(), BTreeMap::new()];
+    let (mut busy_of, mut observers_of) = (Used::new(), Used::new());
     for x in e.exchanges.values() {
         if matches!(x.state, State::Processing { .. }) {
-            take(&mut of[0], e.owner(&x.peer), x.size);
+            busy_of.take(e.owner(&x.peer), x.size);
         }
     }
     for o in e.observers.values() {
-        take(&mut of[1], e.owner(&o.peer), o.size);
+        observers_of.take(e.owner(&o.peer), o.size);
     }
-    let [busy_of, observers_of] = of;
     assert_eq!(e.busy_of, busy_of, "requests in progress of an owner");
     assert_eq!(e.observers_of, observers_of, "observations of an owner");
     let all = || e.exchanges.values();
