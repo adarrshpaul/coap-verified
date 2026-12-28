@@ -1,7 +1,7 @@
 //! Tests of the private parts: lists of missing blocks, timers, and the order of repetitions.
 
 use super::*;
-use alloc::vec;
+use alloc::{format, vec};
 
 #[test]
 fn a_list_of_missing_blocks_has_the_bytes_of_the_rfc() {
@@ -206,20 +206,35 @@ fn the_memory_limits_are_exact() {
         let longer: Vec<_> = longer.collect();
         lists = [lists.clone(), longer].concat();
     }
+    let fits = |list: &[(u8, usize)], size: usize| {
+        let own: Vec<usize> = list.iter().filter(|e| e.0 == 1).map(|e| e.1).collect();
+        let all: usize = list.iter().map(|e| e.1).sum();
+        let half = own.is_empty() || 2 * (own.iter().sum::<usize>() + size) <= 100;
+        list.len() < 3 && own.len() < 2 && all + size <= 100 && half
+    };
     let (mut yes, mut no) = (0, 0);
-    for list in &lists {
-        for size in sizes {
-            let own: Vec<usize> = list.iter().filter(|e| e.0 == 1).map(|e| e.1).collect();
-            let all: usize = list.iter().map(|e| e.1).sum();
-            let half = own.is_empty() || 2 * (own.iter().sum::<usize>() + size) <= 100;
-            let expected = list.len() < 3 && own.len() < 2 && all + size <= 100 && half;
-            let used = list.iter().map(|(p, s)| (p, *s));
-            assert_eq!(
-                has_space(used, &1, size, &config),
-                expected,
-                "{list:?} + {size}"
-            );
-            *if expected { &mut yes } else { &mut no } += 1;
+    for (list, size) in lists.iter().flat_map(|l| sizes.map(|s| (l, s))) {
+        // Each set of finished ones. These can go, but only if there is no space.
+        for finished in 0..1u32 << list.len() {
+            let mut all: BTreeMap<_, _> = (0u8..)
+                .zip(list)
+                .map(|(i, &(peer, size))| {
+                    let key = transfer_key(&peer, Code::GET, &[(1, vec![i])]);
+                    (key, (size, u64::from(i), finished >> i & 1 == 1))
+                })
+                .collect();
+            let old = all.clone();
+            let room = make_room(&mut all, &1, size, &config, |t| *t);
+            let sizes = |all: &BTreeMap<TransferKey<u8>, (usize, u64, bool)>, both: bool| {
+                let some = all.iter().filter(|(_, t)| both || !t.2);
+                some.map(|(k, t)| (k.0, t.0)).collect::<Vec<_>>()
+            };
+            let text = format!("{old:?} + {size}: {all:?}");
+            assert_eq!(room, fits(&sizes(&old, false), size), "{text}");
+            assert!(!room || fits(&sizes(&all, true), size), "{text}");
+            assert_eq!(sizes(&all, false), sizes(&old, false), "{text}");
+            assert!(!fits(list, size) || all == old, "{text}");
+            *if room { &mut yes } else { &mut no } += 1;
         }
     }
     assert!(yes > 100 && no > 100);
@@ -785,4 +800,16 @@ fn a_client_counts_its_time_from_the_start() {
     let first = NON_RECEIVE_TIMEOUT_MS;
     let expected: Vec<_> = (0..=NON_MAX_RETRANSMIT).map(|n| first << n).collect();
     assert_eq!(waits, expected);
+}
+
+/// The endpoint forgets such a request, so this layer must do the same.
+#[test]
+fn a_request_that_the_program_never_answers_does_not_stay() {
+    let mut s = QServer::<u8>::new(Config::default(), 1);
+    s.endpoint().trust(1, 0);
+    let m = Message::new(Type::Confirmable, Code::GET, 1).option(N::Q_BLOCK2, &[0x0e]);
+    let event = s.receive(1, &m.to_vec().unwrap(), 0);
+    assert!(matches!(event, Event::Request(..)));
+    s.poll(300_000);
+    assert!(s.wanted.is_empty());
 }

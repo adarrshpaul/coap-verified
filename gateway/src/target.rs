@@ -61,6 +61,9 @@ impl Targets {
         let client = Client::builder()
             .timeout(timeout)
             .redirect(redirect::Policy::none())
+            // A server can end an idle connection just when a request is on its way, and then nobody
+            // knows if the request ran. gunicorn does that after 2 s, Node and uvicorn after 5 s.
+            .pool_idle_timeout(Duration::from_secs(1))
             .build()?;
         Ok(Self {
             client,
@@ -194,6 +197,35 @@ mod tests {
         // The function stops in the middle.
         let (response, _) = ask(&drip(WHOLE, ms(1), 4)).await;
         assert_eq!(response.code, Code::BAD_GATEWAY);
+    }
+
+    /// Such a server cannot tell if the request came too late, so the gateway must not send it.
+    #[tokio::test]
+    async fn an_old_connection_gets_no_request() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                std::thread::spawn(move || {
+                    let _ = stream.read(&mut [0; 4096]);
+                    let head = b"HTTP/1.1 200 OK\r\ncontent-length: 4\r\n\r\n";
+                    let _ = stream.write_all(&[&head[..], &[0x60, 0x44, 0, 1]].concat());
+                    // Ends the connection when the next request comes.
+                    let _ = stream.read(&mut [0; 1]);
+                });
+            }
+        });
+        let route = Route {
+            path: Vec::new(),
+            url: url.parse().unwrap(),
+            token: None,
+        };
+        let targets = Targets::new(vec![route], Duration::from_secs(5), 65_536).unwrap();
+        for _ in 0..2 {
+            assert_eq!(ask(&targets).await.0.code, Code::CHANGED);
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+        }
     }
 
     #[test]

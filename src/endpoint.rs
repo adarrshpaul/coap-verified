@@ -1365,6 +1365,10 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
         !self.config.verify_addresses || self.verified.get(peer).is_some_and(|until| *until > now)
     }
 
+    pub(crate) fn remembers(&self, id: ExchangeId) -> bool {
+        self.exchanges.contains_key(&id.0)
+    }
+
     /// The sender address of this request can be false.
     pub(crate) fn is_unproven(&self, id: ExchangeId) -> bool {
         self.exchanges.get(&id.0).is_some_and(|e| e.unverified)

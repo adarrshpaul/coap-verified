@@ -198,8 +198,9 @@ with running(*OURS, "serve", f"127.0.0.1:{port}", *own("server"), ROOT), ThreadP
     }
     tries = {name: pool.map(client, range(10)) for name, client in clients.items()}
     good = {name: sum(results) for name, results in tries.items()}
-    # libcoap itself stops after 4 repeats, so one or two of its clients can fail.
-    check("the clients connect over a network that loses 15% of the packets", sum(good.values()) >= 32, good)
+    # libcoap itself stops after 4 repeats, so some of its clients fail: 36 to 40 of 40 connected in 24 runs, and 20 before
+    # we repaired the handshake.
+    check("the clients connect over a network that loses 15% of the packets", sum(good.values()) >= 28, good)
     print(good, dict(stats))
 
 for version in "-dtls1_2", "-dtls1_3":

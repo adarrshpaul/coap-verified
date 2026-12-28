@@ -808,6 +808,22 @@ fn a_large_notification_is_the_first_block() {
     }
 }
 
+/// RFC 7959 section 2.6. A small device has no space for more.
+#[test]
+fn a_notification_has_the_block_size_that_the_client_wants() {
+    let mut n = Node::verified();
+    let m = con(Code::GET, 1, "small").option(N::OBSERVE, &[]);
+    n.ask(m.option(N::BLOCK2, &[1]), 0);
+    n.server.changed(7);
+    let state = |_: u16, reply: &mut Reply| {
+        reply.write(&[1; 100]);
+    };
+    let mut out = [0; 256];
+    let (_, size) = n.server.poll(0, state, &mut out).unwrap();
+    let m = Message::parse(&out[..size]).unwrap();
+    assert_eq!((find(&m, N::BLOCK2)[0], m.payload.len()), (&[9][..], 32));
+}
+
 #[test]
 fn each_own_message_has_a_new_id() {
     let mut n = Node::verified();
