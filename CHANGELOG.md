@@ -26,7 +26,8 @@
   set `COAP_MAX_SESSIONS` to 2,000. The larger memory costs a little more.
 - **Gateway: strangers could use up the memory without a key.** Pieces of large messages used 1.2 MB in each handshake that
   never ended. Now all messages of one handshake can have 32 KB, with its certificates.
-- The second hello of a device can come in two pieces, also in a network with small packets, without memory before the cookie.
+- Gateway: a hello that comes in pieces, for example because of small packets or the large keys of new OpenSSL versions, used
+  memory before the device proved its address. Now the first piece gets the question for the cookie. It needs about 100 bytes.
 - **Proxy: one client could stop the name lookups of all others** with names that have a slow DNS server. In TypeScript and
   Python, a client now has two lookups at a time, and all share an answer for 30 seconds. While two names of clients without an
   address proof are open, the next such client gets 4.01 with an Echo option, also in Rust. New: `uri::network` and `Endpoint::peer`.
@@ -52,7 +53,12 @@
 - **DTLS over a network that loses packets.** With certificates, about 1 of 9 handshakes never ended if the other side
   repeated its messages in other pieces, as OpenSSL does. With a shared key, a session could be open but give no more messages
   after the 30th. A device that sent data at once could stop its own handshake. In DTLS 1.3, a few copies of a hello used all
-  retries of the server.
+  retries of the server. If the pieces of a hello changed their order, the handshake often ended: of 80 clients of OpenSSL 4 with
+  DTLS 1.3, 29 connected to our Python server, and now 79. And a late copy of a hello could stop a new session for 40 seconds.
+- **libcoap with a shared key could not connect to a server that also has a certificate**, if its OpenSSL has DTLS 1.3. Our
+  DTLS 1.3 has no shared keys, so such a device gets DTLS 1.2 now.
+- DTLS 1.2: a device that has no cipher or no extended master secret for this server gets an alert. Before, it got no answer.
+- DTLS 1.3: an ACK lists the records in increasing order, as RFC 9147 section 7 says.
 - Gateway: if our last packet of the handshake got lost, a device with a Connection ID waited 30 seconds. It gets the packet
   again now.
 - DTLS 1.3: a message that asks for more Connection IDs, or gives a new one, was an error.

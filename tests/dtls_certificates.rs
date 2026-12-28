@@ -245,6 +245,31 @@ fn one_server_has_devices_with_shared_keys_and_with_certificates() {
     assert!(works(&mut s, &mut with_roots, b, 2, 5));
 }
 
+/// libcoap with a new OpenSSL offers DTLS 1.3 with its shared key, which only DTLS 1.2 has here.
+#[test]
+fn a_device_that_offers_a_key_and_dtls_13_gets_dtls_12() {
+    let ca = authority();
+    let own = ca.certificate(&server_params(), &Key::p256(2));
+    let both = [0, 43, 0, 5, 4, 0xfe, 0xfc, 0xfe, 0xfd];
+    let only_13 = [0, 43, 0, 3, 2, 0xfe, 0xfc];
+    let key = [0, 41, 0, 0];
+    // The kind of the answer: 2 is the ServerHello of DTLS 1.3, 3 is the HelloVerifyRequest.
+    for (extensions, kind) in [
+        (both.to_vec(), 2),
+        ([&both[..], &key].concat(), 3),
+        ([&only_13[..], &key].concat(), 2),
+    ] {
+        let more = extensions.len() as u8;
+        let head = [22, 0xfe, 0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 58 + more];
+        let message = [1, 0, 0, 46 + more, 0, 0, 0, 0, 0, 0, 0, 46 + more];
+        let ciphers = [0, 0, 0, 4, 0x13, 1, 0xc0, 0xa8, 1, 0, 0, more];
+        let body = [&[0xfe, 0xfd][..], &[5; 32], &ciphers, &extensions].concat();
+        let mut s = server(&own, None);
+        s.receive(1, &[&head[..], &message, &body].concat(), 0);
+        assert_eq!(s.transmit().map(|(_, d)| d[13]), Some(kind));
+    }
+}
+
 #[test]
 fn a_client_refuses_a_wrong_server() {
     let ca = authority();

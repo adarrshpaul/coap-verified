@@ -33,6 +33,8 @@ struct ParsedExtensions {
     supported_groups: Option<ArrayVec<NamedGroup, 5>>,
     srtp_profiles: Option<ArrayVec<SrtpProfileId, 3>>,
     connection_id: Option<Vec<u8>>,
+    /// It has a shared key or a ticket.
+    pre_shared_key: bool,
 }
 
 impl ClientHello {
@@ -150,6 +152,7 @@ impl ClientHello {
             let parsed_len = before_len - rest.len();
             current_offset += parsed_len;
 
+            parsed.pre_shared_key |= extension.extension_type == ExtensionType::PreSharedKey;
             if extension.extension_type.is_supported() {
                 if extensions
                     .iter()
@@ -205,6 +208,10 @@ impl ClientHello {
 
     pub fn supported_versions(&self) -> Option<&SupportedVersionsClientHello> {
         self.parsed_extensions.supported_versions.as_ref()
+    }
+
+    pub fn has_pre_shared_key(&self) -> bool {
+        self.parsed_extensions.pre_shared_key
     }
 
     pub fn key_share(&self) -> Option<&KeyShareClientHello> {

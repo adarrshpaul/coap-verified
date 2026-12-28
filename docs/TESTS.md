@@ -47,7 +47,7 @@
 | The independent libcoap client with DTLS: wrong keys, false certificates, removed devices, loss, floods, shutdown | [`secure.py`](../tests/interop/secure.py) |
 | DTLS attacks: false addresses, replay, damaged records, handshake floods | gateway: [`dtls.rs`](../gateway/src/dtls.rs), library: [`dtls`](../tests/dtls.rs), and with random attacks [`dtls`](../fuzz/fuzz_targets/dtls.rs) |
 | DTLS of the library with libcoap, as client and as server, in three languages | [`dtls.py`](../tests/interop/dtls.py) |
-| Certificates: DTLS 1.2 and 1.3 with OpenSSL and libcoap, false servers and false devices, in three languages | [`dtls_certificates.py`](../tests/interop/dtls_certificates.py), [`dtls_certificates`](../tests/dtls_certificates.rs) |
+| Certificates: DTLS 1.2 and 1.3 with OpenSSL and libcoap, false servers and false devices, and a network that loses 15% of the packets, in three languages | [`dtls_certificates.py`](../tests/interop/dtls_certificates.py), [`dtls_certificates`](../tests/dtls_certificates.rs) |
 | DTLS in TypeScript and Python: refused settings, a new address, removed devices, restarts | [`dtls.test.mjs`](../bindings/typescript/test/dtls.test.mjs), [`test_dtls.py`](../bindings/python/tests/test_dtls.py) |
 | The tests of dimpl for our copy of it, and Connection IDs | [`dtls/tests`](../dtls/tests) |
 | Cloud modules with mock APIs, and each function package as its platform calls it | [`deploy`](../deploy) |

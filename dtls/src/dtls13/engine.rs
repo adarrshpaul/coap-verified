@@ -1546,7 +1546,8 @@ impl Engine {
             return Ok(());
         }
 
-        let entries = mem::take(&mut self.received_record_numbers);
+        let mut entries = mem::take(&mut self.received_record_numbers);
+        entries.sort_unstable(); // RFC 9147 section 7: in increasing order.
         let epoch = if self.app_send_keys.is_some() {
             self.app_send_epoch
         } else {
@@ -1793,6 +1794,7 @@ impl Engine {
             return Ok(());
         }
 
+        record_numbers.sort_unstable(); // RFC 9147 section 7: in increasing order.
         self.send_handshake_ack_epoch2(&record_numbers)?;
 
         // A gap keeps `maybe_schedule_handshake_ack` wanting a zero-delay ACK.
@@ -3527,6 +3529,16 @@ mod tests {
             sender.is_key_update_in_flight() || peer.has_complete_handshake(MessageType::KeyUpdate),
             "ACK must not retire a fresh KeyUpdate that the receiver discarded"
         );
+    }
+
+    /// A change of coap-verified: RFC 9147 section 7.
+    #[test]
+    fn an_ack_lists_the_records_in_increasing_order() {
+        let mut engine = protected_test_engine();
+        engine.received_record_numbers = [(3, 0), (2, 4), (2, 5), (2, 1)].into_iter().collect();
+        engine.send_ack_retransmittable().expect("ACK");
+        let ack = &engine.flight_saved_records.last().expect("ACK").fragment;
+        assert_eq!(ack[..], ack_for(&[(2, 1), (2, 4), (2, 5), (3, 0)]));
     }
 
     /// A change of coap-verified: RFC 9147 section 9.

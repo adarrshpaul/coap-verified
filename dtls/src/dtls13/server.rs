@@ -502,9 +502,16 @@ impl State {
             .into());
         }
 
-        let supported_versions_ok = client_hello
-            .supported_versions()
-            .is_some_and(|sv| sv.versions.contains(&ProtocolVersion::DTLS1_3));
+        let offers = |version| {
+            client_hello
+                .supported_versions()
+                .is_some_and(|sv| sv.versions.contains(&version))
+        };
+        let supported_versions_ok = offers(ProtocolVersion::DTLS1_3);
+        // Only DTLS 1.2 has shared keys here. Nobody gets a ticket, so an offered key is one of them.
+        let has_key = server.engine.config().psk().is_some()
+            && offers(ProtocolVersion::DTLS1_2)
+            && client_hello.has_pre_shared_key();
         let key_shares = client_hello
             .key_share()
             .map(|ks| ks.entries.as_slice())
@@ -536,10 +543,10 @@ impl State {
             return Err(Error::SecurityError(error).into());
         }
 
+        if (!supported_versions_ok || has_key) && server.auto_mode && !server.hello_retry {
+            return Err((Error::Dtls12Fallback).into());
+        }
         if !supported_versions_ok {
-            if server.auto_mode && !server.hello_retry {
-                return Err((Error::Dtls12Fallback).into());
-            }
             return Err(Error::SecurityError(
                 crate::SecurityError::ClientHelloMissingDtls13SupportedVersions,
             )
