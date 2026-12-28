@@ -275,7 +275,7 @@ resource "aws_ecs_task_definition" "gateway" {
     ]
     environment = [
       { name = "COAPS_LISTEN", value = "0.0.0.0:5684" },
-      # Each one needs about 95 KB. All other limits together need about 420 MB.
+      # Each one needs about 95 KB. All other limits together need about 550 MB.
       { name = "COAP_MAX_SESSIONS", value = "2000" },
       { name = "COAP_ADMIN_LISTEN", value = "0.0.0.0:9090" },
       { name = "COAP_CLUSTER_LISTEN", value = "0.0.0.0:5685" },

@@ -120,7 +120,7 @@ extra_routes = [
 - **Hundreds of devices at the same moment**, for example after a power cut, need [a larger `net.core.rmem_max`](../README.md#the-gateway).
   The Google Cloud module sets it. A container on AWS Fargate or Azure Container Instances usually cannot, so use more gateways
   there. We did not measure this in a cloud.
-- **Memory:** each session needs about 95 KB. All other limits together need about 420 MB. The AWS and Azure
+- **Memory:** each session needs about 95 KB. All other limits together need about 550 MB. The AWS and Azure
   modules permit 2,000 sessions with 1 GB. For more, raise the memory and `COAP_MAX_SESSIONS` together. After an update, one gateway
   can have the sessions of all others, but these need only 4 KB each.
 - **Many devices:** the secret stores of AWS and Google Cloud have a limit of 64 KiB, about 1,000 devices with keys. For more, run

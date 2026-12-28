@@ -136,6 +136,7 @@ faults.
 | Linux dropped most messages of 1,000 sensors that sent at the same moment. A server in TypeScript needed 30 seconds for all of them, and now 6, or 0.1 with [one setting of the system](../README.md#the-gateway). | 1,000 sensors that all send within 5 ms, on Linux |
 | **After each update of a gateway, devices got no answer for 5 seconds.** Of 1,000 sensors, about 480 had to repeat a message after each update, and now about 15. | a simulation of what AWS does in an update, with 1,000 sensors that send all the time |
 | **In an update with many devices, many sessions got lost:** 2,195 of 4,000 with a tenth of a processor, and all above the limit of one gateway. Now none. | the same simulation, and a slow processor |
+| **1,000 devices that downloaded the same file of 1 MB stopped the gateway.** The function ran for each block and returned the whole file: 1.7 GB of memory, and after 40 seconds nobody had the file. Now the function runs one time for each download, and all have the file after a minute. | a simulated firmware update |
 | A revoked token (ACE) could work again if the device had more than 1,000 of them in memory. | reading |
 | With Q-Block, a client got 5.03 after 64 uploads in 4 minutes, and all clients together after 256. | reading |
 | Two of our repairs made new faults: a second hello in two pieces got no answer, and all devices behind one address shared a fixed limit. Never released. | test of small packets, and reading our own changes |

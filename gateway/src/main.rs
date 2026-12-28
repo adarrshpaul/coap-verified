@@ -47,7 +47,7 @@ use dtls::{Dtls, Payer, SessionId};
 use handover::Moving;
 use metrics::Metrics;
 use net::{Route, UdpSocket};
-use target::Targets;
+use target::{Answer, Targets};
 
 /// A DTLS device is its session, not its address. So one device never sees the state of another
 /// device that had the same address before, and a repeated request does not run again after the
@@ -254,7 +254,7 @@ struct Gateway {
     limit: RateLimit,
     targets: Arc<Targets>,
     metrics: Arc<Metrics>,
-    done: mpsc::UnboundedSender<(ExchangeId, Response, Duration, String)>,
+    done: mpsc::UnboundedSender<(ExchangeId, Arc<Answer>, Duration, String)>,
     in_flight: InFlight,
     draining: bool,
 }
@@ -491,6 +491,10 @@ impl Gateway {
                     (Peer::Plain(from), None) => network(from.peer.ip()).to_string(),
                     (Peer::Secure(session), None) => format!("{session:?}"),
                 };
+                if let Some(answer) = self.targets.next_block(&request, &source) {
+                    self.complete(id, &answer.response).await;
+                    return;
+                }
                 if self.draining || !self.in_flight.start(&source) {
                     self.metrics.overloaded.fetch_add(1, Relaxed);
                     self.complete(id, &target::busy()).await;
@@ -499,8 +503,8 @@ impl Gateway {
                 let (targets, done) = (self.targets.clone(), self.done.clone());
                 tokio::spawn(async move {
                     let start = Instant::now();
-                    let response = targets.call(&request, identity.as_deref()).await;
-                    let _ = done.send((id, response, start.elapsed(), source));
+                    let answer = targets.call(&request, identity.as_deref(), &source).await;
+                    let _ = done.send((id, answer, start.elapsed(), source));
                 });
             }
         }
@@ -705,10 +709,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
             }
-            Some((id, response, latency, source)) = results.recv() => {
+            Some((id, answer, latency, source)) = results.recv() => {
                 gateway.in_flight.end(&source);
-                metrics.response(response.code.class, latency);
-                gateway.complete(id, &response).await;
+                metrics.response(answer.response.code.class, latency);
+                gateway.complete(id, &answer.response).await;
             }
             () = tokio::time::sleep(Duration::from_millis(wait)) => {}
             _ = second.tick() => {

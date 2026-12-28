@@ -27,6 +27,11 @@
 - **Gateway on AWS: one stolen key could open sessions until the task had no memory.** A session needs about 95 KB, so the
   default of 10,000 sessions did not fit in 512 MB. The AWS and Azure modules now have 1 GB and
   set `COAP_MAX_SESSIONS` to 2,000. The larger memory costs a little more.
+- **Gateway: devices that downloaded large files stopped it.** For each block of 1,024 bytes the function ran again and returned
+  the whole file, and the gateway made a tag from all its bytes. With 1,000 devices and a file of 1 MB, the gateway needed 1.7 GB of
+  memory, more than an AWS task has, and nobody had the file after 40 seconds. Each reading of the other sensors needed 1 second. Now
+  the gateway keeps an answer to GET above 16 KB until the device has its last block. All have the file after a minute, with
+  470 MB. If 64 MB of different files are open, the next device gets 5.03, and Max-Age says when to try again.
 - **Gateway: strangers could use up the memory without a key.** Pieces of large messages used 1.2 MB in each handshake that
   never ended. Now all messages of one handshake can have 32 KB, with its certificates.
 - Gateway: a hello that comes in pieces, for example because of small packets or the large keys of new OpenSSL versions, used
