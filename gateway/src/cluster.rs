@@ -43,8 +43,9 @@ const MAX_PEERS: usize = 1000;
 /// How long a device is known after the last answer to it.
 const REMEMBER_DEVICE: Duration = Duration::from_secs(300);
 const MAX_DEVICES: usize = 100_000;
-/// A gateway that stops leaves DNS first and then ends its exchanges. Until then it needs its peers.
-const KEEP_ADDRESS: Duration = Duration::from_secs(60);
+/// A gateway that stops leaves DNS first, ends its exchanges and then gives its sessions away. On AWS
+/// this can take 70 seconds.
+const KEEP_ADDRESS: Duration = Duration::from_secs(120);
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Frame<'a> {
@@ -455,12 +456,12 @@ mod tests {
         assert!(list.contains("::ffff:10.0.0.2".parse().unwrap()));
         assert!(!list.contains("10.0.0.66".parse().unwrap()));
         // A gateway that stops can still finish. Then its address can belong to somebody else.
-        list.update(0, Some([b].to_vec()), at(59));
+        list.update(0, Some([b].to_vec()), at(119));
         assert!(list.contains(a.ip()));
-        list.update(0, Some([b].to_vec()), at(61));
+        list.update(0, Some([b].to_vec()), at(121));
         assert!(!list.contains(a.ip()) && list.contains(b.ip()));
         // DNS does not work for a long time, and the other name still works.
-        for s in (90..900).step_by(30) {
+        for s in (150..900).step_by(30) {
             list.update(0, None, at(s));
             list.update(1, Some([a].to_vec()), at(s));
         }

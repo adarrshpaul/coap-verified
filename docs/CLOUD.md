@@ -32,8 +32,8 @@ devices make a new session. A device without Connection IDs must reach the same 
 **Updates of a gateway.** A gateway that gets SIGTERM gives its DTLS sessions with Connection IDs to the newest other
 gateway, encrypted with a key from `COAP_CLUSTER_KEY`. The devices keep their session; a packet can get lost in that moment. The new gateway has place for 10 times
 `COAP_MAX_SESSIONS` of them. It also gets the last answers, so
-a repeated command does not run again. Sessions without Connection IDs end, and so do all sessions if there is no other
-gateway.
+a repeated command does not run again. An upload in blocks that is not complete gets 4.08, and the device must start it
+again. Sessions without Connection IDs end, and so do all sessions if there is no other gateway.
 
 **Several functions, one device (OSCORE).** `SecureApp` saves "this command is taken" with a compare-and-swap **before**
 it runs your handler. So a command runs at most one time, also if five copies start at the same moment, and no two
