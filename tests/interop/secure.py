@@ -139,7 +139,8 @@ def keys(url, folder):
             answers = [job.result() for job in jobs]
         count = answers.count("lossy")
         check(f"20% packet loss: {count} of 20 clients get the answer", count >= 14, answers)
-        check("routes: an unreachable function gives 5.02", g.ask("large") == "5.02 function error", g.ask("large"))
+        # It did not run, so the device can send its data again.
+        check("routes: an unreachable function gives 5.03", g.ask("large").startswith("5.03"), g.ask("large"))
         check("routes: a refused token gives 5.02", g.ask("temperature") == "5.02 function error")
         before = g.metric("coap_handshake_failures_total")
         refused(g.ask("me", key=OTHER, wait=3), "wrong key")
