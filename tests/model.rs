@@ -223,7 +223,20 @@ impl Model {
             return Ok(body);
         }
         self.uploads.retain(|u| u.key != key);
-        let own = self.uploads.iter().filter(|u| u.key.0 == key.0).count();
+        let of = |all: &[Upload], peer| all.iter().filter(|u| u.key.0 == peer).count();
+        let own = of(&self.uploads, key.0);
+        // The client with the most uploads gives its oldest one to a client with fewer.
+        while self.uploads.len() >= self.config.max_transfers && own < self.config.max_per_peer {
+            let peers = self.uploads.iter().map(|u| u.key.0);
+            let most = peers.max_by_key(|p| (of(&self.uploads, *p), *p)).unwrap();
+            if of(&self.uploads, most) <= own + 1 {
+                break;
+            }
+            let its = self.uploads.iter().enumerate();
+            let its = its.filter(|(_, u)| u.key.0 == most);
+            let oldest = its.min_by_key(|(_, u)| (u.expires, u.key.1)).unwrap().0;
+            self.uploads.remove(oldest);
+        }
         if self.uploads.len() >= self.config.max_transfers || own >= self.config.max_per_peer {
             return Err(Code::SERVICE_UNAVAILABLE);
         }

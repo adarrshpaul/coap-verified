@@ -194,6 +194,8 @@ struct Transfer<T> {
 struct Transfers<P, T> {
     map: BTreeMap<TransferKey<P>, Transfer<T>>,
     bytes: usize,
+    /// See [`Endpoint::set_owner`].
+    owner: fn(&P) -> P,
 }
 
 impl<P: Ord + Clone, T> Transfers<P, T> {
@@ -201,6 +203,7 @@ impl<P: Ord + Clone, T> Transfers<P, T> {
         Self {
             map: BTreeMap::new(),
             bytes: 0,
+            owner: P::clone,
         }
     }
 
@@ -240,12 +243,56 @@ impl<P: Ord + Clone, T> Transfers<P, T> {
         if self.is_full(&key.0, t.size, config, share) {
             self.expire(now);
         }
+        if !unverified {
+            self.share_out(&key.0, t.size, config);
+        }
         if self.is_full(&key.0, t.size, config, share) {
             return false;
         }
         self.bytes += t.size;
         self.map.insert(key, t);
         true
+    }
+
+    /// The number and the bytes of the transfers of each owner.
+    fn used(&self) -> BTreeMap<P, (usize, usize)> {
+        let mut used = BTreeMap::new();
+        for (k, t) in &self.map {
+            let (count, bytes) = used.entry((self.owner)(&k.0)).or_insert((0, 0));
+            *count += 1;
+            *bytes += t.size;
+        }
+        used
+    }
+
+    /// While all places are taken, the owner that uses the most loses the one that waits longest,
+    /// if `peer` uses less, also with the new one. So equal clients never end the uploads of each
+    /// other, and nobody keeps all places for himself. The only upload of a client always stays, and
+    /// large ones too if that client has not more than a quarter of the bytes.
+    fn share_out(&mut self, peer: &P, size: usize, config: &Config) {
+        while !self.own_is_full(peer, size, config) {
+            let by_count = self.map.len() >= config.max_transfers;
+            if !by_count && self.bytes + size <= config.max_transfer_bytes {
+                return;
+            }
+            let amount = |u: &(usize, usize)| if by_count { u.0 } else { u.1 };
+            let used = self.used();
+            let own = used.get(&(self.owner)(peer)).map_or(0, amount);
+            let own = own + if by_count { 1 } else { size };
+            let most = used.iter().max_by_key(|(_, u)| amount(u));
+            let ends = |u: &(usize, usize)| {
+                amount(u) > own && u.0 > 1 && (by_count || u.1 > config.max_transfer_bytes / 4)
+            };
+            let Some((most, _)) = most.filter(|(_, u)| ends(u)) else {
+                return;
+            };
+            let its = self.map.iter().filter(|(k, _)| (self.owner)(&k.0) == *most);
+            let Some((old, _)) = its.min_by_key(|(_, t)| t.expires) else {
+                return;
+            };
+            let old = old.clone();
+            self.remove(&old);
+        }
     }
 
     /// Drops the oldest ones until there is space: its own ones, if the peer has too many. For
@@ -260,11 +307,18 @@ impl<P: Ord + Clone, T> Transfers<P, T> {
         }
         while self.is_full(&key.0, size, config, share) {
             let own = self.own_is_full(&key.0, size, config);
+            let used = self.used();
+            // One owner can have a quarter. If it has more, it loses its own oldest one.
+            let modest = |peer: &P| {
+                used.get(&(self.owner)(peer)).is_none_or(|(count, bytes)| {
+                    *count <= config.max_transfers / 4 && *bytes <= config.max_transfer_bytes / 4
+                })
+            };
             let old = self
                 .map
                 .iter()
                 .filter(|(k, t)| (!own || k.0 == key.0) && (!unverified || t.unverified));
-            let Some((old, _)) = old.min_by_key(|(_, t)| t.expires) else {
+            let Some((old, _)) = old.min_by_key(|(k, t)| (modest(&k.0), t.expires)) else {
                 return;
             };
             let old = old.clone();
@@ -334,6 +388,19 @@ pub struct Endpoint<P> {
 }
 
 impl<P: Ord + Clone + Hash> Endpoint<P> {
+    /// Says which peers are the same client, for example all sessions of one device, or all ports of
+    /// one [`network`](crate::uri::network): `owner` gives the same value for them. When memory is
+    /// full, all of them together get the share of one client. Call it before the first datagram.
+    pub fn set_owner(&mut self, owner: fn(&P) -> P) {
+        self.uploads.owner = owner;
+        self.responses.owner = owner;
+        self.fetched.owner = owner;
+    }
+
+    fn owner(&self, peer: &P) -> P {
+        (self.uploads.owner)(peer)
+    }
+
     /// `secret` must be a random number from the operating system or the hardware. A peer that
     /// can guess it can use a false address.
     pub fn new(config: Config, secret: u128) -> Self {
@@ -841,10 +908,13 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
     /// uses a quarter of the table, or of the bytes, loses its own oldest request. Then it cannot
     /// make this server forget the requests of others.
     fn oldest_finished(&self, peer: &P) -> Option<u64> {
-        let own = self.finished_of.get(peer).filter(|(places, bytes)| {
-            places.len() >= self.config.max_exchanges.div_ceil(4)
-                || *bytes >= self.config.max_exchange_bytes / 4
-        });
+        let own = self
+            .finished_of
+            .get(&self.owner(peer))
+            .filter(|(places, bytes)| {
+                places.len() >= self.config.max_exchanges.div_ceil(4)
+                    || *bytes >= self.config.max_exchange_bytes / 4
+            });
         let place = own.and_then(|(places, _)| places.first());
         match place {
             Some(place) => self.finished.get(place).copied(),
@@ -864,7 +934,8 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
             return;
         }
         self.finished.insert(place, id);
-        let (places, bytes) = self.finished_of.entry(e.peer.clone()).or_default();
+        let owner = (self.uploads.owner)(&e.peer);
+        let (places, bytes) = self.finished_of.entry(owner).or_default();
         places.insert(place);
         *bytes += e.size;
     }
@@ -894,11 +965,12 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
         if let Some(place) = e.place {
             self.finished_unverified.remove(&place);
             let own = self.finished.remove(&place).is_some();
-            if let Some((places, bytes)) = self.finished_of.get_mut(&e.peer).filter(|_| own) {
+            let owner = self.owner(&e.peer);
+            if let Some((places, bytes)) = self.finished_of.get_mut(&owner).filter(|_| own) {
                 places.remove(&place);
                 *bytes -= e.size;
                 if places.is_empty() {
-                    self.finished_of.remove(&e.peer);
+                    self.finished_of.remove(&owner);
                 }
             }
         }

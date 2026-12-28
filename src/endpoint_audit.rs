@@ -52,7 +52,7 @@ fn audit(e: &Endpoint<u8>) {
     );
     let mut finished = 0;
     for (peer, (places, bytes)) in &e.finished_of {
-        let real = sum(&mut all().filter(done).filter(|x| x.peer == *peer));
+        let real = sum(&mut all().filter(done).filter(|x| e.owner(&x.peer) == *peer));
         assert_eq!((places.len(), *bytes), real, "finished requests of a peer");
         assert!(places.iter().all(|p| e.finished.contains_key(p)));
         finished += places.len();
@@ -127,6 +127,9 @@ fn every_counter_is_correct_after_every_step() {
             ..Config::default()
         };
         let mut e = Endpoint::<u8>::new(config, seed.into());
+        if seed % 3 == 0 {
+            e.set_owner(|peer| peer / 2);
+        }
         let (mut now, mut open) = (0, vec![]);
         for _ in 0..steps {
             let peer = below(6) as u8;
@@ -239,6 +242,7 @@ fn transfer_limits_are_exact() {
     let new = || Transfers::<u8, Vec<u8>> {
         map: BTreeMap::new(),
         bytes: 0,
+        owner: Clone::clone,
     };
     let mut all = new();
     assert!(all.insert(key(1, Code::PUT), t(100), &config, false, 0));
