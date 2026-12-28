@@ -37,6 +37,9 @@ impl UdpSocket {
     pub async fn bind(address: SocketAddr) -> io::Result<Self> {
         let socket = tokio::net::UdpSocket::bind(address).await?;
         let state = UdpSocketState::new(UdpSockRef::from(&socket))?;
+        // Linux has space for about 220 small datagrams, too few if all devices of a plant come back
+        // at the same moment. The system can give less than this.
+        let _ = state.set_recv_buffer_size(UdpSockRef::from(&socket), 4 << 20);
         Ok(Self { socket, state })
     }
 

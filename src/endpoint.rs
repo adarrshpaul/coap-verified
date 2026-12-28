@@ -20,7 +20,7 @@ use core::hash::Hash;
 
 use crate::block::BlockValue;
 use crate::codec::CoapPacket;
-use crate::hash::{echo_value, same_secret};
+use crate::hash::{echo_value, fingerprint, same_secret};
 use crate::message::{Code, Type};
 use crate::option::OptionNumber as N;
 use crate::owned::OwnedOption;
@@ -144,9 +144,15 @@ enum State {
 /// Then the order in which they finished.
 type Place = (bool, u64);
 
+/// The message ID of a request, and its [`fingerprint`].
+type Mid = (u16, [u8; 8]);
+
+/// The fingerprint of a request from a different server: [`Endpoint::restore`] does not know it.
+const ANY: [u8; 8] = [0; 8];
+
 struct Exchange<P> {
     peer: P,
-    mid: u16,
+    mid: Mid,
     ack_at: Option<u64>,
     expires: u64,
     /// Where to store a large response for later blocks.
@@ -194,6 +200,8 @@ struct Transfer<T> {
 struct Transfers<P, T> {
     map: BTreeMap<TransferKey<P>, Transfer<T>>,
     bytes: usize,
+    /// See [`Endpoint::set_owner`].
+    owner: fn(&P) -> P,
 }
 
 impl<P: Ord + Clone, T> Transfers<P, T> {
@@ -201,6 +209,7 @@ impl<P: Ord + Clone, T> Transfers<P, T> {
         Self {
             map: BTreeMap::new(),
             bytes: 0,
+            owner: P::clone,
         }
     }
 
@@ -240,12 +249,56 @@ impl<P: Ord + Clone, T> Transfers<P, T> {
         if self.is_full(&key.0, t.size, config, share) {
             self.expire(now);
         }
+        if !unverified {
+            self.share_out(&key.0, t.size, config);
+        }
         if self.is_full(&key.0, t.size, config, share) {
             return false;
         }
         self.bytes += t.size;
         self.map.insert(key, t);
         true
+    }
+
+    /// The number and the bytes of the transfers of each owner.
+    fn used(&self) -> BTreeMap<P, (usize, usize)> {
+        let mut used = BTreeMap::new();
+        for (k, t) in &self.map {
+            let (count, bytes) = used.entry((self.owner)(&k.0)).or_insert((0, 0));
+            *count += 1;
+            *bytes += t.size;
+        }
+        used
+    }
+
+    /// While all places are taken, the owner that uses the most loses the one that waits longest,
+    /// if `peer` uses less, also with the new one. So equal clients never end the uploads of each
+    /// other, and nobody keeps all places for himself. The only upload of a client always stays, and
+    /// large ones too if that client has not more than a quarter of the bytes.
+    fn share_out(&mut self, peer: &P, size: usize, config: &Config) {
+        while !self.own_is_full(peer, size, config) {
+            let by_count = self.map.len() >= config.max_transfers;
+            if !by_count && self.bytes + size <= config.max_transfer_bytes {
+                return;
+            }
+            let amount = |u: &(usize, usize)| if by_count { u.0 } else { u.1 };
+            let used = self.used();
+            let own = used.get(&(self.owner)(peer)).map_or(0, amount);
+            let own = own + if by_count { 1 } else { size };
+            let most = used.iter().max_by_key(|(_, u)| amount(u));
+            let ends = |u: &(usize, usize)| {
+                amount(u) > own && u.0 > 1 && (by_count || u.1 > config.max_transfer_bytes / 4)
+            };
+            let Some((most, _)) = most.filter(|(_, u)| ends(u)) else {
+                return;
+            };
+            let its = self.map.iter().filter(|(k, _)| (self.owner)(&k.0) == *most);
+            let Some((old, _)) = its.min_by_key(|(_, t)| t.expires) else {
+                return;
+            };
+            let old = old.clone();
+            self.remove(&old);
+        }
     }
 
     /// Drops the oldest ones until there is space: its own ones, if the peer has too many. For
@@ -260,11 +313,18 @@ impl<P: Ord + Clone, T> Transfers<P, T> {
         }
         while self.is_full(&key.0, size, config, share) {
             let own = self.own_is_full(&key.0, size, config);
+            let used = self.used();
+            // One owner can have a quarter. If it has more, it loses its own oldest one.
+            let modest = |peer: &P| {
+                used.get(&(self.owner)(peer)).is_none_or(|(count, bytes)| {
+                    *count <= config.max_transfers / 4 && *bytes <= config.max_transfer_bytes / 4
+                })
+            };
             let old = self
                 .map
                 .iter()
                 .filter(|(k, t)| (!own || k.0 == key.0) && (!unverified || t.unverified));
-            let Some((old, _)) = old.min_by_key(|(_, t)| t.expires) else {
+            let Some((old, _)) = old.min_by_key(|(k, t)| (modest(&k.0), t.expires)) else {
                 return;
             };
             let old = old.clone();
@@ -302,7 +362,7 @@ pub struct Endpoint<P> {
     exchanges: BTreeMap<u64, Exchange<P>>,
     exchange_bytes: usize,
     observer_bytes: usize,
-    by_mid: BTreeMap<(P, u16), u64>,
+    by_mid: BTreeMap<(P, Mid), u64>,
     finished: BTreeMap<Place, u64>,
     /// The same requests by client: their places in `finished`, and their bytes.
     finished_of: BTreeMap<P, (BTreeSet<Place>, usize)>,
@@ -312,6 +372,8 @@ pub struct Endpoint<P> {
     unverified: (usize, usize),
     /// The requests in progress of each peer.
     busy: BTreeMap<P, BTreeSet<u64>>,
+    busy_of: Used<P>,
+    observers_of: Used<P>,
     outgoing: BTreeMap<u64, Outgoing<P>>,
     outgoing_by_mid: BTreeMap<(P, u16), u64>,
     /// Answers to multicast requests that wait for their random time.
@@ -325,15 +387,89 @@ pub struct Endpoint<P> {
     observer_by_token: BTreeMap<(P, Vec<u8>), u64>,
     /// Peers that proved their address, and until when.
     verified: BTreeMap<P, u64>,
+    /// The same, with the oldest proof first.
+    oldest_proof: BTreeSet<(u64, P)>,
     observe_seq: u32,
     next_id: u64,
     next_place: u64,
-    next_mid: u16,
+    next_mid: [u16; 256],
     random: u64,
     secret: [u8; 16],
 }
 
+/// The number and the bytes of the things that each owner has, and of all together.
+#[derive(Debug, PartialEq)]
+struct Used<P> {
+    of: BTreeMap<P, (usize, usize)>,
+    all: (usize, usize),
+}
+
+impl<P: Ord> Used<P> {
+    const fn new() -> Self {
+        Self {
+            of: BTreeMap::new(),
+            all: (0, 0),
+        }
+    }
+
+    fn take(&mut self, owner: P, size: usize) {
+        let own = self.of.entry(owner).or_default();
+        for (count, bytes) in [own, &mut self.all] {
+            *count += 1;
+            *bytes += size;
+        }
+    }
+
+    fn smaller(&mut self, owner: &P, size: usize) {
+        if let Some((_, bytes)) = self.of.get_mut(owner) {
+            *bytes -= size;
+            self.all.1 -= size;
+        }
+    }
+
+    fn give_back(&mut self, owner: &P, size: usize) {
+        self.smaller(owner, size);
+        if let Some((count, _)) = self.of.get_mut(owner) {
+            *count -= 1;
+            self.all.0 -= 1;
+            if *count == 0 {
+                self.of.remove(owner);
+            }
+        }
+    }
+
+    /// The last quarter is for owners with less than a quarter, but each peer can have its own
+    /// `few`. So one owner cannot take all, and many clients of one network can use most places.
+    fn has_share(&self, owner: &P, size: usize, few: usize, places: usize, space: usize) -> bool {
+        let fits = |used: (usize, usize), part: usize| {
+            used.0 < places / 4 * part && used.1 + size <= space / 4 * part
+        };
+        let own = self.of.get(owner).copied().unwrap_or_default();
+        own.0 < few || fits(own, 1) || fits(self.all, 3)
+    }
+}
+
 impl<P: Ord + Clone + Hash> Endpoint<P> {
+    /// Says which peers are the same client, for example all sessions of one device, or all ports of
+    /// one [`network`](crate::uri::network): `owner` gives the same value for them. When memory is
+    /// full, all of them together get the share of one client. They cannot take the last quarter of
+    /// the places for requests in progress, and for observations. Call it before the first datagram.
+    pub fn set_owner(&mut self, owner: fn(&P) -> P) {
+        self.uploads.owner = owner;
+        self.responses.owner = owner;
+        self.fetched.owner = owner;
+    }
+
+    fn can_wait(&self, owner: &P, size: usize) -> bool {
+        let c = &self.config;
+        let (few, places, space) = (c.max_per_peer, c.max_exchanges, c.max_exchange_bytes);
+        self.busy_of.has_share(owner, size, few, places, space)
+    }
+
+    fn owner(&self, peer: &P) -> P {
+        (self.uploads.owner)(peer)
+    }
+
     /// `secret` must be a random number from the operating system or the hardware. A peer that
     /// can guess it can use a false address.
     pub fn new(config: Config, secret: u128) -> Self {
@@ -352,6 +488,8 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
             finished_unverified: BTreeMap::new(),
             unverified: (0, 0),
             busy: BTreeMap::new(),
+            busy_of: Used::new(),
+            observers_of: Used::new(),
             outgoing: BTreeMap::new(),
             outgoing_by_mid: BTreeMap::new(),
             waiting: BTreeMap::new(),
@@ -362,10 +500,11 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
             observers: BTreeMap::new(),
             observer_by_token: BTreeMap::new(),
             verified: BTreeMap::new(),
+            oldest_proof: BTreeSet::new(),
             observe_seq: 0,
             next_id: 0,
             next_place: 0,
-            next_mid: (seed >> 16) as u16,
+            next_mid: [0; 256],
             random: seed | 1,
         }
     }
@@ -373,13 +512,15 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
     /// The requests of `peer` that must not run again. Use it to move a client to a different
     /// server. A request that still runs is in the list without a reply.
     pub fn answered(&self, peer: &P, now: u64) -> Vec<Answered> {
-        let of_peer = (peer.clone(), 0)..=(peer.clone(), u16::MAX);
-        let ids = self.by_mid.range(of_peer);
-        let known = ids.filter_map(|(key, id)| Some((key.1, self.exchanges.get(id)?)));
+        let of_peer = (peer.clone(), (0, ANY))..=(peer.clone(), (u16::MAX, [u8::MAX; 8]));
+        let ids = self.by_mid.range(of_peer).map(|(_, id)| *id);
+        // The newest first: `restore` keeps one for each message ID.
+        let ids: BTreeSet<u64> = ids.collect();
+        let known = ids.iter().rev().filter_map(|id| self.exchanges.get(id));
         known
-            .filter(|(_, e)| e.expires > now)
-            .map(|(message_id, e)| Answered {
-                message_id,
+            .filter(|e| e.expires > now)
+            .map(|e| Answered {
+                message_id: e.mid.0,
                 reply: match &e.state {
                     State::Done { reply } => reply.clone(),
                     State::Processing { .. } => None,
@@ -392,23 +533,15 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
     /// proved its address there.
     pub fn restore(&mut self, peer: &P, answered: Vec<Answered>, now: u64) {
         for a in answered {
-            if self.by_mid.contains_key(&(peer.clone(), a.message_id)) {
+            let mid = (a.message_id, ANY);
+            let of_id = (peer.clone(), mid)..=(peer.clone(), (mid.0, [u8::MAX; 8]));
+            if self.by_mid.range(of_id).next().is_some() {
                 continue;
             }
             let size = a.reply.as_ref().map_or(0, Vec::len);
             let state = State::Done { reply: a.reply };
             let peer = peer.clone();
-            self.remember(
-                peer,
-                a.message_id,
-                true,
-                None,
-                None,
-                state,
-                size,
-                false,
-                now,
-            );
+            self.remember(peer, mid, true, None, None, state, size, false, now);
         }
     }
 
@@ -424,10 +557,11 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
     /// Processes one datagram. `now` is a monotonic time in milliseconds.
     pub fn receive(&mut self, peer: P, bytes: &[u8], now: u64) -> Event {
         let header = CoapPacket::parse(bytes).ok();
+        let mid = header.as_ref().map_or(0, |p| p.message_id.0);
+        let mid = (mid, fingerprint(&self.secret, bytes));
         if let Some(p) = &header {
-            let key = (peer.clone(), p.message_id.0);
             if matches!(p.msg_type, Type::Acknowledgement | Type::Reset) {
-                let Some(&id) = self.outgoing_by_mid.get(&key) else {
+                let Some(&id) = self.outgoing_by_mid.get(&(peer, mid.0)) else {
                     return Event::None;
                 };
                 self.drop_outgoing(id);
@@ -440,15 +574,12 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
                     .and_then(|r| self.notify(ObserverId(id), &r, now))
                     .map_or(Event::None, |(_, bytes)| Event::Send(bytes));
             }
-            if let Some(event) = self.duplicate(&key, now) {
+            if let Some(event) = self.duplicate(&peer, mid, now) {
                 return event;
             }
         }
         match classify(bytes, &self.config.policy) {
-            Incoming::Request(request) => {
-                let mid = header.map_or(0, |p| p.message_id.0);
-                self.admit(peer, mid, request, now)
-            }
+            Incoming::Request(request) => self.admit(peer, mid, request, now),
             Incoming::Reply(bytes) => Event::Send(bytes),
             Incoming::Ignore | Incoming::Close => Event::None,
         }
@@ -465,9 +596,8 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
         let Ok(p) = CoapPacket::parse(bytes) else {
             return Event::None;
         };
-        let mid = p.message_id.0;
-        if p.msg_type != Type::NonConfirmable || self.duplicate(&(peer.clone(), mid), now).is_some()
-        {
+        let mid = (p.message_id.0, fingerprint(&self.secret, bytes));
+        if p.msg_type != Type::NonConfirmable || self.duplicate(&peer, mid, now).is_some() {
             return Event::None;
         }
         let Incoming::Request(mut request) = classify(bytes, &self.config.policy) else {
@@ -498,8 +628,13 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
         self.waiting.insert(id, (peer, bytes));
     }
 
-    fn duplicate(&mut self, key: &(P, u16), now: u64) -> Option<Event> {
-        let id = *self.by_mid.get(key)?;
+    fn duplicate(&mut self, peer: &P, mid: Mid, now: u64) -> Option<Event> {
+        let mut key = (peer.clone(), mid);
+        let same = self.by_mid.get(&key).copied();
+        let id = same.or_else(|| {
+            key.1 .1 = ANY;
+            self.by_mid.get(&key).copied()
+        })?;
         let exchange = self.exchanges.get_mut(&id)?;
         if exchange.expires <= now {
             self.forget(id);
@@ -517,12 +652,12 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
                 if let Some(at) = exchange.ack_at.take() {
                     self.timers.remove(&(at, Timer::Ack(id)));
                 }
-                Event::Send(empty(Type::Acknowledgement, key.1))
+                Event::Send(empty(Type::Acknowledgement, mid.0))
             }
         })
     }
 
-    fn admit(&mut self, peer: P, mid: u16, mut request: Request, now: u64) -> Event {
+    fn admit(&mut self, peer: P, mid: Mid, mut request: Request, now: u64) -> Event {
         let unverified = !self.is_verified(&peer, &request, now);
         if self.config.policy.forward {
             // RFC 9175 section 2.3: a proxy removes its own value and forwards that of the server.
@@ -575,6 +710,7 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
 
         // Before the last block ends the upload, because the client will try again.
         let busy = self.busy.get(&peer).map_or(0, BTreeSet::len) >= self.config.max_per_peer;
+        let busy = busy || !self.can_wait(&self.owner(&peer), 0);
         if busy && !block1.is_some_and(BlockValue::more) {
             return Event::None;
         }
@@ -629,6 +765,7 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
     /// The client cancels, or is gone, before the first answer. Else the observation would start
     /// after that. Without a token, this is for all requests of the peer.
     fn cancel_waiting(&mut self, peer: &P, token: Option<&[u8]>) {
+        let owner = self.owner(peer);
         for id in self.busy.get(peer).into_iter().flatten() {
             let Some(e) = self.exchanges.get_mut(id) else {
                 continue;
@@ -643,6 +780,7 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
                 let size = observe.take().as_ref().map_or(0, request_size);
                 e.size -= size;
                 self.exchange_bytes -= size;
+                self.busy_of.smaller(&owner, size);
                 if e.unverified {
                     self.unverified.1 -= size;
                 }
@@ -724,18 +862,23 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
     fn answer(
         &mut self,
         peer: P,
-        mid: u16,
+        mid: Mid,
         context: ReplyContext,
         response: &Response,
         unverified: bool,
         now: u64,
     ) -> Event {
-        let fresh = self.message_id();
+        let confirmable = context.is_confirmable();
+        // An acknowledgement has the ID of the request.
+        let fresh = if confirmable {
+            0
+        } else {
+            self.message_id(&peer)
+        };
         let mut bytes = context.reply(response, &self.config.policy, fresh);
         if unverified && bytes.len() > UNVERIFIED_LIMIT {
             bytes = context.reply(response, &small(&self.config.policy), fresh);
         }
-        let confirmable = context.is_confirmable();
         let state = State::Done {
             reply: (confirmable && !bytes.is_empty()).then(|| bytes.clone()),
         };
@@ -761,7 +904,7 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
     fn remember(
         &mut self,
         peer: P,
-        mid: u16,
+        mid: Mid,
         confirmable: bool,
         ack_at: Option<u64>,
         store_as: Option<TransferKey<P>>,
@@ -772,6 +915,11 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
     ) -> Option<u64> {
         let (max, max_bytes) = (self.config.max_exchanges, self.config.max_exchange_bytes);
         if size > max_bytes {
+            return None;
+        }
+        let owner = self.owner(&peer);
+        let busy = matches!(state, State::Processing { .. });
+        if busy && !self.can_wait(&owner, size) {
             return None;
         }
         // False addresses can use half of the table. So they cannot make this server forget
@@ -809,6 +957,7 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
             finished = true;
         } else {
             self.busy.entry(peer.clone()).or_default().insert(id);
+            self.busy_of.take(owner, size);
         }
         self.by_mid.insert((peer.clone(), mid), id);
         self.exchange_bytes += size;
@@ -841,10 +990,13 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
     /// uses a quarter of the table, or of the bytes, loses its own oldest request. Then it cannot
     /// make this server forget the requests of others.
     fn oldest_finished(&self, peer: &P) -> Option<u64> {
-        let own = self.finished_of.get(peer).filter(|(places, bytes)| {
-            places.len() >= self.config.max_exchanges.div_ceil(4)
-                || *bytes >= self.config.max_exchange_bytes / 4
-        });
+        let own = self
+            .finished_of
+            .get(&self.owner(peer))
+            .filter(|(places, bytes)| {
+                places.len() >= self.config.max_exchanges.div_ceil(4)
+                    || *bytes >= self.config.max_exchange_bytes / 4
+            });
         let place = own.and_then(|(places, _)| places.first());
         match place {
             Some(place) => self.finished.get(place).copied(),
@@ -864,13 +1016,16 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
             return;
         }
         self.finished.insert(place, id);
-        let (places, bytes) = self.finished_of.entry(e.peer.clone()).or_default();
+        let owner = (self.uploads.owner)(&e.peer);
+        let (places, bytes) = self.finished_of.entry(owner).or_default();
         places.insert(place);
         *bytes += e.size;
     }
 
     /// One request of this peer is no longer in progress.
-    fn idle(&mut self, peer: &P, id: u64) {
+    fn idle(&mut self, peer: &P, id: u64, size: usize) {
+        let owner = self.owner(peer);
+        self.busy_of.give_back(&owner, size);
         if let Some(ids) = self.busy.get_mut(peer) {
             ids.remove(&id);
             if ids.is_empty() {
@@ -884,7 +1039,7 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
             return;
         };
         if matches!(e.state, State::Processing { .. }) {
-            self.idle(&e.peer, id);
+            self.idle(&e.peer, id, e.size);
         }
         self.exchange_bytes -= e.size;
         if e.unverified {
@@ -894,11 +1049,12 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
         if let Some(place) = e.place {
             self.finished_unverified.remove(&place);
             let own = self.finished.remove(&place).is_some();
-            if let Some((places, bytes)) = self.finished_of.get_mut(&e.peer).filter(|_| own) {
+            let owner = self.owner(&e.peer);
+            if let Some((places, bytes)) = self.finished_of.get_mut(&owner).filter(|_| own) {
                 places.remove(&place);
                 *bytes -= e.size;
                 if places.is_empty() {
-                    self.finished_of.remove(&e.peer);
+                    self.finished_of.remove(&owner);
                 }
             }
         }
@@ -928,18 +1084,30 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
         response: &Response,
         now: u64,
     ) -> Option<(P, Vec<u8>)> {
-        let fresh = self.message_id();
         let peer = self.exchanges.get(&id.0)?.peer.clone();
         let challenge = self.challenge(&peer, now);
         let first = (peer.clone(), Vec::new());
         let observing = self.observer_by_token.range(first..);
         let observing = observing.take_while(|(k, _)| k.0 == peer).count();
         // Another registration with the same token can have finished in the meantime.
-        let token = match &self.exchanges.get(&id.0)?.state {
-            State::Processing { context, .. } => context.token().to_vec(),
+        let (token, has_id) = match &self.exchanges.get(&id.0)?.state {
+            State::Processing { context, acked, .. } => {
+                (context.token().to_vec(), context.is_confirmable() && !acked)
+            }
             State::Done { .. } => return None,
         };
+        let fresh = if has_id { 0 } else { self.message_id(&peer) };
         let same_token = self.observer_by_token.get(&(peer.clone(), token)).copied();
+        let owner = self.owner(&peer);
+        let size = match &self.exchanges.get(&id.0)?.state {
+            State::Processing { observe, .. } => observe.as_ref().map_or(0, request_size),
+            State::Done { .. } => 0,
+        };
+        let c = &self.config;
+        let (few, places, space) = (c.max_per_peer, c.max_observers, c.max_exchange_bytes);
+        let has_share = self
+            .observers_of
+            .has_share(&owner, size, few, places, space);
         let mut replaced = None;
         let mut outgoing = id.0;
         let exchange = self.exchanges.get_mut(&id.0)?;
@@ -951,12 +1119,12 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
         else {
             return None;
         };
-        let observer_size = observe.as_ref().map_or(0, request_size);
         let accepted = response.code.class == 2
             && response.options.iter().any(|(n, _)| *n == N::OBSERVE)
             && self.observers.len() < self.config.max_observers
             && observing < self.config.max_per_peer
-            && self.observer_bytes + observer_size <= self.config.max_exchange_bytes;
+            && has_share
+            && self.observer_bytes + size <= self.config.max_exchange_bytes;
         let observe = observe.take().filter(|_| accepted);
         let mut response = response.clone();
         response.options.retain(|(n, _)| *n != N::OBSERVE);
@@ -967,9 +1135,10 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
                 peer: exchange.peer.clone(),
                 next: None,
                 request,
-                size: observer_size,
+                size,
             };
-            self.observer_bytes += observer_size;
+            self.observer_bytes += size;
+            self.observers_of.take(owner, size);
             let key = (exchange.peer.clone(), context.token().to_vec());
             replaced = same_token;
             // A Reset or no answer to a separate response also ends the observation.
@@ -1000,7 +1169,7 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
         let cut = context.is_cut(response, policy);
         let (bytes, reply) = if separate {
             let bytes = context.reply_as(response, policy, Type::Confirmable, fresh);
-            (bytes, Some(empty(Type::Acknowledgement, exchange.mid)))
+            (bytes, Some(empty(Type::Acknowledgement, exchange.mid.0)))
         } else {
             let bytes = context.reply(response, policy, fresh);
             let reply = (context.is_confirmable() && !bytes.is_empty()).then(|| bytes.clone());
@@ -1025,7 +1194,7 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
             self.keep(key, response, unverified, now);
         }
         self.finish(id.0, command);
-        self.idle(&peer, id.0);
+        self.idle(&peer, id.0, before);
         if let Some(old) = replaced {
             self.cancel(ObserverId(old));
         }
@@ -1096,6 +1265,8 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
     /// Ends an observation without a message to the client.
     pub fn cancel(&mut self, id: ObserverId) {
         if let Some(o) = self.observers.remove(&id.0) {
+            let owner = self.owner(&o.peer);
+            self.observers_of.give_back(&owner, o.size);
             let key = (o.peer, o.request.context.token().to_vec());
             if self.observer_by_token.get(&key) == Some(&id.0) {
                 self.observer_by_token.remove(&key);
@@ -1136,7 +1307,7 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
             let key = transfer_key(&peer, Code::FETCH, &observer.request.options);
             self.keep(key, &response, false, now);
         }
-        let mid = self.message_id();
+        let mid = self.message_id(&peer);
         let bytes = context.reply_as(&response, &self.config.policy, Type::Confirmable, mid);
         if last {
             self.cancel(id);
@@ -1152,18 +1323,30 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
     /// this before [`Endpoint::receive`] for each datagram of the peer.
     pub fn trust(&mut self, peer: P, now: u64) {
         const VERIFIED_MS: u64 = 300_000;
-        if self.verified.len() >= self.config.max_exchanges {
-            self.verified.retain(|_, until| *until > now);
+        self.distrust(&peer);
+        // The newest proof always gets a place. A client that lost its place must only repeat the proof.
+        while let Some((until, old)) = self.oldest_proof.first() {
+            if *until > now && self.verified.len() < self.config.max_exchanges {
+                break;
+            }
+            self.verified.remove(old);
+            self.oldest_proof.pop_first();
         }
-        if self.verified.len() < self.config.max_exchanges || self.verified.contains_key(&peer) {
-            self.verified.insert(peer, now + VERIFIED_MS);
-        }
+        self.oldest_proof.insert((now + VERIFIED_MS, peer.clone()));
+        self.verified.insert(peer, now + VERIFIED_MS);
     }
 
     /// Ends the effect of [`Endpoint::trust`], for example when the address of a DTLS session
     /// changed.
     pub fn distrust(&mut self, peer: &P) {
-        self.verified.remove(peer);
+        if let Some(until) = self.verified.remove(peer) {
+            self.oldest_proof.remove(&(until, peer.clone()));
+        }
+    }
+
+    /// Who sent this request. `None`: it is too old.
+    pub fn peer(&self, id: ExchangeId) -> Option<&P> {
+        self.exchanges.get(&id.0).map(|e| &e.peer)
     }
 
     /// Ends the observations of a peer that is gone, for example because its DTLS session closed.
@@ -1182,6 +1365,15 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
         !self.config.verify_addresses || self.verified.get(peer).is_some_and(|until| *until > now)
     }
 
+    pub(crate) fn remembers(&self, id: ExchangeId) -> bool {
+        self.exchanges.contains_key(&id.0)
+    }
+
+    /// The sender address of this request can be false.
+    pub(crate) fn is_unproven(&self, id: ExchangeId) -> bool {
+        self.exchanges.get(&id.0).is_some_and(|e| e.unverified)
+    }
+
     pub(crate) fn random(&mut self) -> u64 {
         self.jitter()
     }
@@ -1194,7 +1386,7 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
         response: &Response,
         now: u64,
     ) -> Vec<u8> {
-        let mid = self.message_id();
+        let mid = self.message_id(peer);
         let bytes = crate::qblock::response_bytes(Type::Confirmable, mid, token, response);
         self.next_id += 1;
         self.send_reliably(self.next_id - 1, peer.clone(), mid, bytes.clone(), now);
@@ -1221,7 +1413,7 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
     }
 
     /// 4.01 with a value that only the owner of the address can repeat.
-    fn challenge(&self, peer: &P, now: u64) -> Response {
+    pub(crate) fn challenge(&self, peer: &P, now: u64) -> Response {
         let value = echo_value(&self.secret, peer, now >> 16);
         Response::new(Code::UNAUTHORIZED).option(N::ECHO, &value)
     }
@@ -1246,7 +1438,7 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
                         e.ack_at = None;
                         if let State::Processing { acked, .. } = &mut e.state {
                             *acked = true;
-                            out.push((e.peer.clone(), empty(Type::Acknowledgement, e.mid)));
+                            out.push((e.peer.clone(), empty(Type::Acknowledgement, e.mid.0)));
                         }
                     }
                 }
@@ -1284,9 +1476,14 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
         }
     }
 
-    pub(crate) fn message_id(&mut self) -> u16 {
-        self.next_mid = self.next_mid.wrapping_add(1);
-        self.next_mid
+    /// A client must not get the same ID two times in 247 seconds (RFC 7252 section 4.4). With one
+    /// counter for all clients, that is 265 messages per second. So each of the 256 counters is for
+    /// some of them. The start is secret, or a client could guess the IDs of the others.
+    pub(crate) fn message_id(&mut self, peer: &P) -> u16 {
+        let [counter, high, low, ..] = echo_value(&self.secret, peer, u64::MAX);
+        let next = &mut self.next_mid[usize::from(counter)];
+        *next = next.wrapping_add(1);
+        next.wrapping_add(u16::from_be_bytes([high, low]))
     }
 
     /// 0 to 1000 ms: ACK_RANDOM_FACTOR is 1.5. The generator is xorshift64.

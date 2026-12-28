@@ -709,8 +709,6 @@ fn duplicate_client_hellos_share_the_flight_retry_budget() {
                     .expect("initial ClientHello");
                 let (original, mut retry_at) = drain(&mut server);
                 assert!(!original.is_empty());
-                let suppress_duplicate_bursts =
-                    server.protocol_version() == Some(ProtocolVersion::DTLS1_2);
                 let mut now = base;
                 for _ in 0..timed_retries {
                     server.handle_timeout(retry_at).expect("timer retry");
@@ -729,12 +727,12 @@ fn duplicate_client_hellos_share_the_flight_retry_budget() {
                         .handle_packet(&hello[0])
                         .expect("duplicate ClientHello");
                     let output = drain(&mut server);
-                    let expected_packets =
-                        if resends < retries && (!suppress_duplicate_bursts || resends == 0) {
-                            original.len()
-                        } else {
-                            0
-                        };
+                    // After one answer, more copies get none for a while.
+                    let expected_packets = if resends < retries && resends == 0 {
+                        original.len()
+                    } else {
+                        0
+                    };
                     assert_eq!(
                         output.0.len(),
                         expected_packets,

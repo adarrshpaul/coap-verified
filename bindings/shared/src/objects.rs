@@ -14,6 +14,7 @@ use coap_verified::rd::{
 use coap_verified::renew;
 use coap_verified::server::{Policy, Request};
 use coap_verified::stateless::Tokens;
+use coap_verified::uri::network;
 
 use crate::data::rights_from;
 use crate::*;
@@ -535,7 +536,15 @@ fn proxy(
                 map([("server", Value::Text(to)), ("bytes", Value::Bytes(b))])
             }
             Action::Request(id, request, uri) => {
+                let from = p.endpoint().peer(id).map_or("", String::as_str);
+                let from = from.rsplit(' ').next().unwrap_or(from);
+                // The languages limit the work for each client with this name.
+                let from = match from.split('%').next().unwrap_or(from).parse() {
+                    Ok(ip) => network(ip).to_string(),
+                    Err(_) => from.into(),
+                };
                 let action = map([
+                    ("from", Value::Text(from)),
                     ("id", int(id.0)),
                     ("request", request_to(&request)),
                     (

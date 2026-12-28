@@ -35,7 +35,8 @@ def test_cbor_examples_of_rfc_8949(data, value):
     assert cbor.encode(value) == hex_(data)
 
 
-@pytest.mark.parametrize("bad", ["", "18", "a201020103", "0000", "81" * 100 + "00"])
+# The last three: 1 and 1.0 are two keys in CBOR and one in Python, a map as a key, and a simple value without a meaning.
+@pytest.mark.parametrize("bad", ["", "18", "a201020103", "0000", "81" * 100 + "00", "a20101f93c0002", "a1a001", "f863"])
 def test_bad_cbor(bad):
     with pytest.raises(ContentError) as e:
         cbor.decode(hex_(bad))
@@ -48,9 +49,6 @@ def test_values_without_a_cbor_form():
     for bad in [loop, object(), 2**64, {1, 2}]:
         with pytest.raises((TypeError, ValueError)):
             cbor.encode(bad)
-    # Two keys in CBOR, one key in Python: 1 and 1.0.
-    with pytest.raises(ValueError, match="apart"):
-        cbor.decode(hex_("a20101f93c0002"))
     assert cbor.decode(hex_("a1820102f5")) == {(1, 2): True}
 
 

@@ -64,6 +64,9 @@ class Telemetry:
         }
         if await self.add(record):
             return Response(code="2.04")
+        if len(json.dumps(record).encode()) > self._sink.max_bytes:
+            # It never has a place, so the device must not send it again.
+            return Response(code="4.13")
         # Different times, so that the devices do not all come back together.
         return Response(b"not stored", code="5.03", options=[(14, bytes([random.randint(5, 30)]))])
 
@@ -100,7 +103,8 @@ class Telemetry:
         stored: Optional[Sequence[bool]]
         try:
             stored = await asyncio.to_thread(self._sink.send, [r for r, _, _ in batch])
-        except Exception:
+        except (Exception, asyncio.CancelledError):
+            # Nobody cancels this task: the error is from the service, and the devices wait for the answer.
             log.exception("telemetry not stored")
             stored = [False] * len(batch)
         for i, (_, size, done) in enumerate(batch):
@@ -116,7 +120,9 @@ def _encode(record: Record) -> bytes:
 class KinesisSink:
     """AWS Kinesis Data Streams: pass ``boto3.client("kinesis")``."""
 
-    max_records, max_bytes = 500, 4_000_000
+    # The default limit of a stream for one record is 1 MiB. AWS describes no error of one record for that,
+    # only one of the whole call. For a stream with a higher limit, you can set more.
+    max_records, max_bytes = 500, 1_000_000
 
     def __init__(self, client: Any, stream_name: str) -> None:
         self._client, self._stream = client, stream_name
@@ -171,10 +177,10 @@ class PubSubSink:
 
     def send(self, records: List[Record]) -> List[bool]:
         futures = [self._publisher.publish(self._topic, _encode(r), device=r["device"], id=r["id"]) for r in records]
-        stored = []
+        stored, end = [], time.monotonic() + 30
         for f in futures:
             try:
-                f.result(timeout=30)
+                f.result(timeout=max(0, end - time.monotonic()))
                 stored.append(True)
             except Exception:
                 log.exception("Pub/Sub refused a message")

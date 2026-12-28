@@ -20,9 +20,9 @@ import sys
 import aiocoap
 from aiocoap import POST, Message
 from coap_verified import App
+from programs import Relay
 
 CLIENTS, REQUESTS, LARGE = 30, 6, 6000
-LOSS, REPEAT, DELAY = 0.15, 0.05, 0.16
 
 direct = sys.argv[1:] == ["--direct"]
 seed = int(sys.argv[1]) if len(sys.argv) > 1 and not direct else random.randrange(1 << 32)
@@ -37,44 +37,6 @@ def work(request):
     ran[request.params["id"]] += 1
     # The answer depends on the full upload and is as large as the upload.
     return hashlib.sha256(request.payload).digest() + request.payload
-
-
-class Relay(asyncio.DatagramProtocol):
-    """One socket for each client, so that the server sees different peers."""
-
-    def __init__(self, server):
-        self.server, self.up = server, {}
-
-    def connection_made(self, transport):
-        self.transport = transport
-
-    def send(self, transport, data, address):
-        stats["packets"] += 1
-        if rng.random() < LOSS:
-            stats["lost"] += 1
-            return
-        copies = 2 if rng.random() < REPEAT else 1
-        stats["repeated"] += copies - 1
-        for _ in range(copies):
-            asyncio.get_running_loop().call_later(rng.random() * DELAY, transport.sendto, data, address)
-
-    def datagram_received(self, data, client):
-        asyncio.ensure_future(self.forward(data, client))
-
-    async def forward(self, data, client):
-        if client not in self.up:
-            relay = self
-
-            class Back(asyncio.DatagramProtocol):
-                def datagram_received(self, answer, _):
-                    relay.send(relay.transport, answer, client)
-
-            loop = asyncio.get_running_loop()
-            self.up[client] = loop.create_task(
-                loop.create_datagram_endpoint(Back, local_addr=("127.0.0.1", 0))
-            )
-        transport, _ = await self.up[client]
-        self.send(transport, data, self.server)
 
 
 async def client(number, port):
@@ -105,7 +67,7 @@ async def main():
     port = server.port
     if not direct:
         transport, _ = await loop.create_datagram_endpoint(
-            lambda: Relay(("127.0.0.1", server.port)), local_addr=("127.0.0.1", 0)
+            lambda: Relay(server.port, rng, stats), local_addr=("127.0.0.1", 0)
         )
         port = transport.get_extra_info("sockname")[1]
     await asyncio.gather(*(client(n, port) for n in range(CLIENTS)))

@@ -47,6 +47,7 @@ This page is not a certificate. **No independent expert has reviewed this librar
 |---|---|---|
 | A request of 12 bytes sends 1,047 bytes to a victim | **Fixed**: 136 bytes at most, the number from RFC 9175 section 2.4 | `no_answer_to_an_unverified_address_is_above_the_limit`; the `endpoint` fuzzer checks each message |
 | An observation sends data to a victim | **Fixed**: it needs a proof of the address | `a_false_address_cannot_observe` |
+| A first DTLS message sends a larger answer to a victim | Holds: with DTLS 1.2 the answer is smaller, and with DTLS 1.3 it has at most three times the bytes that came, as RFC 9147 says | `a_false_address_gets_a_small_answer_and_no_session`, `a_false_address_gets_at_most_three_times_the_bytes` |
 
 Limits: a token or options from your handler that are long come on top of the 136 bytes. A slow handler answers with a
 message that is repeated up to 4 times if nobody confirms it. The stateless functions (`server::accept`, Lambda, Workers) have no UDP address, so this does not apply.
@@ -74,7 +75,11 @@ The tokens count up from a random start. Give `Client::new` a random number from
 | An attacker moves a DTLS session to a different address | Holds: only a new and correct record moves it, and large answers wait for a proof of the address | [`cid.py`](../tests/interop/cid.py) |
 | One device ends the DTLS sessions of others, or takes the address of a different device | **Fixed** | `one_device_cannot_end_the_sessions_of_others`, `a_device_cannot_take_the_address_of_another_device` |
 | A device that you removed finishes a handshake that it started before | **Fixed** | `a_removed_device_cannot_finish_its_handshake` |
-| DTLS: wrong keys, false certificates, replay, floods | Holds | [`secure.py`](../tests/interop/secure.py), [`dtls.rs`](../gateway/src/dtls.rs), [`dtls_certificates.py`](../tests/interop/dtls_certificates.py) |
+| A flood of first DTLS messages with false addresses stops all new devices | **Fixed**: the server remembers nothing before the device returns its cookie, and a cookie ends after two minutes at most. Only a hello in pieces for a server with certificates uses a place, until a new one needs it | `a_flood_of_first_hellos_does_not_stop_a_new_device`, `a_flood_of_hellos_with_certificates_stops_nobody`, [`plant.py`](../tests/interop/plant.py) |
+| All devices connect at the same moment, for example after a power cut, and end the handshakes of each other | **Fixed** | `more_devices_than_places_all_connect`, `plant.py` |
+| One network (IPv4 address or IPv6 /64) returns the cookie from 1,000 ports and never ends a handshake | **Fixed**: the network with the most handshakes gives a place to one with fewer | `one_address_cannot_take_all_places_for_handshakes`, `one_client_cannot_take_all_places_for_handshakes` |
+| Datagrams with the false address of a plant use the rate limit of all its sensors | **Fixed**: each device pays for its own datagrams, also at the other gateways of a cluster after the first answer | `strangers_cannot_use_the_rate_of_a_device`, `plant.py` |
+| DTLS: wrong keys, false certificates, replay | Holds | [`secure.py`](../tests/interop/secure.py), [`dtls.rs`](../gateway/src/dtls.rs), [`dtls_certificates.py`](../tests/interop/dtls_certificates.py) |
 
 Fixed keys stay in use until you change them. EDHOC (`edhoc`) makes new keys for each session. The library does not read lists of withdrawn certificates:
 use certificates that end soon, or refuse the device in `authorize`. Your
@@ -87,13 +92,19 @@ program must really save what `reserve` returns before it sends.
 | Eight floods, up to 40,000 peers | Holds: the heap stays under 25 MiB and does not grow | `memory_limits.rs` |
 | False addresses fill the table, so that a repeated command of a real client runs again | **Fixed**: they get half at most and are forgotten first | `a_flood_from_false_addresses_cannot_cause_a_second_run` |
 | One busy client does the same | **Fixed**: above a quarter of the table, it loses its own oldest requests | `a_busy_client_cannot_cause_a_second_run_for_others` |
+| One stolen key with many sessions takes the places for uploads, large answers, remembered commands, slow requests or observations | **Fixed**: `Endpoint::set_owner` says which peers are one client. The gateway, `serveUdp`, `serveDtls`, `serve_udp` and `serve_dtls` use it | `one_stolen_key_cannot_stop_the_uploads_of_others`, `one_stolen_key_cannot_end_the_large_answers_of_others`, `one_stolen_key_cannot_make_the_server_forget_the_commands_of_others`, `one_stolen_key_cannot_take_all_places_for_requests_and_observations`, `plant.py` |
+| One stolen key opens sessions until the gateway has no memory | **Fixed** in the AWS and Azure modules: 2,000 sessions with 1 GB. Each needs about 95 KB, so set `COAP_MAX_SESSIONS` for your machine | measured |
+| Many devices download large files through the gateway: 1.7 GB of memory for 1,000 devices and 1 MB, and no time for others | **Fixed**: the function runs one time for each download, equal files are in memory one time, and all files together have 64 MB. One device can keep 4 open, and all devices 10,000 | `large_answers_use_limited_memory_and_one_call`, `a_download_stays_until_its_last_block` |
+| Strangers without a key send pieces of large messages in handshakes that never end: 1.2 MB of memory for each handshake | **Fixed**: all messages of one handshake can have 32 KB, with its certificates | `a_handshake_cannot_reserve_much_memory`, `plant.py` |
 | Many registrations at the same time pass the limit for observers | **Fixed** | `registrations_at_the_same_time_cannot_pass_the_limit` |
 | Many open EDHOC exchanges lock out all others | **Fixed**: a new exchange ends the oldest one | `waiting_exchanges_are_limited_and_nobody_can_block_them` |
 | A server asks our client for a proof without end | **Fixed**: 4 times at most | `endless_challenges_end` |
 | Our client floods a server | **Fixed**: one request without an answer at a time (NSTART, RFC 7252 section 4.7) | `the_client_does_not_flood_the_server` |
 
 Open: with a full table, the server forgets the oldest finished requests, first those that only read (GET, FETCH). Many proven
-clients together can fill it with commands in 247 seconds. Then a repeated POST can run again. Use DTLS and a rate limit. The gateway counts an IPv6 network (/64) as one address.
+clients together can fill it with commands in 247 seconds. Then a repeated POST can run again. No attack is necessary: the table
+has 10,000 places, which is 40 commands each second (`Config::max_exchanges`). The gateway has 100,000, for 400 commands each
+second, and a full table needs about 150 MB. For more, use more gateways. The gateway counts an IPv6 network (/64) as one address.
 There is no PROBING_RATE limit. An observer that is gone is removed when the next notification fails.
 
 ## 8. Blocked messages and false certainty
@@ -113,6 +124,8 @@ which command it is; there is no padding.
 |---|---|---|
 | Use a server to reach internal hosts (SSRF) | Holds: a server is never a proxy. `Proxy-Uri` and `Proxy-Scheme` get 5.05. The gateway calls only the URLs in its settings | `a_server_is_never_a_proxy` |
 | Use the proxy (`proxy`) to reach internal hosts | Your program decides for each request. `internal_addresses` tests the function that finds loopback, private and link-local addresses, and [`examples/proxy.rs`](../examples/proxy.rs) uses it. A proxy without that check reaches everything | `internal_addresses` |
+| Ask the proxy in TypeScript or Python for names with a slow DNS server, so that nobody else gets a lookup | **Fixed** for one client: it has two lookups at a time, and the others do not wait for its queue. An IPv6 network (/64) is one client. Many real addresses together can still fill the threads: 32 in Python, and 4 in Node without `UV_THREADPOOL_SIZE`. Limit the names with a firewall or a DNS server of your own | `the_proxy_names_the_network_of_the_client`, and `slow names` in the network tests of both packages |
+| The same with false sender addresses | **Fixed** in `proxy`: two names at a time for all clients without an address proof, then 4.01 with an Echo option | `false_addresses_cannot_start_many_name_lookups` |
 | Endless loops between proxies | Holds: Hop-Limit | `a_loop_ends_and_names_the_proxies` |
 | Read the encrypted answer for another client from the cache | Holds: the proxy does not store encrypted messages | `encrypted_requests_pass_and_are_not_stored` |
 | Observe with many different Hop-Limits, so that the proxy forgets observations | **Fixed**: all of them end | `observations_with_different_hop_limits_all_end` |
@@ -138,7 +151,7 @@ Rust has no hook: check in your handler, or use access tokens (`ace`):
 | Attack | Result | Evidence |
 |---|---|---|
 | A false or changed token, or one for another device | Holds: the token is encrypted with the key of this device | `wrong_tokens` |
-| Use an old or revoked token, or keep an observation after its end | Holds | `an_old_token_ends_everything`, `revoked_tokens` |
+| Use an old or revoked token, or keep an observation after its end | **Fixed**: a revoked token could work again if the device remembered more than 1,000 | `an_old_token_ends_everything`, `revoked_tokens`, `a_token_that_is_on_the_list_for_a_long_time_stays_refused` |
 | Send a recorded login again, to end the login of the real client | Holds: the old login stays until the new one proves the key | `a_repeated_login_does_not_end_the_real_one` |
 | Register a device under the name of another one in the directory (`rd`) | Holds, if your program gives a real owner, for example the key of the device | `section_7_5_the_first_owner_keeps_the_name_until_the_end` |
 
@@ -178,6 +191,9 @@ We found these with load tests, and by comparing the open connections of a serve
 | One source with slow requests takes all places of the gateway | **Fixed**: a quarter at most. **Open**: somebody with many addresses, if you use `COAP_LISTEN` without encryption | `one_source_cannot_take_all_places` |
 | Many reads fill the table, so that a repeated command runs again | **Fixed**: a GET or FETCH is forgotten before any command | `many_reads_cannot_cause_a_second_run_of_a_command`, `a_read_of_any_client_goes_before_a_command` |
 | The store of `SecureApp` fails for a moment, and each device that asked then gets no answer for 4 minutes | **Fixed**: 5.00 at once, and the next request works | `network.test.mjs`, `test_network.py` |
+| A sensor that starts again uses the same message ID as before. The server takes the next reading for a copy, answers 2.04, and your program never sees it | **Fixed**: a copy also has the same bytes. **Open**: the same value again, with the same ID and token in 247 seconds, is a copy for each server. So a device must begin with a random ID (RFC 7252 section 4.4) | `a_sensor_that_starts_again_loses_no_reading` |
+| A server with more than 265 messages each second to all clients uses an ID again too early, and a client ignores a notification | **Fixed**: each client has its own numbers, and it cannot guess those of others | `a_busy_server_does_not_use_a_message_id_again_for_one_client` |
+| One computer proves 10,000 addresses, and for 5 minutes the server remembers no other proof | **Fixed**: the oldest one goes | `many_proofs_of_one_computer_do_not_hide_those_of_others` |
 | Many new clients with large answers: the next ones get 4.08 after their command ran | **Fixed**: the oldest answer goes, not the newest | `many_new_clients_each_get_their_large_answer` |
 | A client with a valid key observes and goes away, again and again, and the memory grows (`RenewApp`, `TokenApp`) | **Fixed** | `network.test.mjs`, `test_network.py` |
 

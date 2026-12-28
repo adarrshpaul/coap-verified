@@ -29,7 +29,7 @@ mod target;
 
 use std::collections::{HashMap, HashSet};
 use std::io;
-use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex};
@@ -37,16 +37,17 @@ use std::time::{Duration, Instant};
 
 use coap_verified::endpoint::{Config, Endpoint, Event, ExchangeId};
 use coap_verified::server::{Policy, Response};
+use coap_verified::uri::network;
 use coap_verified::OptionNumber;
 use tokio::sync::mpsc;
 
 use cluster::{Addresses, Cluster, Frame};
 use config::{fail, parse_devices, parse_revoked, DeviceSource, Devices, Settings};
-use dtls::{Dtls, SessionId};
+use dtls::{Dtls, Payer, SessionId};
 use handover::Moving;
 use metrics::Metrics;
 use net::{Route, UdpSocket};
-use target::Targets;
+use target::{Answer, Targets};
 
 /// A DTLS device is its session, not its address. So one device never sees the state of another
 /// device that had the same address before, and a repeated request does not run again after the
@@ -57,28 +58,31 @@ enum Peer {
     Secure(SessionId),
 }
 
-/// One client can use each address of its IPv6 network (/64), so such a network counts as one address.
-fn network(address: IpAddr) -> IpAddr {
-    match address.to_canonical() {
-        IpAddr::V6(a) => Ipv6Addr::from_bits(a.to_bits() & !u128::from(u64::MAX)).into(),
-        v4 => v4,
+/// All sessions of a device, or all addresses of a [`network`], are one client. They share its part
+/// of the memory.
+fn owner(peer: &Peer) -> Peer {
+    match peer {
+        Peer::Plain(from) => Peer::Plain(SocketAddr::new(network(from.peer.ip()), 0).into()),
+        Peer::Secure(id) => Peer::Secure(id.owner()),
     }
 }
 
-/// Limits datagrams for each [`network`]: one second of burst, then `rate` each second.
+/// Limits datagrams for each payer in each [`network`]: one second of burst, then `rate` each second.
+/// A device pays for itself, so false datagrams with the address of a plant cannot stop its sensors.
 struct RateLimit {
     rate: u32,
-    seen: HashMap<IpAddr, (Instant, u32)>,
+    seen: HashMap<(Option<IpAddr>, Payer), (Instant, u32)>,
 }
 
 impl RateLimit {
     const MAX_ADDRESSES: usize = 100_000;
 
-    fn allow(&mut self, address: IpAddr, now: Instant) -> bool {
-        if self.rate == 0 {
+    fn allow(&mut self, address: IpAddr, payer: Payer, now: Instant) -> bool {
+        if self.rate == 0 || payer == Payer::Nobody {
             return true;
         }
-        let address = network(address);
+        let device = matches!(payer, Payer::Device(_) | Payer::Elsewhere(Some(_)));
+        let address = ((!device).then(|| network(address)), payer);
         if self.seen.len() >= Self::MAX_ADDRESSES && !self.seen.contains_key(&address) {
             // Many false addresses. To forget all counts is better than to refuse new clients.
             self.seen.clear();
@@ -92,11 +96,16 @@ impl RateLimit {
     }
 }
 
+/// Remembered requests. A device can repeat a command for 4 minutes (RFC 7252 section 4.8.2).
+/// shortcut: 400 commands each second. With more, the oldest ones are forgotten earlier, so add gateways.
+const MAX_EXCHANGES: usize = 100_000;
+
 /// Time to repeat the last response one time if it was lost (RFC 7252 ACK_TIMEOUT * 1.5).
 const LINGER: Duration = Duration::from_secs(3);
 
-/// How long a gateway that stops sends the datagrams of its devices to the next one.
-const HAND_OVER: Duration = Duration::from_secs(3);
+/// How long a gateway that stops sends the datagrams of its devices to the next one, after the last
+/// session arrived there.
+const HAND_OVER: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 3 });
 
 /// The other gateways behind the same load balancer.
 struct Neighbours {
@@ -117,6 +126,67 @@ impl Neighbours {
         match self.cluster.pack(frame) {
             Ok(bytes) => transmit(Some(&self.socket), &bytes, to.into()).await,
             Err(e) => eprintln!("error: cluster frame: {e}"),
+        }
+    }
+
+    /// Sends the sessions to one gateway, and until a short time after the last one also the
+    /// datagrams of their devices. Returns how many sessions did not arrive.
+    async fn give(
+        &self,
+        mut sessions: Vec<(cid::Cid, Vec<u8>)>,
+        (to, address): (cluster::NodeId, SocketAddr),
+        secure: Option<&UdpSocket>,
+    ) -> usize {
+        const WAIT: Duration = Duration::from_millis(200);
+        // Without an answer. Not all at once, because the other side has a small buffer.
+        let (mut sent, mut most) = (HashMap::new(), 100);
+        let (mut last, mut wait) = (tokio::time::Instant::now(), WAIT);
+        let mut again = last + wait;
+        let (mut a, mut b) = (vec![0; 65536], vec![0; 65536]);
+        loop {
+            while sent.len() < most {
+                let Some((cid, sealed)) = sessions.pop() else {
+                    break;
+                };
+                self.send(&Frame::Session(to, &sealed), address).await;
+                sent.insert(cid, sealed);
+            }
+            tokio::select! {
+                () = tokio::time::sleep_until(last + HAND_OVER) => return sessions.len() + sent.len(),
+                () = tokio::time::sleep_until(again) => {
+                    // Lost, or the device is not permitted there. First, all others must arrive.
+                    most += 100;
+                    if sessions.is_empty() {
+                        for sealed in sent.values() {
+                            self.send(&Frame::Session(to, sealed), address).await;
+                        }
+                    }
+                    wait *= 2;
+                    again += wait;
+                }
+                r = receive(secure, &mut a) => if let Ok((len, size, from)) = r {
+                    for datagram in a[..len].chunks(size).filter(|d| cid::of(d).is_some()) {
+                        self.send(&Frame::ToOwner(from, datagram), address).await;
+                    }
+                },
+                r = self.socket.receive(&mut b) => if let Ok((len, size, from)) = r {
+                    for bytes in b[..len].chunks(size) {
+                        match self.accept(from.peer, bytes) {
+                            Some(Frame::Taken(cid)) if sent.remove(&cid).is_some() => {
+                                (last, wait) = (tokio::time::Instant::now(), WAIT);
+                                again = last + wait;
+                            }
+                            Some(Frame::ToDevice(route, datagram)) => {
+                                transmit(secure, datagram, route).await;
+                            }
+                            Some(Frame::ToOwner(route, datagram)) => {
+                                self.send(&Frame::ToOwner(route, datagram), address).await;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -184,7 +254,7 @@ struct Gateway {
     limit: RateLimit,
     targets: Arc<Targets>,
     metrics: Arc<Metrics>,
-    done: mpsc::UnboundedSender<(ExchangeId, Response, Duration, String)>,
+    done: mpsc::UnboundedSender<(ExchangeId, Arc<Answer>, Duration, String)>,
     in_flight: InFlight,
     draining: bool,
 }
@@ -229,14 +299,29 @@ impl Gateway {
         }
     }
 
+    /// The other gateway that has the session of this datagram. A session that moved here still has
+    /// the name of its first gateway in its ID, and nobody knows for 5 seconds that this one is gone.
+    fn owner(&self, datagram: &[u8]) -> Option<(&Neighbours, SocketAddr)> {
+        let here = |cid| self.dtls.as_ref().is_some_and(|d| d.has(&cid));
+        let n = self.neighbours.as_ref()?;
+        let owner = n.cluster.owner(datagram)?;
+        (!cid::of(datagram).is_some_and(here)).then_some((n, owner))
+    }
+
+    fn payer(&self, from: Route, datagram: &[u8]) -> Payer {
+        if let Some((n, _)) = self.owner(datagram) {
+            return Payer::Elsewhere(n.cluster.is_real(from.peer).then_some(from.peer));
+        }
+        let dtls = self.dtls.as_ref();
+        dtls.map_or(Payer::Nobody, |d| d.payer(&from, datagram))
+    }
+
     /// A datagram from the internet.
     async fn secure_datagram(&mut self, from: Route, bytes: &[u8]) {
-        if let Some(n) = &self.neighbours {
-            if let Some(owner) = n.cluster.owner(bytes) {
-                self.metrics.forwarded.fetch_add(1, Relaxed);
-                n.send(&Frame::ToOwner(from, bytes), owner).await;
-                return;
-            }
+        if let Some((n, owner)) = self.owner(bytes) {
+            self.metrics.forwarded.fetch_add(1, Relaxed);
+            n.send(&Frame::ToOwner(from, bytes), owner).await;
+            return;
         }
         self.records(from, bytes).await;
     }
@@ -251,7 +336,13 @@ impl Gateway {
             Err(_) => return,
         };
         match frame {
-            Some(Frame::ToOwner(route, datagram)) => self.records(route, datagram).await,
+            Some(Frame::ToOwner(route, datagram)) => {
+                // One device cannot get more with many addresses at the other gateways.
+                let payer = self.payer(route, datagram);
+                if self.allow(route, payer) {
+                    self.records(route, datagram).await;
+                }
+            }
             Some(Frame::ToDevice(route, datagram)) => {
                 transmit(self.secure.as_ref(), datagram, route).await;
             }
@@ -275,6 +366,7 @@ impl Gateway {
             return;
         }
         let now = Instant::now();
+        let first = !dtls.has_from(&cid[..cluster::ID_LEN]);
         if n.cluster.take(cid, now) {
             if let Some(id) = dtls.adopt(moving, now) {
                 self.metrics.adopted.fetch_add(1, Relaxed);
@@ -282,9 +374,13 @@ impl Gateway {
                 self.endpoint.restore(&Peer::Secure(id), answers, now);
             }
             // At once, so that the others do not wait for the next second.
-            self.announce().await;
+            if first {
+                self.announce().await;
+            }
         }
-        if let Some(n) = &self.neighbours {
+        // The other gateway counts a session without this answer as lost.
+        let here = self.dtls.as_ref().is_some_and(|d| d.has(&cid));
+        if let Some(n) = self.neighbours.as_ref().filter(|_| here) {
             n.send(&Frame::Taken(cid), from).await;
         }
     }
@@ -317,70 +413,31 @@ impl Gateway {
         let (Some(n), Some(dtls)) = (&self.neighbours, &mut self.dtls) else {
             return;
         };
-        let Some((to, address)) = n.cluster.successor() else {
+        let Some(next) = n.cluster.successor() else {
             return;
         };
         let now = self.metrics.now();
-        let mut waiting = HashMap::new();
+        let mut sessions = Vec::new();
         for (id, m) in dtls.take_movable() {
             let answers = self.endpoint.answered(&Peer::Secure(id), now);
-            let sealed = m.encode(&answers).map(|s| n.cluster.seal(to, &s));
+            let sealed = m.encode(&answers).map(|s| n.cluster.seal(next.0, &s));
             if let Some(Ok(sealed)) = sealed {
-                waiting.insert(m.cid, sealed);
+                sessions.push((m.cid, sealed));
             }
         }
-        let all = waiting.len();
+        let all = sessions.len();
         if all == 0 {
             return;
         }
-        let end = tokio::time::Instant::now() + HAND_OVER;
-        let mut again = tokio::time::interval(Duration::from_millis(200));
-        let (mut a, mut b) = (vec![0; 65536], vec![0; 65536]);
-        loop {
-            tokio::select! {
-                () = tokio::time::sleep_until(end) => break,
-                _ = again.tick() => {
-                    // Not all at once, because the other side has a small buffer.
-                    for sealed in waiting.values().take(500) {
-                        n.send(&Frame::Session(to, sealed), address).await;
-                    }
-                }
-                r = receive(self.secure.as_ref(), &mut a) => if let Ok((len, size, from)) = r {
-                    for datagram in a[..len].chunks(size).filter(|d| cid::of(d).is_some()) {
-                        n.send(&Frame::ToOwner(from, datagram), address).await;
-                    }
-                },
-                r = n.socket.receive(&mut b) => if let Ok((len, size, from)) = r {
-                    for bytes in b[..len].chunks(size) {
-                        match n.accept(from.peer, bytes) {
-                            Some(Frame::Taken(cid)) => {
-                                waiting.remove(&cid);
-                            }
-                            Some(Frame::ToDevice(route, datagram)) => {
-                                transmit(self.secure.as_ref(), datagram, route).await;
-                            }
-                            Some(Frame::ToOwner(route, datagram)) => {
-                                n.send(&Frame::ToOwner(route, datagram), address).await;
-                            }
-                            _ => {}
-                        }
-                    }
-                    if !waiting.is_empty() && waiting.len() < all && waiting.len() % 500 == 0 {
-                        again.reset_immediately();
-                    }
-                }
-            }
-        }
-        let lost = waiting.len();
+        let lost = n.give(sessions, next, self.secure.as_ref()).await;
         println!(
             "sessions moved to a different gateway: {}, lost: {lost}",
             all - lost
         );
     }
 
-    fn allow(&mut self, from: Route) -> bool {
-        self.metrics.datagrams.fetch_add(1, Relaxed);
-        let ok = self.limit.allow(from.peer.ip(), Instant::now());
+    fn allow(&mut self, from: Route, payer: Payer) -> bool {
+        let ok = self.limit.allow(from.peer.ip(), payer, Instant::now());
         if !ok {
             self.metrics.rate_limited.fetch_add(1, Relaxed);
         }
@@ -434,6 +491,10 @@ impl Gateway {
                     (Peer::Plain(from), None) => network(from.peer.ip()).to_string(),
                     (Peer::Secure(session), None) => format!("{session:?}"),
                 };
+                if let Some(answer) = self.targets.next_block(&request, &source) {
+                    self.complete(id, &answer.response).await;
+                    return;
+                }
                 if self.draining || !self.in_flight.start(&source) {
                     self.metrics.overloaded.fetch_add(1, Relaxed);
                     self.complete(id, &target::busy()).await;
@@ -442,8 +503,8 @@ impl Gateway {
                 let (targets, done) = (self.targets.clone(), self.done.clone());
                 tokio::spawn(async move {
                     let start = Instant::now();
-                    let response = targets.call(&request, identity.as_deref()).await;
-                    let _ = done.send((id, response, start.elapsed(), source));
+                    let answer = targets.call(&request, identity.as_deref(), &source).await;
+                    let _ = done.send((id, answer, start.elapsed(), source));
                 });
             }
         }
@@ -583,17 +644,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
         max_body: settings.max_body,
         verify_addresses: settings.verify_addresses,
+        max_exchanges: MAX_EXCHANGES,
+        max_exchange_bytes: 32 * 1024 * 1024,
         ..Config::default()
     };
     let mut secret = [0; 16];
     openssl::rand::rand_bytes(&mut secret)?;
     let (done, mut results) = mpsc::unbounded_channel();
+    let mut endpoint = Endpoint::new(endpoint_config, u128::from_be_bytes(secret));
+    endpoint.set_owner(owner);
     let mut gateway = Gateway {
         plain,
         secure,
         dtls,
         neighbours,
-        endpoint: Endpoint::new(endpoint_config, u128::from_be_bytes(secret)),
+        endpoint,
         limit: RateLimit {
             rate: settings.rate,
             seen: HashMap::new(),
@@ -622,14 +687,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             // Some systems report an ICMP error of an earlier send as a receive error.
             r = receive(gateway.plain.as_ref(), &mut plain_buf) => if let Ok((len, size, from)) = r {
                 for datagram in plain_buf[..len].chunks(size) {
-                    if gateway.allow(from) {
+                    metrics.datagrams.fetch_add(1, Relaxed);
+                    if gateway.allow(from, Payer::Stranger) {
                         gateway.message(Peer::Plain(from), datagram).await;
                     }
                 }
             },
             r = receive(gateway.secure.as_ref(), &mut secure_buf) => if let Ok((len, size, from)) = r {
                 for datagram in secure_buf[..len].chunks(size) {
-                    if gateway.allow(from) {
+                    metrics.datagrams.fetch_add(1, Relaxed);
+                    let payer = gateway.payer(from, datagram);
+                    if gateway.allow(from, payer) {
                         gateway.secure_datagram(from, datagram).await;
                     }
                 }
@@ -641,10 +709,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
             }
-            Some((id, response, latency, source)) = results.recv() => {
+            Some((id, answer, latency, source)) = results.recv() => {
                 gateway.in_flight.end(&source);
-                metrics.response(response.code.class, latency);
-                gateway.complete(id, &response).await;
+                metrics.response(answer.response.code.class, latency);
+                gateway.complete(id, &answer.response).await;
             }
             () = tokio::time::sleep(Duration::from_millis(wait)) => {}
             _ = second.tick() => {
@@ -738,26 +806,88 @@ mod tests {
 
     #[test]
     fn rate_limit() {
+        const S: Payer = Payer::Stranger;
         let mut l = RateLimit {
             rate: 3,
             seen: HashMap::new(),
         };
         let (a, b) = (IpAddr::from([1, 1, 1, 1]), IpAddr::from([2, 2, 2, 2]));
         let t = Instant::now();
-        let burst: Vec<bool> = (0..5).map(|_| l.allow(a, t)).collect();
+        let burst: Vec<bool> = (0..5).map(|_| l.allow(a, S, t)).collect();
         assert_eq!(burst, [true, true, true, false, false]);
-        assert!(l.allow(b, t), "clients do not share a limit");
-        assert!(l.allow(a, t + Duration::from_secs(1)));
+        assert!(l.allow(b, S, t), "clients do not share a limit");
+        assert!(
+            l.allow(a, Payer::Handshake, t),
+            "false datagrams do not count here"
+        );
+        assert!(l.allow(a, S, t + Duration::from_secs(1)));
         let ip = |s: &str| s.parse::<IpAddr>().unwrap();
         // One IPv6 client with a new address for each datagram.
-        let burst = (0..5).filter(|i| l.allow(ip(&format!("2001:db8::{i}")), t));
+        let burst = (0..5).filter(|i| l.allow(ip(&format!("2001:db8::{i}")), S, t));
         assert_eq!(burst.count(), 3);
-        assert!(l.allow(ip("2001:db8:0:1::1"), t), "a different network");
+        assert!(l.allow(ip("2001:db8:0:1::1"), S, t), "a different network");
+        // The devices of a plant behind one address, when their packets arrive at a different gateway.
+        for port in 1..100 {
+            let known = Payer::Elsewhere(Some(SocketAddr::new(a, port)));
+            assert_eq!((0..5).filter(|_| l.allow(a, known, t)).count(), 3);
+        }
+        assert_eq!(
+            (0..5)
+                .filter(|_| l.allow(a, Payer::Elsewhere(None), t))
+                .count(),
+            3
+        );
         // A socket for both shows IPv4 clients in this form. They are not one network.
         assert_eq!(network(ip("::ffff:1.1.1.1")), a);
         for i in 0..200_000u32 {
-            l.allow(IpAddr::from(i.to_be_bytes()), t);
+            l.allow(IpAddr::from(i.to_be_bytes()), S, t);
         }
         assert!(l.seen.len() <= RateLimit::MAX_ADDRESSES);
+    }
+
+    /// The next gateway needs more than `HAND_OVER` for all sessions, and refuses each fourth one,
+    /// because its list does not have that device.
+    #[tokio::test]
+    async fn a_slow_gateway_gets_all_sessions() {
+        const ALL: u64 = 1200;
+        let any = SocketAddr::from(([127, 0, 0, 1], 0));
+        let mut two = Vec::new();
+        for _ in 0..2 {
+            let mut addresses = Addresses::default();
+            addresses.update(0, Some(vec![any]), Instant::now());
+            two.push(Neighbours {
+                socket: UdpSocket::bind(any).await.unwrap(),
+                cluster: Cluster::new(&[1; 32]).unwrap(),
+                addresses: Arc::new(Mutex::new(addresses)),
+            });
+        }
+        let (old, new) = (&two[0], &two[1]);
+        let to = new.cluster.id();
+        let session = |i: u64| {
+            let cid = i.to_be_bytes();
+            (cid, old.cluster.seal(to, &cid).unwrap())
+        };
+        let mut arrived = HashSet::new();
+        let slow = async {
+            let mut buf = [0; 2000];
+            loop {
+                let (len, _, from) = new.socket.receive(&mut buf).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                let Some(Frame::Session(to, sealed)) = new.accept(from.peer, &buf[..len]) else {
+                    continue;
+                };
+                let cid = new.cluster.open(to, sealed).unwrap().try_into().unwrap();
+                if u64::from_be_bytes(cid) % 4 > 0 {
+                    arrived.insert(cid);
+                    new.send(&Frame::Taken(cid), from.peer).await;
+                }
+            }
+        };
+        let next = (to, new.socket.local_addr().unwrap());
+        let lost = tokio::select! {
+            lost = old.give((0..ALL).map(session).collect(), next, None) => lost,
+            () = slow => 0,
+        };
+        assert_eq!((arrived.len(), lost), (900, 300));
     }
 }

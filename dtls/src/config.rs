@@ -91,6 +91,8 @@ pub struct Config {
     certificate_chain: Vec<Vec<u8>>,
     certificate_verifier: Option<Arc<dyn CertificateVerifier>>,
     connection_id: Option<Vec<u8>>,
+    cookie_secret: Option<[u8; 32]>,
+    old_cookie_secret: Option<[u8; 32]>,
 }
 
 impl Config {
@@ -127,6 +129,30 @@ impl Config {
     /// The check for the certificates of the peer.
     pub fn certificate_verifier(&self) -> Option<&dyn CertificateVerifier> {
         self.certificate_verifier.as_deref()
+    }
+
+    /// See [`Config::with_cookie_secret`].
+    pub(crate) fn cookie_secret(&self) -> Option<[u8; 32]> {
+        self.cookie_secret
+    }
+
+    /// The secret before that one. DTLS 1.3 accepts its cookies too.
+    pub(crate) fn old_cookie_secret(&self) -> Option<[u8; 32]> {
+        self.old_cookie_secret
+    }
+
+    /// The same configuration for a server that remembers nothing before the cookie: a new
+    /// connection with the same secret accepts the cookie of an earlier one. The secret must be
+    /// different for each address, because the cookie does not contain the address. With DTLS 1.3,
+    /// also the cookies of the `old` secret are good, see [`Dtls::expect_second_hello`].
+    ///
+    /// [`Dtls::expect_second_hello`]: crate::Dtls::expect_second_hello
+    pub fn with_cookie_secret(&self, secret: [u8; 32], old: Option<[u8; 32]>) -> Config {
+        Config {
+            cookie_secret: Some(secret),
+            old_cookie_secret: old,
+            ..self.clone()
+        }
     }
 
     /// The Connection ID that the peer must put in its records (RFC 9146).
@@ -777,6 +803,8 @@ impl ConfigBuilder {
             certificate_chain: self.certificate_chain,
             certificate_verifier: self.certificate_verifier,
             connection_id: self.connection_id,
+            cookie_secret: None,
+            old_cookie_secret: None,
         })
     }
 }

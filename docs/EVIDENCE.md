@@ -13,7 +13,7 @@ still open.
 | Kani, a model checker | Can any input break a rule? | 7 proofs hold | `cargo kani --features oscore` |
 | aiocoap clients | Is the server correct if the network loses 15% of the packets? | No wrong answer and no request that ran two times. In the last two runs of 180 exchanges, 359 were correct and 1 ended with a timeout | `python tests/interop/chaos.py` |
 | Eclipse Californium, the Java reference | Does our server pass the ETSI plugtests? | 46 of 46 | `python tests/interop/etsi.py` |
-| lakers, Mbed TLS, OpenSSL, aiocoap and libcoap | Do other implementations work with ours? | 14 setups of server and gateway; DTLS of the gateway 26 checks, its Connection IDs 18; DTLS of the library 12 with shared keys and 20 with certificates in each language (22 in Rust); TCP 16, TLS 14, OSCORE with seven algorithms and `Proxy-Uri` 27, EDHOC 13, Q-Block 12, groups 11 | [`tests/interop`](../tests/interop) |
+| lakers, Mbed TLS, OpenSSL, aiocoap and libcoap | Do other implementations work with ours? | 14 setups of server and gateway; DTLS of the gateway 26 checks, its Connection IDs 18; DTLS of the library 12 with shared keys and 24 with certificates in each language (26 in Rust); TCP 16, TLS 14, OSCORE with seven algorithms and `Proxy-Uri` 27, EDHOC 13, Q-Block 12, groups 11 | [`tests/interop`](../tests/interop) |
 | The heap itself | Can an attacker fill the memory? | At most 25 MiB in 8 attacks, each in 2 modes | `cargo test --release --test memory_limits -- --nocapture` |
 | Mutation testing | If someone breaks the code, do the tests see it? | First run on the server, client and parser: 999 of 1,401 changes caught, 92 missed, 13 did not end, 297 did not compile. We then added tests. Run on all modules, commit `12258ae`, 11 of 12 parts (one stopped): 1,407 changes that compile, 1,192 noticed (85%, with 20 tests that did not end), 215 missed, most in Q-Block, the server limits, EDHOC and groups. The programs in `tests/interop` do not count in this run. For example, only the test with aiocoap protects the signature of a group message. Then we added tests and tried the missed changes again. Our script cannot repeat 29 of them. Of the other 186, the tests noticed 156 and missed 30. We read those 30: about half cannot change what the code does | [`mutation.yml`](../.github/workflows/mutation.yml) |
 | A second, simple server | Does our server do the same as a slow server of about 200 lines that only follows the rules? | 100,000 random conversations with 4.4 million requests: no difference. A run of 400,000 before the last repairs: no difference | `MODEL_RUNS=100000 cargo test --release --test model` |
@@ -22,7 +22,7 @@ still open.
 | Small limits, loss, restarts, new addresses | Does a client ever get a wrong body? | 300,000 random networks: no | `SCENARIO_RUNS=300000 cargo test --release --test scenarios` |
 | Simulated cluster | Does a command run two times if servers pause, crash and wake up again? | 400 clusters of 4 servers, 360,825 commands: no command ran two times and no number was used two times. 80,157 times the device got no clear answer. A store without compare-and-swap fails this test | `CLUSTER_RUNS=400 cargo test --release --features oscore --test cluster` |
 | Three real gateways behind a load balancer that ignores affinity | Do sessions, uploads and Observe continue? | All checks pass | `python tests/interop/cluster.py PATH_OF_CID_CLIENT balance` |
-| Mbed TLS clients while each gateway is replaced | Do the sessions move, and is an encryption number ever used two times? | 12 sessions with 3 cipher suites, 3 updates: no new handshake and no number two times. Each device asked 40 questions without repeating any, and got no answer to 0 to 2 of them. A real device asks again. With a planted fault, the check fails | `python tests/interop/cluster.py PATH_OF_CID_CLIENT update` |
+| Mbed TLS clients while each gateway is replaced | Do the sessions move, and is an encryption number ever used two times? | 12 sessions with 3 cipher suites, 3 updates: no new handshake and no number two times. Each device asked 40 questions without repeating any, and in our last five runs none got lost. With a planted fault, the check fails | `python tests/interop/cluster.py PATH_OF_CID_CLIENT update` |
 | The heap again | Does freed memory hold keys? | No key found, also for the shared key and the private key of DTLS. Optimized code with more OSCORE ciphers left two keys, and DTLS left both of its keys, until 2026-12-28 | `cargo test --release --features group,dtls,algorithms --test key_wipe` |
 | Emulators of DynamoDB, Azure Tables and Firestore | Do the stores really compare before they write? | All three pass with the client library of the cloud. An emulator is not the cloud | `node deploy/function/test-stores.mjs aws azure gcp`, `stores_emulator.py` for Python |
 | Miri, an interpreter for Rust | Is the code right on other processors? | The main tests pass on emulated big-endian (s390x) and 32-bit (i686) processors | the `processors` job in [`ci.yml`](../.github/workflows/ci.yml) |
@@ -115,6 +115,33 @@ repaired since the fourth round are in the [changelog](../CHANGELOG.md).
 | **If the store of `SecureApp` failed for a moment, the server gave no answer, and each request kept its place for 4 minutes.** A busy device got nothing in that time, also after the store worked again. | test with a store that fails |
 | Many GETs made the server forget a command, which then ran again if it was repeated. Our comparison of servers showed this, and we had only written it down. | reading our own list of open faults |
 | The gateway counted each IPv6 address, so one client with a /64 network had no real limit. We knew this one, it was in SECURITY.md. | reading |
+
+## Sixth round: a factory with a bad network
+
+We asked what a real plant does to the library: sensors that start again for each reading, a power cut for all of them, a
+network that loses, repeats and reorders packets, web servers that close connections, and somebody who has the key of one
+device. We also read the library, the packages and the gateway again. The [changelog](../CHANGELOG.md) has the smaller
+faults.
+
+| Fault | Found by |
+|---|---|
+| **A sensor that starts again lost readings.** It used an old message ID, so the server took the new reading for a copy, and said 2.04. | simulated sensors that start again for each reading |
+| **Handshakes with certificates did not end if the network lost packets.** Of 80 clients of OpenSSL 4 with DTLS 1.3, 29 connected to our Python server, and now 79. | OpenSSL and libcoap over a network that loses 15% |
+| libcoap with a shared key could not connect to a server that also has a certificate. | the same test |
+| **1,500 sensors that connected to the gateway at the same moment ended the handshakes of each other.** Behind one address, the last ones needed 18 to 35 seconds, and now 4. With `COAP_RATE=0`, as if each had its own address, none had a session after 37 seconds, and now all after 1.5. | simulated power cut |
+| **False hellos stopped all new devices, and datagrams with the false address of a plant stopped its sensors.** | attack test |
+| **Strangers could fill the memory of the gateway without a key**, and one stolen key could take most places for uploads. | attack test with a measurement of the memory |
+| **One client of the proxy could stop the name lookups of all others.** | attack test |
+| The gateway lost readings if the web server ended an idle connection at the same moment. | reading, then sensors in the rhythm of the server |
+| Linux dropped most messages of 1,000 sensors that sent at the same moment. A server in TypeScript needed 30 seconds for all of them, and now 6, or 0.1 with [one setting of the system](../README.md#the-gateway). | 1,000 sensors that all send within 5 ms, on Linux |
+| **After each update of a gateway, devices got no answer for 5 seconds.** Of 1,000 sensors, about 480 had to repeat a message after each update, and now about 15. | a simulation of what AWS does in an update, with 1,000 sensors that send all the time |
+| **In an update with many devices, many sessions got lost:** 2,195 of 4,000 with a tenth of a processor, and all above the limit of one gateway. Now none. | the same simulation, and a slow processor |
+| **1,000 devices that downloaded the same file of 1 MB stopped the gateway.** The function ran for each block and returned the whole file: 1.7 GB of memory, and after 40 seconds nobody had the file. Now the function runs one time for each download, and all have the file after a minute. | a simulated firmware update |
+| **An alarm waited until a large file was complete**, if the same client or the same proxy had a download or upload open: 10 seconds for 200 KB with 50 ms for each answer. | the program for a test plant on AWS, which measures how long each reading waits |
+| **A file of 200 KB through the proxy failed each time** with 50 ms for each answer. The proxy did not prove its address, so it got blocks of 64 bytes. | the same measurement with a proxy |
+| A revoked token (ACE) could work again if the device had more than 1,000 of them in memory. | reading |
+| With Q-Block, a client got 5.03 after 64 uploads in 4 minutes, and all clients together after 256. | reading |
+| Two of our repairs made new faults: a second hello in two pieces got no answer, and all devices behind one address shared a fixed limit. Never released. | test of small packets, and reading our own changes |
 
 ## What the proofs cover
 

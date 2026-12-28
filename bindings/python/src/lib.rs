@@ -147,7 +147,8 @@ fn decode<'py>(py: Python<'py>, data: &[u8]) -> PyResult<Decoded<'py>> {
     ))
 }
 
-/// Stateful UDP rules. A peer is (host, port).
+/// Stateful UDP rules. A peer is (host, port), or with DTLS (number of the session + space + name of
+/// the device, 0). All peers of one host or one device are one client if the memory is full.
 #[pyclass]
 struct UdpEndpoint(Endpoint<Peer>);
 
@@ -162,7 +163,9 @@ impl UdpEndpoint {
             verify_addresses,
             ..Config::default()
         };
-        Self(Endpoint::new(config, secret))
+        let mut endpoint = Endpoint::new(config, secret);
+        endpoint.set_owner(|peer: &Peer| (coap_verified_shared::owner(&peer.0), 0));
+        Self(endpoint)
     }
 
     /// The peer proved its address with a DTLS handshake.

@@ -9,9 +9,10 @@ mod ossl_helper;
 use std::sync::Arc;
 use std::time::Instant;
 
-use dimpl::{Config, Dtls, DtlsCertificate, NamedGroup};
+use dimpl::crypto::Dtls13CipherSuite;
+use dimpl::{Config, ConfigBuilder, Dtls, DtlsCertificate, NamedGroup, ProtocolVersion};
 
-use crate::common::drain_outputs;
+use crate::common::{complete_dtls13_handshake, deliver_packets, drain_outputs};
 use crate::ossl_helper::{DtlsCertOptions, OsslDtlsCert};
 
 fn certificate() -> DtlsCertificate {
@@ -297,4 +298,67 @@ fn dtls13_first_server_response_omits_disabled_cookie() {
         hello_extension(first, 2, COOKIE).is_none(),
         "cookies disabled"
     );
+}
+
+/// A change of coap-verified: the server that sent the HelloRetryRequest is gone, and a new one knows
+/// only the cookie. The client has a key share for one group, and perhaps the servers want the other.
+#[test]
+fn a_new_server_continues_from_the_cookie() {
+    let now = Instant::now();
+    let suites = [
+        Dtls13CipherSuite::AES_128_GCM_SHA256,
+        Dtls13CipherSuite::AES_256_GCM_SHA384,
+    ];
+    let groups = [NamedGroup::X25519, NamedGroup::Secp256r1];
+    let new = |builder: ConfigBuilder, secret, old| {
+        let config = builder.build().unwrap().with_cookie_secret(secret, old);
+        let mut dtls = Dtls::new_auto(Arc::new(config), certificate(), now);
+        dtls.handle_timeout(now).unwrap();
+        dtls
+    };
+    for case in 0..8 {
+        let (suite, group) = (suites[case & 1], groups[case >> 1 & 1]);
+        let config = Config::builder().dtls13_cipher_suites(&suites);
+        let mut client = new(config.kx_groups(&groups), [0; 32], None);
+        client.set_active(true);
+        client.handle_timeout(now).unwrap();
+        let server = |suite, secret, old| {
+            let config = Config::builder().dtls13_cipher_suites(&[suite]);
+            new(config.kx_groups(&[group]), secret, old)
+        };
+
+        let mut first = server(suite, [1; 32], None);
+        deliver_packets(&drain_outputs(&mut client).packets, &mut first);
+        deliver_packets(&drain_outputs(&mut first).packets, &mut client);
+        let hello = drain_outputs(&mut client).packets;
+        assert_eq!(hello.len(), 1);
+        let hello = &hello[0];
+
+        // Another secret, another suite, and each changed byte of the cookie.
+        let refuses = |mut server: Dtls, hello: &[u8]| {
+            server.expect_second_hello();
+            server.handle_packet(hello).unwrap_err();
+            let illegal_parameter = [21, 0xfe, 0xfd, 0, 0, 0, 0, 0, 0, 0, 1, 0, 2, 2, 47];
+            assert_eq!(drain_outputs(&mut server).packets, [illegal_parameter]);
+        };
+        refuses(server(suite, [2; 32], Some([3; 32])), hello);
+        refuses(server(suites[!case & 1], [1; 32], None), hello);
+        let cookie = &hello_extension(hello, 1, 44).unwrap()[2..];
+        let start = hello
+            .windows(cookie.len())
+            .position(|w| w == cookie)
+            .unwrap();
+        for at in start..start + cookie.len() {
+            let mut changed = hello.clone();
+            changed[at] ^= 1;
+            refuses(server(suite, [1; 32], None), &changed);
+        }
+
+        let (secret, old) = [([1; 32], None), ([2; 32], Some([1; 32]))][case >> 2];
+        let mut second = server(suite, secret, old);
+        second.expect_second_hello();
+        second.handle_packet(hello).unwrap();
+        complete_dtls13_handshake(&mut client, &mut second, now);
+        assert_eq!(second.protocol_version(), Some(ProtocolVersion::DTLS1_3));
+    }
 }

@@ -99,6 +99,26 @@ fn the_client_reports_what_to_send_and_when() {
 }
 
 #[test]
+fn the_proxy_names_the_network_of_the_client() {
+    let settings = map(&[("verify_addresses", Value::Bool(false))]);
+    let mut proxy = Handle::new("proxy", list(vec![settings, [1; 16][..].into()])).unwrap();
+    let mut from = |peer: &str| {
+        // GET coap://a, as a Proxy-Uri.
+        let bytes = [&[0x50, 1, 0, 1, 0xd8, 22][..], b"coap://a"].concat();
+        let step = proxy.call("client", list(vec![int(0), peer.into(), bytes[..].into()]));
+        let step = step.unwrap();
+        let actions = get(&step, "actions").as_array().unwrap();
+        get(&actions[0], "from").as_text().unwrap().to_owned()
+    };
+    assert_eq!(from("1 192.0.2.1"), "192.0.2.1");
+    assert_eq!(from("2 ::ffff:192.0.2.1"), "192.0.2.1");
+    assert_eq!(from("1 2001:db8::1"), "2001:db8::");
+    assert_eq!(from("1 2001:db8::ffff:0:0:1"), "2001:db8::");
+    assert_eq!(from("1 2001:db8:0:1::1"), "2001:db8:0:1::");
+    assert_eq!(from("1 fe80::1%en0"), "fe80::");
+}
+
+#[test]
 fn unknown_names_and_missing_arguments_do_not_panic() {
     assert!(call("no.such", list(vec![])).is_err());
     assert!(call("cbor.decode", Value::Null).is_err());

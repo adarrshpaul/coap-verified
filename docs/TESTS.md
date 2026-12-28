@@ -28,10 +28,11 @@
 | Random and damaged messages, compared field by field with the `coap-lite` parser | [`codec_properties`](../tests/codec_properties.rs) |
 | Server side of 28 scenarios from the ETSI CoAP#4 list, our own reading | [`etsi_scenarios`](../tests/etsi_scenarios.rs) |
 | Simulated networks with 25% loss, duplicates and reordering: a request never runs two times | [`network_scenarios`](../tests/network_scenarios.rs) |
-| 33 attacks with well-formed messages | [`attacks`](../tests/attacks.rs) |
+| 40 attacks with well-formed messages | [`attacks`](../tests/attacks.rs) |
 | Our parser and libcoap with the same random bytes; random sequences for the server and the client | [`fuzz`](../fuzz) |
 | Proofs for all inputs of a limited size | [`proofs.rs`](../src/proofs.rs) |
 | The heap during 8 attacks | [`memory_limits`](../tests/memory_limits.rs) |
+| A plant with 1,500 sensors behind one address, after a power cut, in an update of all gateways, and under attack: false hellos, false datagrams, a stolen key | [`plant.py`](../tests/interop/plant.py) |
 | aiocoap clients over a network that loses 15% of the packets | [`chaos.py`](../tests/interop/chaos.py) |
 | A simple server as the reference, random networks with small limits, simulated months with crashes | [`model`](../tests/model.rs), [`scenarios`](../tests/scenarios.rs), [`simulation`](../tests/simulation.rs) |
 | Both of our servers send the same bytes in random conversations | [`fixed`](../tests/fixed.rs) |
@@ -46,7 +47,7 @@
 | The independent libcoap client with DTLS: wrong keys, false certificates, removed devices, loss, floods, shutdown | [`secure.py`](../tests/interop/secure.py) |
 | DTLS attacks: false addresses, replay, damaged records, handshake floods | gateway: [`dtls.rs`](../gateway/src/dtls.rs), library: [`dtls`](../tests/dtls.rs), and with random attacks [`dtls`](../fuzz/fuzz_targets/dtls.rs) |
 | DTLS of the library with libcoap, as client and as server, in three languages | [`dtls.py`](../tests/interop/dtls.py) |
-| Certificates: DTLS 1.2 and 1.3 with OpenSSL and libcoap, false servers and false devices, in three languages | [`dtls_certificates.py`](../tests/interop/dtls_certificates.py), [`dtls_certificates`](../tests/dtls_certificates.rs) |
+| Certificates: DTLS 1.2 and 1.3 with OpenSSL and libcoap, false servers and false devices, and a network that loses 15% of the packets, in three languages | [`dtls_certificates.py`](../tests/interop/dtls_certificates.py), [`dtls_certificates`](../tests/dtls_certificates.rs) |
 | DTLS in TypeScript and Python: refused settings, a new address, removed devices, restarts | [`dtls.test.mjs`](../bindings/typescript/test/dtls.test.mjs), [`test_dtls.py`](../bindings/python/tests/test_dtls.py) |
 | The tests of dimpl for our copy of it, and Connection IDs | [`dtls/tests`](../dtls/tests) |
 | Cloud modules with mock APIs, and each function package as its platform calls it | [`deploy`](../deploy) |

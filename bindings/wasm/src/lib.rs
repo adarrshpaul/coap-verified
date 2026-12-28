@@ -182,7 +182,8 @@ fn datagram(peer: &str, bytes: &[u8]) -> JsValue {
     o.into()
 }
 
-/// Stateful UDP rules. `peer` is any string that identifies the client.
+/// Stateful UDP rules. `peer` is a number, a space, and the address or the name of the device. All
+/// peers with the same last part are one client if the memory is full.
 #[wasm_bindgen]
 pub struct UdpEndpoint(Endpoint<String>);
 
@@ -209,7 +210,9 @@ impl UdpEndpoint {
             verify_addresses,
             ..Config::default()
         };
-        Ok(Self(Endpoint::new(config, u128::from_be_bytes(secret))))
+        let mut endpoint = Endpoint::new(config, u128::from_be_bytes(secret));
+        endpoint.set_owner(|peer: &String| shared::owner(peer));
+        Ok(Self(endpoint))
     }
 
     /// The peer proved its address with a DTLS handshake.

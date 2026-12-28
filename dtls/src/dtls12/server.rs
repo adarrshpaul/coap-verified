@@ -156,7 +156,8 @@ impl Server {
     pub(crate) fn new_with_engine(mut engine: Engine, now: Instant) -> Server {
         engine.set_client(false);
         // Preserve the seeded sequence while deferring provider draws until needed.
-        let cookie_secret = engine.rng.seeded_bytes();
+        let seeded = engine.rng.seeded_bytes();
+        let cookie_secret = engine.config().cookie_secret().or(seeded);
 
         let extension_data = engine.pop_buffer();
         let defragment_buffer = engine.pop_buffer();
@@ -454,6 +455,7 @@ impl State {
         }
 
         let Some(cs) = selected else {
+            server.engine.refuse(40)?; // handshake_failure
             return Err((Error::SecurityError(
                 crate::SecurityError::NoMutuallyAcceptableCipherSuite,
             ))
@@ -475,6 +477,7 @@ impl State {
 
         // EMS is mandatory
         if !client_offers_ems {
+            server.engine.refuse(40)?; // handshake_failure
             return Err(Error::SecurityError(
                 crate::SecurityError::ExtendedMasterSecretNotNegotiated,
             )
@@ -763,14 +766,7 @@ impl State {
         drop(maybe);
 
         if cert_ranges.is_empty() {
-            // The handshake has no key material yet, so send a fatal alert in epoch 0.
-            server.engine.abort();
-            server
-                .engine
-                .create_record(ContentType::Alert, 0, false, |body| {
-                    body.push(2); // fatal
-                    body.push(40); // handshake_failure
-                })?;
+            server.engine.refuse(40)?; // handshake_failure
             server.state = State::Closed;
             return Err(Error::CertificateError(
                 crate::CertificateError::NoClientCertificateReceived,

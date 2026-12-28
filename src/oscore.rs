@@ -122,7 +122,7 @@ pub trait Cipher: Sized {
     /// `key` has [`Algorithm::key_len`] bytes. `None`: this algorithm is not available.
     fn new(algorithm: Algorithm, key: &[u8]) -> Option<Self>;
     /// `nonce` has [`Algorithm::nonce_len`] bytes. Returns the encrypted text with the tag at the
-    /// end. `None` if the hardware fails.
+    /// end. `None` if the text is too long or the hardware fails.
     fn encrypt(&self, nonce: &[u8], aad: &[u8], text: &[u8]) -> Option<Vec<u8>>;
     /// Must return `None` if the tag is wrong. Compare the tag in constant time.
     fn decrypt(&self, nonce: &[u8], aad: &[u8], data: &[u8]) -> Option<Vec<u8>>;
@@ -247,6 +247,8 @@ pub enum OscoreError {
     ProxyUri,
     /// This cipher does not have the algorithm. [`SoftwareAes`] needs the feature `algorithms`.
     UnknownAlgorithm,
+    /// The message is too large, or the hardware fails. AES-CCM takes 65,535 bytes: the options and the payload.
+    EncryptionFailed,
 }
 
 impl core::fmt::Display for OscoreError {
@@ -264,6 +266,9 @@ impl core::fmt::Display for OscoreError {
             Self::NotReserved => "reserve more sequence numbers",
             Self::ProxyUri => "Proxy-Uri is not a valid address",
             Self::UnknownAlgorithm => "the encryption algorithm is not available",
+            Self::EncryptionFailed => {
+                "encryption failed: AES-CCM takes at most 65,535 bytes, with the options"
+            }
         })
     }
 }
@@ -1153,7 +1158,7 @@ impl<C: Cipher> Context<C> {
     fn encrypt(&self, nonce: [u8; 13], aad: &[u8], text: &[u8]) -> Result<Vec<u8>, OscoreError> {
         self.sender
             .encrypt(&nonce[..self.algorithm.nonce_len()], aad, text)
-            .ok_or(OscoreError::InvalidContent)
+            .ok_or(OscoreError::EncryptionFailed)
     }
 
     fn decrypt(&self, nonce: [u8; 13], aad: &[u8], data: &[u8]) -> Result<Opened, OscoreError> {

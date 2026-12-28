@@ -47,7 +47,8 @@ pub(crate) fn to_js(value: Value) -> Result<JsValue, JsValue> {
             }
             // 1 and 1.0 are one key in JavaScript.
             if out.size() as usize != size {
-                return Err(refused("JavaScript cannot tell two keys of this map apart"));
+                let text = "JavaScript cannot tell two keys of this map apart";
+                return Err(failed(shared::bad_request(text)));
             }
             out.into()
         }
@@ -60,7 +61,7 @@ pub(crate) fn to_js(value: Value) -> Result<JsValue, JsValue> {
         Value::Bool(b) => b.into(),
         Value::Null => JsValue::NULL,
         Value::Simple(23) => JsValue::UNDEFINED,
-        Value::Simple(_) => return Err(refused("an unknown simple value")),
+        Value::Simple(_) => return Err(failed(shared::bad_request("an unknown simple value"))),
         Value::Float(x) => x.into(),
     })
 }

@@ -577,6 +577,15 @@ impl Dtls {
         }
     }
 
+    /// Call this on a new server if the next hello is the second one of a client, and the first one
+    /// went to a different connection with the same [`Config::with_cookie_secret`]. The cookie of
+    /// DTLS 1.3 has all that this server must know. It changes nothing for DTLS 1.2.
+    pub fn expect_second_hello(&mut self) {
+        if let Some(Inner::Server13(server)) = self.inner.as_mut() {
+            server.expect_second_hello();
+        }
+    }
+
     /// Epoch (upper 16 bits) and number of the newest protected record from the peer. 0 before
     /// the first. Compare it before and after [`Dtls::handle_packet`]: only a datagram that
     /// makes it larger may change the address of a peer (RFC 9146 section 6).

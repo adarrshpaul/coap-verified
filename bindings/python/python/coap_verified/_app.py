@@ -28,9 +28,10 @@ from typing import (
     Tuple,
     Union,
 )
+from urllib.parse import quote
 
 from . import _core
-from ._socket import close_socket
+from ._socket import close_socket, more_space
 from ._values import ContentError
 
 if TYPE_CHECKING:
@@ -299,7 +300,7 @@ class App:
         for r in self._routes:
             if any(s.startswith("{") for s in r.pattern):
                 continue
-            path = "/" + "/".join(r.pattern)
+            path = "/" + "/".join(quote(s, safe="") for s in r.pattern)
             all_ = links.setdefault(path, {})
             for k, v in r.attributes.items():
                 if v is not True and (not isinstance(v, str) or '"' in v or "\\" in v):
@@ -591,6 +592,7 @@ class UdpServer(asyncio.DatagramProtocol):
 
     def connection_made(self, transport: Any) -> None:
         self._transport = transport
+        more_space(transport)
 
     def datagram_received(self, data: bytes, addr: Any) -> None:
         if not self._closed:
@@ -615,7 +617,9 @@ class UdpServer(asyncio.DatagramProtocol):
             self._starting.append(missed)
         try:
             code, options, payload = await self._app._dispatch(raw, identity, True, None, sender)
-        except Exception:
+        except (Exception, asyncio.CancelledError):
+            if self._closed:
+                raise
             # For example a store that does not answer. A request without an answer keeps its place for 4 minutes.
             log.exception("CoAP request failed")
             code, options, payload = Response(code="5.00")._raw()

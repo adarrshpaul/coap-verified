@@ -219,6 +219,25 @@ fn an_acknowledged_request_waits_one_time_for_its_response() {
     assert_eq!(c.event(), Some(ClientEvent::TimedOut(id)));
 }
 
+/// A server that sends many messages can use an ID again too early.
+#[test]
+fn a_new_response_with_a_used_message_id_is_not_lost() {
+    let mut c = new_client();
+    for value in ["1", "2"] {
+        c.send(con(Code::GET, 0, "x"), 0);
+        let mut r = Message::new(Type::Confirmable, Code::CONTENT, 500).payload(value.as_bytes());
+        r.token = one(&mut c).token;
+        for _ in 0..2 {
+            give(&mut c, r.clone(), 0);
+            assert_eq!(one(&mut c).msg_type, Type::Acknowledgement);
+        }
+        let Some(ClientEvent::Response(_, r)) = c.event() else {
+            panic!("no answer {value}")
+        };
+        assert_eq!((r.payload, c.event()), (value.into(), None));
+    }
+}
+
 #[test]
 fn separate_responses_are_acknowledged_each_time_and_given_one_time() {
     let mut c = new_client();
@@ -377,6 +396,13 @@ fn the_client_repeats_only_when_that_helps_and_is_safe() {
             assert_eq!(find(&out[0], N::OBSERVE).len(), usize::from(observe));
         }
     }
+    // An encrypted request that is sent again is a replay.
+    let mut c = new_client();
+    let secret = con(Code::FETCH, 0, "x").option(N::OBSERVE, &[]);
+    c.send(secret.option(N::OSCORE, &[1, 5]), 0);
+    let m = one(&mut c);
+    give(&mut c, echo(&m, Code::CONTENT), 0);
+    assert!(sent(&mut c).is_empty() && c.event().is_some());
     // An error with Echo that is not 4.01 is a result.
     let mut c = new_client();
     c.send(con(Code::GET, 0, "x"), 0);

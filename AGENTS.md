@@ -135,6 +135,8 @@ For real devices, change `devices` to their names, and keep the state in an encr
 
 - No answer from `coap-client`: it must be libcoap 4.3.5 or later **with OpenSSL**. On Debian and Ubuntu it can have the name
   `coap-client-openssl`: make a link with the name `coap-client`.
-- `4.04`: no such path in `app.mjs`. `5.02`: the function failed, look at its log. `5.04`: it took more than 30 seconds.
+- `4.04`: no such path in `app.mjs`. `5.02`: the function failed, look at its log. `5.03`: it is busy, too many
+  large downloads are open, or the gateway has no connection to it, and then the log of the gateway has a line. `5.04`: it
+  took more than 30 seconds.
 - Report a result from a real account, also a bad one, with the
   [form](https://github.com/adarrshpaul/coap-verified/issues/new?template=cloud-result.md). Ask the person first.

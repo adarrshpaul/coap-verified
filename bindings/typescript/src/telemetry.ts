@@ -67,15 +67,17 @@ export class Telemetry {
   readonly handler = async (request: CoapRequest): Promise<CoapResponse> => {
     if (!request.identity && !this.#options.anonymous) return new CoapResponse(null, { code: '4.01' });
     const format = request.option(12);
-    const stored = await this.add({
+    const record: TelemetryRecord = {
       id: request.id ?? crypto.randomUUID(),
       device: request.identity ?? '',
       path: request.path,
       time: Date.now(),
       format: format ? format.reduce((n, b) => n * 256 + b, 0) : null,
       data: base64(request.payload),
-    });
-    if (stored) return new CoapResponse(null, { code: '2.04' });
+    };
+    if (await this.add(record)) return new CoapResponse(null, { code: '2.04' });
+    // It never has a place, so the device must not send it again.
+    if (encode(record).length > this.#sink.maxBytes) return new CoapResponse(null, { code: '4.13' });
     // Different times, so that the devices do not all come back together.
     const maxAge = 5 + Math.floor(Math.random() * 26);
     return new CoapResponse('not stored', { code: '5.03', options: [[14, Uint8Array.of(maxAge)]] });
@@ -83,7 +85,7 @@ export class Telemetry {
 
   /** `true` if the service stored the record. Never throws. */
   add(record: TelemetryRecord): Promise<boolean> {
-    const size = new TextEncoder().encode(JSON.stringify(record)).length;
+    const size = encode(record).length;
     const { maxRecords, maxBytes } = this.#sink;
     if (size > maxBytes || this.#pending + size > this.#options.maxPending) return Promise.resolve(false);
     return new Promise((done) => {
@@ -132,7 +134,9 @@ const encode = (r: TelemetryRecord) => new TextEncoder().encode(JSON.stringify(r
 export function kinesisSink(client: { putRecords(input: any): Promise<any> }, streamName: string): TelemetrySink {
   return {
     maxRecords: 500,
-    maxBytes: 4_000_000,
+    // The default limit of a stream for one record is 1 MiB. AWS describes no error of one record for that,
+    // only one of the whole call. For a stream with a higher limit, you can set more.
+    maxBytes: 1_000_000,
     async send(records) {
       // Kinesis can store a part of a call and still answer 200.
       const r = await client.putRecords({

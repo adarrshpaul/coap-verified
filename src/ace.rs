@@ -862,9 +862,9 @@ impl Guard {
     /// ended: then send a notification to all observers, so that [`Self::seal`] can end theirs.
     pub fn revoke(&mut self, hashes: &[Vec<u8>]) -> bool {
         for hash in hashes {
-            if !self.revoked.contains(hash) {
-                self.revoked.push_back(hash.clone());
-            }
+            // At the end: those of the newest list are the last ones to forget.
+            self.revoked.retain(|h| h != hash);
+            self.revoked.push_back(hash.clone());
         }
         let before = self.logins.len();
         self.logins.retain(|e| !self.revoked.contains(&e.hash));

@@ -343,6 +343,69 @@ fn half_uploads_do_not_fill_the_memory() {
     assert_eq!(event, Event::None);
 }
 
+/// A finished transfer stays only for a client that asks again. One sensor with five of them each
+/// second, and then 1,000 sensors.
+#[test]
+fn finished_transfers_make_place_for_new_ones() {
+    for peers in [1, 1000] {
+        let config = Config {
+            verify_addresses: false,
+            ..Config::default()
+        };
+        let mut s = QServer::<u16>::new(config, 1);
+        for i in 0..1000 {
+            let (peer, now) = (i % peers, u64::from(i) * 200);
+            let mut ask = |mut m: Message, num: u16| {
+                m.message_id.0 = i * 4 + num;
+                m.token = i.to_be_bytes().to_vec();
+                if let Event::Request(id, r) = s.receive(peer, &m.to_vec().unwrap(), now) {
+                    s.complete(id, &answer(&r), now);
+                }
+                let sent = s.poll(now).into_iter();
+                let sent = sent.map(|(_, b)| Message::parse(&b).unwrap());
+                sent.filter(|r| r.token == m.token).count()
+            };
+            for num in 0..3 {
+                let mut m = put(num, 40);
+                m.options.retain(|(n, _)| *n != N::REQUEST_TAG);
+                let m = m.option(N::REQUEST_TAG, &i.to_be_bytes());
+                assert_eq!(ask(m, num.into()), usize::from(num == 2), "upload {i}");
+            }
+            let get = request(Type::NonConfirmable, Code::GET, 0, "x");
+            let get = get.option(N::URI_QUERY, i.to_string().as_bytes());
+            assert_eq!(ask(get.option(N::Q_BLOCK2, &[0x0e]), 3), 10, "download {i}");
+        }
+    }
+}
+
+/// Its client can send the last block again, and then the request must not run two times.
+#[test]
+fn an_upload_with_a_slow_handler_keeps_its_place() {
+    let config = Config {
+        max_per_peer: 2,
+        ..Config::default()
+    };
+    let mut s = QServer::<u16>::new(config, 1);
+    s.endpoint().trust(1, 0);
+    let mut upload = |mid: u16, tag: u8| {
+        let mut m = put(0, 10);
+        m.message_id.0 = mid;
+        m.options.retain(|(n, _)| *n != N::REQUEST_TAG);
+        let event = s.receive(1, &m.option(N::REQUEST_TAG, &[tag]).to_vec().unwrap(), 0);
+        if let (Event::Request(id, r), true) = (&event, tag > 1) {
+            s.complete(*id, &answer(r), 0);
+        }
+        event
+    };
+    for tag in 1..9 {
+        assert!(
+            matches!(upload(tag.into(), tag), Event::Request(..)),
+            "{tag}"
+        );
+    }
+    assert_eq!(upload(100, 1), Event::None);
+}
+
 #[test]
 fn confirmable_blocks_are_acknowledged_and_lost_answers_come_again() {
     let mut s = new_server();

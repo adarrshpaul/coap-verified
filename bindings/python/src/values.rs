@@ -57,7 +57,9 @@ fn to_py<'py>(py: Python<'py>, value: Value, key: bool) -> PyResult<Bound<'py, P
                 false => PyList::new(py, all)?.into_any(),
             }
         }
-        Value::Map(_) if key => return Err(PyValueError::new_err("a map is a key of a map")),
+        Value::Map(_) if key => {
+            return Err(failed(py, shared::bad_request("a map is a key of a map")))
+        }
         Value::Map(m) => {
             let (out, size) = (PyDict::new(py), m.len());
             for (k, v) in m {
@@ -66,7 +68,7 @@ fn to_py<'py>(py: Python<'py>, value: Value, key: bool) -> PyResult<Bound<'py, P
             // 1, 1.0 and True are one key in Python.
             if out.len() != size {
                 let text = "Python cannot tell two keys of this map apart";
-                return Err(PyValueError::new_err(text));
+                return Err(failed(py, shared::bad_request(text)));
             }
             out.into_any()
         }
@@ -76,7 +78,7 @@ fn to_py<'py>(py: Python<'py>, value: Value, key: bool) -> PyResult<Bound<'py, P
         }
         Value::Bool(b) => PyBool::new(py, b).to_owned().into_any(),
         Value::Null | Value::Simple(23) => py.None().into_bound(py),
-        Value::Simple(_) => return Err(PyValueError::new_err("an unknown simple value")),
+        Value::Simple(_) => return Err(failed(py, shared::bad_request("an unknown simple value"))),
         Value::Float(x) => PyFloat::new(py, x).into_any(),
     })
 }

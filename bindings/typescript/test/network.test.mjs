@@ -1,6 +1,8 @@
 // Real UDP sockets on this computer.
 import assert from 'node:assert/strict';
 import { createSocket } from 'node:dgram';
+import dnsPromises from 'node:dns/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { test } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import * as ace from '../dist/ace.js';
@@ -268,6 +270,30 @@ test('a state that is stale at once does not make the client ask all the time', 
   }
 });
 
+test('a state that is good for months does not keep the client and the proxy busy', async (t) => {
+  const use = closer(t);
+  const app = new CoapApp();
+  const months = new Uint8Array(4).fill(255);
+  app.get('/serial', () => new CoapResponse('7', { options: [[14, months]] }), { obs: true });
+  const server = use(await serveUdp(app, { port: 0 }));
+  const proxy = use(await serveProxy({ port: 0, allowInternal: true }));
+  // Node warns each time a timer is too long, and then runs it at once.
+  const warnings = [];
+  const note = (warning) => warnings.push(warning.name);
+  process.on('warning', note);
+  t.after(() => process.off('warning', note));
+  const direct = use(await connect(`coap://127.0.0.1:${server.port}`));
+  await next(direct.observe('/serial'), '7');
+  await sleep(50);
+  assert.equal(warnings.length, 0, 'the client');
+  direct.close();
+  const through = use(await connect(`coap://127.0.0.1:${proxy.port}`, { proxy: true }));
+  await next(through.observe(`coap://127.0.0.1:${server.port}/serial`), '7');
+  through.close();
+  await sleep(50);
+  assert.equal(warnings.length, 0, 'the proxy');
+});
+
 test('an encrypted observation goes on after the server starts again', async (t) => {
   t.mock.method(Math, 'random', () => -0.49); // waits 0.1 s and not 5 to 15 s
   const use = closer(t);
@@ -453,9 +479,12 @@ test('the directory: registration, observed lookup, end, and two owners', async 
   const core = await viewer.get('/.well-known/core');
   assert.match(Buffer.from(core.payload).toString(), /core\.rd/);
   assert.equal((await viewer.post('/.well-known/rd?ep=x')).code, '4.04', 'closed by default');
-  // Two seconds without a renewal.
-  assert.equal((await device.post('/rd?ep=short&lt=1&base=coap://192.0.2.2', '</s>;rt="light"', { contentFormat: 40 })).code, '2.01');
+  const short = await device.post('/rd?ep=short&lt=3600&base=coap://192.0.2.2', '</s>;rt="light"', { contentFormat: 40 });
+  assert.equal(short.code, '2.01');
   assert.ok((await links.next()).value.response.payload.length > 0);
+  // This changes no link, but its new end counts.
+  const place = short.options.filter(([n]) => n === 8).map(([, v]) => Buffer.from(v).toString()).join('/');
+  assert.equal((await device.post(`/${place}?lt=1`)).code, '2.04');
   assert.equal((await links.next()).value.response.payload.length, 0, 'the end of a registration reaches the observer');
 });
 
@@ -526,6 +555,48 @@ test('the proxy: cache, large bodies, shared observation, closed networks', asyn
   assert.equal((await a.get('/x')).code, '4.04');
   assert.equal((await a.get('http://127.0.0.1/x')).code, '5.05');
   await assert.rejects(serveProxy({ host: '0.0.0.0', port: 0 }), /insecure/);
+});
+
+test('the proxy: slow names of one client do not take all threads', async (t) => {
+  const use = closer(t);
+  const { app } = lamp();
+  const server = use(await serveUdp(app, { port: 0 }));
+  const names = [];
+  let running = 0;
+  let most = 0;
+  const real = dnsPromises.lookup;
+  t.after(() => {
+    dnsPromises.lookup = real;
+    syncBuiltinESMExports();
+  });
+  dnsPromises.lookup = async (name) => {
+    names.push(name);
+    most = Math.max(most, ++running);
+    await new Promise((done) => setTimeout(done, 200));
+    running--;
+    if (name === 'gone.example') throw new Error('unknown');
+    return [{ address: '127.0.0.1', family: 4 }];
+  };
+  syncBuiltinESMExports();
+  const proxy = use(await serveProxy({ host: '::', port: 0, insecure: true, verifyAddresses: false, allowInternal: true, timeoutMs: 700 }));
+  // One client sends one request at a time, so these are twelve clients with one address.
+  const get = async (host, to = '127.0.0.1') => use(await connect(`coap://${to}:${proxy.port}`, { proxy: true })).get(`coap://${host}:${server.port}/lamp`);
+  const slow = Promise.all(Array.from({ length: 12 }, (_, i) => get(`slow${i}.example`)));
+  await new Promise((done) => setTimeout(done, 50));
+  assert.equal((await get('127.0.0.1')).code, '2.05', 'an address needs no lookup');
+  assert.equal(most, 2);
+  assert.equal((await get('other.example', '[::1]')).code, '2.05');
+  const codes = (await slow).map((r) => r.code);
+  assert.equal(most, 3, 'a different client does not wait');
+  assert.ok(codes.includes('2.05') && codes.includes('5.04'), `the last ones waited too long: ${codes}`);
+  assert.ok(names.length < 12, 'and need no lookup after that');
+
+  names.length = 0;
+  assert.deepEqual((await Promise.all([get('same.example'), get('same.example')])).map((r) => r.code), ['2.05', '2.05']);
+  assert.equal((await get('same.example')).code, '2.05');
+  assert.deepEqual(names, ['same.example'], 'one lookup for all');
+  for (let i = 0; i < 2; i++) assert.equal((await get('gone.example')).code, '5.02');
+  assert.equal(names.length, 3, 'a failure is not stored');
 });
 
 test('a reverse proxy', async (t) => {

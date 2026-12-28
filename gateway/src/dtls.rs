@@ -2,17 +2,21 @@
 //! this module has no socket: datagrams go in, datagrams and decrypted messages come out.
 
 use std::cmp::Reverse;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::hash::{BuildHasher, RandomState};
 use std::io::{self, Read, Write};
+use std::net::SocketAddr;
 use std::sync::{Arc, RwLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use coap_verified::hello::Hello;
+use coap_verified::uri::network;
 use openssl::error::ErrorStack;
 use openssl::ex_data::Index;
 use openssl::hash::MessageDigest;
 use openssl::memcmp;
 use openssl::nid::Nid;
-use openssl::pkey::PKey;
+use openssl::pkey::{PKey, PKeyRef, Private};
 use openssl::rand::rand_bytes;
 use openssl::sign::Signer;
 use openssl::ssl::{
@@ -29,6 +33,11 @@ use crate::net::Route;
 const MTU: u32 = 1200;
 const MAX_HANDSHAKES: usize = 1000;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Without a free place, a handshake of this age ends for a new one.
+const HANDSHAKE_IS_SLOW: Duration = Duration::from_secs(5);
+/// In an update, one gateway gets the sessions of all others. Without OpenSSL a session needs 4 KB
+/// and not 95, so for each place this many of them are permitted.
+const MOVED: usize = 10;
 
 /// The mandatory suites of RFC 7252 section 9 are the two CCM_8 suites. OpenSSL permits their
 /// short tag only at security level 0, so weak keys are refused in `parse_devices` instead.
@@ -37,7 +46,35 @@ const CIPHERS: &str = "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256
     PSK-AES128-GCM-SHA256:PSK-AES128-CCM:PSK-AES128-CCM8:@SECLEVEL=0";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct SessionId(u64);
+pub struct SessionId {
+    number: u64,
+    /// The same for all sessions of one device. A hash of its name with a secret of this process.
+    device: u64,
+}
+
+impl SessionId {
+    /// The same value for all sessions of one device.
+    pub fn owner(self) -> Self {
+        Self { number: 0, ..self }
+    }
+}
+
+/// Who pays for a datagram in the rate limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Payer {
+    /// It looks like a record of this device. Its key decides later, but a stranger must guess the address
+    /// and the port, or a connection ID.
+    Device(SessionId),
+    /// A device that returned its cookie.
+    Handshake,
+    /// The connection ID is of a different gateway, which checks the record. With the address of the
+    /// device, if that gateway answered it.
+    Elsewhere(Option<SocketAddr>),
+    /// The sender address can be false, and an answer costs work.
+    Stranger,
+    /// The answer is small and leaves nothing in memory, or there is none.
+    Nobody,
+}
 
 /// The memory "socket" of one peer.
 #[derive(Default)]
@@ -65,17 +102,66 @@ impl Write for Pipe {
     }
 }
 
+/// Proves that the peer receives at its address. Without it, a false sender address could make this
+/// server send large handshakes to a victim. The number of the minute is in it, so a recorded one
+/// soon has no use (RFC 6347 section 4.2.1).
+fn cookie(secret: &PKeyRef<Private>, peer: Route, minutes_ago: u64) -> Result<Vec<u8>, ErrorStack> {
+    let since = SystemTime::now().duration_since(UNIX_EPOCH);
+    let minute = since.map_or(0, |t| t.as_secs() / 60);
+    let mut signer = Signer::new(MessageDigest::sha256(), secret)?;
+    signer.update(&minute.saturating_sub(minutes_ago).to_be_bytes())?;
+    signer.update(peer.peer.to_string().as_bytes())?;
+    signer.sign_to_vec()
+}
+
+fn is_cookie(secret: &PKeyRef<Private>, peer: Route, given: &[u8]) -> bool {
+    [0, 1].into_iter().any(|ago| {
+        cookie(secret, peer, ago).is_ok_and(|v| v.len() == given.len() && memcmp::eq(&v, given))
+    })
+}
+
+/// The size of each handshake message of a device, by its number. OpenSSL reserves the memory when
+/// the first piece arrives, for 10 messages of 100 KB each, and needs no key for that.
+#[derive(Default)]
+struct Announced(HashMap<u16, usize>);
+
+impl Announced {
+    /// All messages of a device together, with its certificates.
+    const MAX: usize = 32 * 1024;
+
+    fn permits(&mut self, record: &[u8]) -> bool {
+        if record.first() != Some(&22) || record.get(3..5) != Some(&[0, 0]) {
+            return true;
+        }
+        let number = |b: &[u8]| b.iter().fold(0, |n, b| n << 8 | usize::from(*b));
+        let mut rest = record.get(13..).unwrap_or_default();
+        while let Some((head, body)) = rest.split_at_checked(12) {
+            // An empty message needs memory too.
+            let size = 100 + number(&head[1..4]);
+            let id = u16::from_be_bytes([head[4], head[5]]);
+            let others = self.0.iter().filter(|(i, _)| **i != id);
+            if others.map(|(_, size)| size).sum::<usize>() + size > Self::MAX {
+                return false;
+            }
+            let known = self.0.entry(id).or_default();
+            *known = size.max(*known);
+            rest = body.get(number(&head[9..12])..).unwrap_or_default();
+        }
+        true
+    }
+}
+
+/// Of a device that returned its cookie.
 struct Handshake {
+    /// From the hello. A device that restarts has a new one.
+    random: Vec<u8>,
     tls: SslStream<Pipe>,
     written: Option<(u64, u64)>,
     started: Instant,
+    announced: Announced,
 }
 
 impl Handshake {
-    fn verified(&self, info: Index<Ssl, PeerInfo>) -> bool {
-        self.tls.ssl().ex_data(info).is_some_and(|i| i.verified)
-    }
-
     /// The device and this server agreed on connection IDs.
     fn has_cid(&self, info: Index<Ssl, PeerInfo>) -> bool {
         let info = self.tls.ssl().ex_data(info);
@@ -114,6 +200,8 @@ enum Layer {
 
 struct Session {
     layer: Layer,
+    /// From the hello. Empty if the session came from a different gateway.
+    random: Vec<u8>,
     /// Number and nonce of the last record from OpenSSL.
     written: Option<(u64, u64)>,
     /// The highest number of a correct record, also if it had no message.
@@ -198,8 +286,6 @@ impl Session {
 struct PeerInfo {
     address: Route,
     psk: Option<(String, Vec<u8>)>,
-    /// The peer returned the cookie, so it receives at its address.
-    verified: bool,
     server_cid: Cid,
     /// `Some` if the device sent the extension.
     client_cid: Option<Vec<u8>>,
@@ -222,16 +308,18 @@ pub struct Dtls {
     context: SslContext,
     info: Index<Ssl, PeerInfo>,
     devices: Arc<RwLock<Devices>>,
+    cookie_key: PKey<Private>,
     handshakes: HashMap<Route, Handshake>,
     sessions: HashMap<SessionId, Session>,
     by_address: HashMap<Route, SessionId>,
-    by_cid: HashMap<Cid, SessionId>,
+    by_cid: BTreeMap<Cid, SessionId>,
     /// The first bytes of each connection ID: the gateway that has the session.
     cid_prefix: Vec<u8>,
     revoked: HashSet<String>,
     max_sessions: usize,
     idle_timeout: Duration,
     next_id: u64,
+    names: RandomState,
 }
 
 impl Dtls {
@@ -263,30 +351,20 @@ impl Dtls {
         b.set_mode(SslMode::RELEASE_BUFFERS);
         b.set_session_cache_mode(SslSessionCacheMode::OFF);
 
-        // The cookie proves that the peer receives at its address. Without it, a false
-        // sender address could make this server send large handshakes to a victim.
         let mut secret = [0; 32];
         rand_bytes(&mut secret)?;
-        let secret = PKey::hmac(&secret)?;
-        let cookie = move |ssl: &openssl::ssl::SslRef| -> Result<Vec<u8>, ErrorStack> {
-            let mut signer = Signer::new(MessageDigest::sha256(), &secret)?;
-            if let Some(info) = ssl.ex_data(info) {
-                signer.update(info.address.peer.to_string().as_bytes())?;
-            }
-            signer.sign_to_vec()
-        };
-        let verify = cookie.clone();
+        let cookie_key = PKey::hmac(&secret)?;
+        let key = cookie_key.clone();
         b.set_cookie_generate_cb(move |ssl, buf| {
-            let value = cookie(ssl)?;
+            let peer = ssl.ex_data(info).ok_or_else(ErrorStack::get)?;
+            let value = cookie(&key, peer.address, 0)?;
             buf[..value.len()].copy_from_slice(&value);
             Ok(value.len())
         });
+        let key = cookie_key.clone();
         b.set_cookie_verify_cb(move |ssl, given| {
-            let ok = verify(ssl).is_ok_and(|v| v.len() == given.len() && memcmp::eq(&v, given));
-            if let Some(info) = ssl.ex_data_mut(info) {
-                info.verified |= ok;
-            }
-            ok
+            let peer = ssl.ex_data(info);
+            peer.is_some_and(|peer| is_cookie(&key, peer.address, given))
         });
 
         // Only devices that ask for it get a connection ID.
@@ -342,15 +420,17 @@ impl Dtls {
             context: b.build(),
             info,
             devices,
+            cookie_key,
             handshakes: HashMap::new(),
             sessions: HashMap::new(),
             by_address: HashMap::new(),
-            by_cid: HashMap::new(),
+            by_cid: BTreeMap::new(),
             cid_prefix: Vec::new(),
             revoked: HashSet::new(),
             max_sessions,
             idle_timeout,
             next_id: 0,
+            names: RandomState::new(),
         })
     }
 
@@ -414,6 +494,46 @@ impl Dtls {
         }
     }
 
+    fn new_id(&mut self, name: &str) -> SessionId {
+        self.next_id += 1;
+        SessionId {
+            number: self.next_id,
+            device: self.names.hash_one(name),
+        }
+    }
+
+    /// A session that this datagram can belong to. A device with a connection ID must use it (RFC 9146
+    /// section 3).
+    fn session_of(&self, peer: &Route, datagram: &[u8]) -> Option<SessionId> {
+        // A device that did not get our last message of the handshake sends its own again. There, the
+        // records without an ID come first.
+        let mut records = cid::records(datagram, cid::LEN).into_iter();
+        let id = records.find_map(cid::of);
+        if id.is_some() || datagram.first() == Some(&cid::TLS12_CID) {
+            return id.and_then(|c| self.by_cid.get(&c).copied());
+        }
+        let id = self.by_address.get(peer).copied();
+        id.filter(|id| self.sessions.get(id).is_some_and(|s| s.link.is_none()))
+    }
+
+    pub fn payer(&self, peer: &Route, datagram: &[u8]) -> Payer {
+        if let Some(h) = Hello::parse(datagram) {
+            return if is_cookie(&self.cookie_key, *peer, h.cookie) {
+                Payer::Handshake
+            } else {
+                Payer::Nobody
+            };
+        }
+        if let Some(id) = self.session_of(peer, datagram) {
+            return Payer::Device(id.owner());
+        }
+        if self.handshakes.contains_key(peer) {
+            Payer::Handshake
+        } else {
+            Payer::Nobody
+        }
+    }
+
     pub fn receive(&mut self, peer: Route, datagram: &[u8], now: Instant) -> Output {
         // Record header: type, version (2), epoch (2), sequence (6), length (2).
         let (Some(&kind), Some(epoch)) = (datagram.first(), datagram.get(3..5)) else {
@@ -427,17 +547,13 @@ impl Dtls {
         let pending = self.handshakes.contains_key(&peer);
         if kind == cid::TLS12_CID {
             // The ID shows the session, and the address does not matter.
-            let known = cid::of(datagram).and_then(|c| self.by_cid.get(&c).copied());
-            return match known {
+            return match self.session_of(&peer, datagram) {
                 Some(id) => self.read(id, peer, datagram, now),
                 None if pending => self.handshake(peer, datagram, now),
                 None => Output::default(),
             };
         }
-        // A device with a connection ID must use it (RFC 9146 section 3).
-        let established = self.by_address.get(&peer).copied();
-        let established =
-            established.filter(|id| self.sessions.get(id).is_some_and(|s| s.link.is_none()));
+        let established = self.session_of(&peer, datagram);
         if hello || pending && (handshake_part || established.is_none()) {
             self.handshake(peer, datagram, now)
         } else if let Some(id) = established {
@@ -447,57 +563,88 @@ impl Dtls {
         }
     }
 
+    /// Makes place for one more handshake. A young one stays: when a whole plant connects at the same
+    /// moment, else none of them would ever finish. A device without a place repeats its hello.
+    /// The network with the most handshakes gives a place to one with fewer.
+    fn has_place(&mut self, peer: Route, now: Instant) -> bool {
+        if self.handshakes.len() < MAX_HANDSHAKES {
+            return true;
+        }
+        let oldest = self.handshakes.iter().min_by_key(|(_, h)| h.started);
+        let mut used = HashMap::new();
+        for r in self.handshakes.keys() {
+            *used.entry(network(r.peer.ip())).or_insert(0) += 1;
+        }
+        let own = used.get(&network(peer.peer.ip())).copied().unwrap_or(0);
+        let most = used.iter().max_by_key(|(_, count)| **count);
+        let most = most.filter(|(_, count)| **count > own + 1);
+        let of_most = most.and_then(|(owner, _)| {
+            let all = self.handshakes.iter();
+            let its = all.filter(|(r, _)| network(r.peer.ip()) == *owner);
+            its.min_by_key(|(_, h)| h.started)
+        });
+        let slow = oldest.filter(|(_, h)| now.duration_since(h.started) >= HANDSHAKE_IS_SLOW);
+        let ends = of_most.or(slow).map(|(a, _)| *a);
+        ends.is_some_and(|a| self.handshakes.remove(&a).is_some())
+    }
+
     fn handshake(&mut self, peer: Route, datagram: &[u8], now: Instant) -> Output {
         let mut out = Output::default();
-        // The first part of a first hello (message 0, fragment offset 0) starts again. Else the
-        // remains of an earlier attempt, or of a false sender, would block this device.
-        let first = datagram.first() == Some(&22)
-            && datagram.get(3..5) == Some(&[0, 0])
-            && datagram.get(13) == Some(&1)
-            && datagram.get(17..22) == Some(&[0; 5]);
         let info = self.info;
-        if first
-            && self
-                .handshakes
-                .get(&peer)
-                .is_some_and(|h| !h.verified(info))
-        {
-            self.handshakes.remove(&peer);
-        }
-        if !self.handshakes.contains_key(&peer) {
-            if self.handshakes.len() >= MAX_HANDSHAKES {
-                // Peers with a false address never return the cookie. Remove those first.
-                let oldest = self
-                    .handshakes
-                    .iter()
-                    .min_by_key(|(_, h)| (h.verified(info), h.started));
-                if let Some(address) = oldest.map(|(a, _)| *a) {
-                    self.handshakes.remove(&address);
-                }
+        if let Some(h) = Hello::parse(datagram) {
+            if !is_cookie(&self.cookie_key, peer, h.cookie) {
+                let question = cookie(&self.cookie_key, peer, 0).map(|c| h.question(&c));
+                out.datagrams.extend(question);
+                return out;
             }
-            match self.connection(peer) {
-                Ok(tls) => {
-                    self.handshakes.insert(
-                        peer,
-                        Handshake {
-                            tls,
-                            written: None,
-                            started: now,
-                        },
-                    );
-                }
-                Err(_) => {
-                    out.handshake_failed = true;
+            // A late copy of the hello of this session must not start a new handshake. It would take
+            // the last messages of the old one, if the device must repeat them. Some devices restart
+            // with the same random numbers, so this is only for the first seconds.
+            let open = self.by_address.get(&peer);
+            let open = open.and_then(|id| self.sessions.get(id));
+            let is_new = |s: &Session| now.duration_since(s.last_used) < HANDSHAKE_IS_SLOW;
+            if open.is_some_and(|s| is_new(s) && s.random == h.random) {
+                return out;
+            }
+            let pending = self.handshakes.get(&peer);
+            if pending.is_none_or(|p| p.random != h.random) {
+                self.handshakes.remove(&peer);
+                if !self.has_place(peer, now) {
                     return out;
                 }
+                let Ok(mut tls) = self.connection(peer) else {
+                    out.handshake_failed = true;
+                    return out;
+                };
+                // OpenSSL must see the messages before this one, because it counts them.
+                for earlier in h.before() {
+                    tls.get_mut().input.push_back(earlier);
+                    let _ = tls.accept();
+                }
+                tls.get_mut().output.clear();
+                self.handshakes.insert(
+                    peer,
+                    Handshake {
+                        random: h.random.to_vec(),
+                        tls,
+                        written: None,
+                        started: now,
+                        announced: Announced::default(),
+                    },
+                );
             }
         }
+        // shortcut: pieces of a hello that arrive before the one with the cookie get lost, and the
+        // device repeats them. Remember them if networks often change the order of packets.
         let Some(h) = self.handshakes.get_mut(&peer) else {
             return out;
         };
         // The keys for a record with an ID come from the records before it.
         let mut result = Ok(());
         for record in cid::records(datagram, cid::LEN) {
+            if !h.announced.permits(record) {
+                continue;
+            }
             let record = match (record[0] == cid::TLS12_CID, h.has_cid(info)) {
                 (true, _) => h.link(info).and_then(|l| l.incoming(record)),
                 (false, true) if record[3..5] != [0, 0] => None,
@@ -542,17 +689,17 @@ impl Dtls {
         if let Some(id) = before.filter(|id| self.sessions.get(id).is_some_and(ends)) {
             self.remove(id);
         }
-        if self.sessions.len() >= self.max_sessions {
+        let all = self.sessions.iter();
+        let large = all.filter(|(_, s)| matches!(s.layer, Layer::OpenSsl(_)));
+        if self.sessions.len() >= self.max_sessions && large.clone().count() >= self.max_sessions {
             // The device with the most sessions loses its oldest one. So one device, or one
             // stolen key, cannot end the sessions of all others.
             let mut count: HashMap<&str, usize> = HashMap::new();
-            for s in self.sessions.values() {
+            for (_, s) in large.clone() {
                 *count.entry(&s.identity).or_default() += 1;
             }
-            let oldest = self
-                .sessions
-                .iter()
-                .min_by_key(|(_, s)| (Reverse(count.get(&s.identity[..])), s.last_used));
+            let oldest =
+                large.min_by_key(|(_, s)| (Reverse(count.get(&s.identity[..])), s.last_used));
             if let Some(id) = oldest.map(|(id, _)| *id) {
                 self.remove(id);
             }
@@ -564,13 +711,13 @@ impl Dtls {
             out.handshake_failed = true;
             return out;
         }
-        let id = SessionId(self.next_id);
-        self.next_id += 1;
+        let id = self.new_id(&identity);
         if let Some((cid, _)) = &link {
             self.by_cid.insert(*cid, id);
         }
         let session = Session {
             layer: Layer::OpenSsl(h.tls),
+            random: h.random,
             written: h.written,
             seen: 0,
             address: peer,
@@ -601,7 +748,6 @@ impl Dtls {
             PeerInfo {
                 address,
                 psk: None,
-                verified: false,
                 server_cid,
                 client_cid: None,
             },
@@ -761,7 +907,7 @@ impl Dtls {
     /// Continues a session of a different gateway. The caller makes sure that this happens one time
     /// for each session. `None`: the device is not permitted here, or there is no space.
     pub fn adopt(&mut self, m: Moving, now: Instant) -> Option<SessionId> {
-        let full = self.sessions.len() >= self.max_sessions;
+        let full = self.sessions.len() / MOVED >= self.max_sessions;
         if full || self.by_cid.contains_key(&m.cid) || self.revoked.contains(&m.identity) {
             return None;
         }
@@ -776,12 +922,12 @@ impl Dtls {
             }
             None => None,
         };
-        let id = SessionId(self.next_id);
-        self.next_id += 1;
+        let id = self.new_id(&m.identity);
         self.by_cid.insert(m.cid, id);
         self.by_address.entry(m.address).or_insert(id);
         let session = Session {
             layer: Layer::Moved(Records::new(m.next, m.seen)),
+            random: Vec::new(),
             written: None,
             seen: m.seen,
             address: m.address,
@@ -794,6 +940,18 @@ impl Dtls {
         };
         self.sessions.insert(id, session);
         Some(id)
+    }
+
+    pub fn has(&self, cid: &cid::Cid) -> bool {
+        self.by_cid.contains_key(cid)
+    }
+
+    /// Says if a session here has an ID that begins like this.
+    pub fn has_from(&self, gateway: &[u8]) -> bool {
+        let mut first = [0; cid::LEN];
+        first[..gateway.len()].copy_from_slice(gateway);
+        let next = self.by_cid.range(first..).next();
+        next.is_some_and(|(cid, _)| cid.starts_with(gateway))
     }
 
     /// The first bytes of the connection IDs that came from other gateways.
@@ -832,12 +990,14 @@ fn who(
 
 #[cfg(test)]
 mod tests {
+    use coap_verified::dtls::{ClientEvent, DtlsClient};
+
     use super::*;
 
     const KEY: [u8; 16] = [7; 16];
 
     fn addr(port: u16) -> Route {
-        std::net::SocketAddr::from(([192, 0, 2, 1], port)).into()
+        SocketAddr::from(([192, 0, 2, 1], port)).into()
     }
 
     fn server(max: usize) -> Dtls {
@@ -986,6 +1146,279 @@ mod tests {
         assert_eq!(s.receive(addr(1), &d, now).messages.len(), 1);
     }
 
+    /// A device on a slow network: many others say hello before it can answer with its cookie.
+    #[test]
+    fn a_flood_of_first_hellos_does_not_stop_a_new_device() {
+        let (mut s, now) = (server(10), Instant::now());
+        let mut c = client("a", &KEY, "PSK-AES128-CCM8");
+        let strange = first_hello();
+        for step in 0..4 {
+            let done = c.connect().is_ok();
+            let sent = std::mem::take(&mut c.get_mut().output);
+            for port in 1000..4000 {
+                s.receive(addr(port), &strange, now);
+            }
+            for d in sent {
+                let out = s.receive(addr(1), &d, now);
+                c.get_mut().input.extend(out.datagrams);
+            }
+            assert!(step < 3 || done);
+        }
+        assert_eq!(s.len(), 1);
+    }
+
+    fn first_hello() -> Vec<u8> {
+        let mut c = client("b", &[9; 16], "PSK-AES128-CCM8");
+        let _ = c.connect();
+        c.get_mut().output.pop().unwrap()
+    }
+
+    /// The power comes back, and all devices of a plant say hello at the same moment.
+    #[test]
+    fn more_devices_than_places_all_connect() {
+        const ALL: u16 = 2500;
+        let (mut s, start) = (server(10_000), Instant::now());
+        let mut waiting: Vec<_> = (0..ALL)
+            .map(|i| {
+                (
+                    addr(i + 1),
+                    client("a", &KEY, "PSK-AES128-CCM8"),
+                    Vec::new(),
+                )
+            })
+            .collect();
+        for second in 0..60 {
+            let now = start + Duration::from_secs(second);
+            // Without a new answer, each device repeats its last datagrams.
+            for _ in 0..4 {
+                waiting.retain_mut(|(_, c, last)| {
+                    let done = c.connect().is_ok();
+                    let new = std::mem::take(&mut c.get_mut().output);
+                    if !new.is_empty() {
+                        *last = new;
+                    }
+                    !done
+                });
+                let mut answers = Vec::new();
+                for (from, _, last) in &waiting {
+                    let out = last.iter().map(|d| s.receive(*from, d, now).datagrams);
+                    answers.push(out.flatten().collect::<Vec<_>>());
+                }
+                for ((_, c, _), d) in waiting.iter_mut().zip(answers) {
+                    c.get_mut().input.extend(d);
+                }
+            }
+            s.tick(now);
+        }
+        assert_eq!((waiting.len(), s.len()), (0, usize::from(ALL)));
+    }
+
+    /// The payer of each kind of datagram. All but the last one can have a false sender address.
+    #[test]
+    fn strangers_cannot_use_the_rate_of_a_device() {
+        let (mut s, now) = (server(10), Instant::now());
+        let (mut a, id) = open(&mut s, 1, now);
+        let (mut b, other) = open(&mut s, 2, now);
+        assert!(
+            id != other && id.owner() == other.owner(),
+            "the same device"
+        );
+        for (port, c) in [(1, &mut a), (2, &mut b)] {
+            let d = encrypt(c, b"x");
+            assert_eq!(s.payer(&addr(port), &d), Payer::Device(id.owner()));
+            assert_eq!(s.payer(&addr(3), &d), Payer::Nobody);
+        }
+        let mut new = client("b", &[9; 16], "PSK-AES128-CCM8");
+        let mut payers = Vec::new();
+        for _ in 0..3 {
+            let _ = new.connect();
+            for d in std::mem::take(&mut new.get_mut().output) {
+                payers.push(s.payer(&addr(3), &d));
+                let out = s.receive(addr(3), &d, now);
+                new.get_mut().input.extend(out.datagrams);
+            }
+        }
+        assert_eq!(payers[..2], [Payer::Nobody, Payer::Handshake]);
+        assert!(payers[2..].iter().all(|p| *p == Payer::Handshake) && payers.len() > 2);
+    }
+
+    /// A hello in two pieces, as a device sends it on a network with small packets.
+    fn pieces(d: &[u8]) -> [Vec<u8>; 2] {
+        let half = (d.len() - 25) / 2 + 20;
+        [(0, half), (half, d.len() - 25)].map(|(from, to)| {
+            let mut piece = d[..25].to_vec();
+            // The client uses the next numbers itself.
+            piece[10] = 40 + u8::from(from > 0);
+            piece[12] = (12 + to - from) as u8;
+            piece[21] = from as u8;
+            piece[24] = (to - from) as u8;
+            piece.extend(&d[25 + from..25 + to]);
+            piece
+        })
+    }
+
+    #[test]
+    fn hellos_in_pieces_connect_and_use_memory_only_after_the_cookie() {
+        let (mut s, now) = (server(10), Instant::now());
+        let mut c = client("a", &KEY, "PSK-AES128-CCM8");
+        for step in 0..6 {
+            let _ = c.connect();
+            for d in std::mem::take(&mut c.get_mut().output) {
+                let hello = d[13] == 1;
+                let parts = if hello { pieces(&d).to_vec() } else { vec![d] };
+                // Each piece can also arrive too early.
+                for d in parts.iter().rev().chain(&parts) {
+                    let payer = s.payer(&addr(1), d);
+                    let out = s.receive(addr(1), d, now);
+                    let answers = out.datagrams.len();
+                    c.get_mut().input.extend(out.datagrams);
+                    if step == 0 {
+                        assert_eq!((payer, s.handshakes.len()), (Payer::Nobody, 0));
+                        assert_eq!(answers, usize::from(d[21] == 0));
+                    }
+                }
+            }
+        }
+        assert_eq!(s.len(), 1);
+    }
+
+    /// Pieces of large messages that never become complete.
+    #[test]
+    fn a_handshake_cannot_reserve_much_memory() {
+        let piece = |id: u8, size: u32| {
+            let size = size.to_be_bytes();
+            let head = [22, 0xfe, 0xfd, 0, 0, 0, 0, 0, 0, 0, id, 0, 13];
+            let message = [11, size[1], size[2], size[3], 0, id, 0, 0, 0, 0, 0, 1, 7];
+            [&head[..], &message].concat()
+        };
+        let mut a = Announced::default();
+        assert!(!a.permits(&piece(2, 100_000)));
+        // A chain of certificates, in pieces and repeated, and the messages after it.
+        for (id, size) in [(2, 20_000), (2, 20_000), (3, 300), (4, 600), (2, 20_000)] {
+            assert!(a.permits(&piece(id, size)));
+        }
+        assert!(!a.permits(&piece(5, 20_000)));
+        let two = [&piece(5, 1)[..], &piece(6, 20_000)[13..]].concat();
+        assert!(!a.permits(&two));
+        assert!((7..=255).filter(|id| a.permits(&piece(*id, 0))).count() < 120);
+        for len in 0..two.len() {
+            a.permits(&two[..len]);
+        }
+    }
+
+    /// One computer returns the cookie from many ports, and never ends a handshake.
+    #[test]
+    fn one_address_cannot_take_all_places_for_handshakes() {
+        let (mut s, start) = (server(10), Instant::now());
+        let from = |port| Route::from(SocketAddr::from(([198, 51, 100, 1], port)));
+        let mut c = client("a", &KEY, "PSK-AES128-CCM8");
+        let (strange, mut port) = (first_hello(), 0);
+        for step in 0..6 {
+            let now = start + Duration::from_millis(450 * step);
+            let done = c.connect().is_ok();
+            for _ in 0..1200 {
+                port += 1;
+                // With the cookie for this port, at the place after the empty session ID.
+                let cookie = cookie(&s.cookie_key, from(port), 0).unwrap();
+                let mut d = strange.clone();
+                d[60] = cookie.len() as u8;
+                d.splice(61..61, cookie);
+                for at in [12, 16, 24] {
+                    d[at] += 32;
+                }
+                s.receive(from(port), &d, now);
+            }
+            assert!(s.handshakes.len() >= MAX_HANDSHAKES - 1);
+            for d in std::mem::take(&mut c.get_mut().output) {
+                let out = s.receive(addr(1), &d, now);
+                c.get_mut().input.extend(out.datagrams);
+            }
+            assert!(step < 3 || done);
+        }
+        assert_eq!(s.len(), 1);
+        assert!(s.handshakes.len() <= MAX_HANDSHAKES);
+    }
+
+    /// Our own client: it uses a connection ID, and OpenSSL cannot.
+    #[test]
+    fn a_device_that_did_not_get_our_last_message_gets_it_again() {
+        let (mut s, now) = (server(10), Instant::now());
+        let mut c = DtlsClient::new(b"a", &KEY, 0).unwrap();
+        let mut answers = 0;
+        let mut hellos = Vec::new();
+        for _ in 0..3 {
+            while let Some(d) = c.transmit() {
+                hellos.extend((d[13] == 1).then(|| d.clone()));
+                for answer in s.receive(addr(1), &d, now).datagrams {
+                    answers += 1;
+                    // Question for the cookie, hello of the server, end of the handshake.
+                    if answers != 3 {
+                        c.receive(&answer, 0);
+                    }
+                }
+            }
+        }
+        assert_eq!((answers, s.len(), c.event()), (3, 1, None));
+        // A late copy of its hello must not start a new handshake, which would take the next message.
+        s.receive(addr(1), &hellos[1], now);
+        assert!(s.handshakes.is_empty());
+        let later = c.next_deadline().unwrap();
+        c.poll(later);
+        let again = c.transmit().unwrap();
+        assert!(matches!(s.payer(&addr(1), &again), Payer::Device(_)));
+        for answer in s.receive(addr(1), &again, now).datagrams {
+            c.receive(&answer, later);
+        }
+        assert_eq!(c.event(), Some(ClientEvent::Connected));
+        assert!(c.send(b"hi", later));
+        let out = s.receive(addr(1), &c.transmit().unwrap(), now);
+        assert_eq!(out.messages[0].1, b"hi");
+        // Later, it is a device that restarted with the same random numbers.
+        s.receive(addr(1), &hellos[1], now + HANDSHAKE_IS_SLOW);
+        assert_eq!(s.handshakes.len(), 1);
+    }
+
+    #[test]
+    fn a_device_that_restarts_in_its_handshake_starts_again() {
+        let (mut s, now) = (server(10), Instant::now());
+        let mut lost = client("a", &KEY, "PSK-AES128-CCM8");
+        for _ in 0..2 {
+            let _ = lost.connect();
+            for d in std::mem::take(&mut lost.get_mut().output) {
+                lost.get_mut()
+                    .input
+                    .extend(s.receive(addr(1), &d, now).datagrams);
+            }
+        }
+        assert_eq!(s.handshakes.len(), 1);
+        open(&mut s, 1, now);
+    }
+
+    /// Else somebody could record cookies of many addresses and use all of them later.
+    #[test]
+    fn a_recorded_cookie_soon_has_no_use() {
+        let key = PKey::hmac(&[1; 32]).unwrap();
+        let of = |port, ago| cookie(&key, addr(port), ago).unwrap();
+        assert!(is_cookie(&key, addr(1), &of(1, 0)));
+        assert!(!is_cookie(&key, addr(1), &of(1, 3)));
+        assert!(!is_cookie(&key, addr(1), &of(2, 0)));
+        assert!(!is_cookie(&key, addr(1), b""));
+    }
+
+    /// Another gateway, or this one before a restart, made the cookie.
+    #[test]
+    fn a_device_with_an_old_cookie_gets_a_new_one() {
+        let (mut old, mut s, now) = (server(10), server(10), Instant::now());
+        let mut c = client("a", &KEY, "PSK-AES128-CCM8");
+        let _ = c.connect();
+        for d in std::mem::take(&mut c.get_mut().output) {
+            let out = old.receive(addr(1), &d, now);
+            c.get_mut().input.extend(out.datagrams);
+        }
+        assert!(connect(&mut s, &mut c, addr(1), now));
+        assert_eq!(s.len(), 1);
+    }
+
     #[test]
     fn replayed_damaged_and_random_records_are_dropped() {
         let (mut s, now) = (server(10), Instant::now());
@@ -1109,5 +1542,40 @@ mod tests {
         }
         let d = encrypt(&mut quiet, b"alarm");
         assert_eq!(s.receive(addr(1), &d, now).messages.len(), 1);
+    }
+
+    /// In an update, one new gateway gets the sessions of all others.
+    #[test]
+    fn sessions_from_full_gateways_all_have_a_place() {
+        let (mut new, now) = (server(2), Instant::now());
+        let mut devices = Vec::new();
+        for gateway in 0..4 {
+            let mut old = server(2);
+            old.set_cid_prefix([gateway; 3]);
+            for port in [1, 2].map(|p| 10 * u16::from(gateway) + p) {
+                let mut c = DtlsClient::new(b"a", &KEY, 0).unwrap();
+                while let Some(d) = c.transmit() {
+                    for answer in old.receive(addr(port), &d, now).datagrams {
+                        c.receive(&answer, 0);
+                    }
+                }
+                assert!(c.send(b"first", 0));
+                old.receive(addr(port), &c.transmit().unwrap(), now);
+                devices.push((port, c));
+            }
+            for (_, session) in old.take_movable() {
+                assert!(new.adopt(session, now).is_some(), "gateway {gateway}");
+            }
+        }
+        // Handshakes still have two places, and only their sessions can lose one.
+        for port in 100..110 {
+            open(&mut new, port, now);
+        }
+        assert_eq!(new.len(), 8 + 2);
+        for (port, mut c) in devices {
+            assert!(c.send(b"hi", 0));
+            let out = new.receive(addr(port), &c.transmit().unwrap(), now);
+            assert_eq!(out.messages[0].1, b"hi");
+        }
     }
 }

@@ -2,9 +2,9 @@ import { createSocket, type Socket } from 'node:dgram';
 import { lookup } from 'node:dns/promises';
 import { isIP, isIPv6 } from 'node:net';
 import { CoapRequest, CoapResponse, type RawRequest } from './app.js';
-import { now } from './engine.js';
+import { delay, now } from './engine.js';
 import { toPlain } from './sealed.js';
-import { isLoopback } from './udp.js';
+import { isLoopback, listen } from './udp.js';
 import { call, Handle, random, toCore } from './values.js';
 
 export interface ProxyOptions {
@@ -63,6 +63,14 @@ interface Action {
   port?: number;
 }
 
+/** `from`: the network of the client. */
+type Asked = Action & { from: string };
+
+/** Node has four threads for lookups and files, and a slow DNS server holds one for many seconds. */
+const LOOKUPS_PER_CLIENT = 2;
+const KEEP_NAMES_MS = 30_000;
+const MAX_NAMES = 1000;
+
 const split = (peer: string): [number, string] => {
   const at = peer.indexOf(' ');
   return [Number(peer.slice(0, at)), peer.slice(at + 1)];
@@ -70,20 +78,16 @@ const split = (peer: string): [number, string] => {
 
 async function open(type: 'udp4' | 'udp6', port: number, host: string): Promise<Socket> {
   const socket = createSocket(type);
-  await new Promise<void>((resolve, reject) => {
-    socket.once('error', reject);
-    socket.bind(port, host, () => {
-      socket.off('error', reject);
-      socket.on('error', (error) => console.error('UDP socket error', error));
-      resolve();
-    });
-  });
+  await listen(socket, port, host);
   return socket;
 }
 
 /**
  * A proxy with a cache, from CoAP to CoAP (RFC 7252 section 5.7). Clients that observe the same
  * resource share one observation.
+ *
+ * One client (an IPv6 network counts as one) has two name lookups at a time. Node does all lookups in
+ * four threads: a proxy for many strangers needs more, with the variable `UV_THREADPOOL_SIZE`.
  */
 export async function serveProxy(options: ProxyOptions = {}): Promise<ProxyServer> {
   const { port = 5683, host = '127.0.0.1', insecure, allowInternal = false, permit, reverse, ...settings } = options;
@@ -100,15 +104,53 @@ export async function serveProxy(options: ProxyOptions = {}): Promise<ProxyServe
   const servers6 = await open('udp6', 0, '::').catch(() => undefined);
   let timer: ReturnType<typeof setTimeout> | undefined;
   let closed = false;
+  const names = new Map<string, { since: number; found: Promise<string[]> }>();
+  const turns = new Map<string, { running: number; waiting: (() => void)[] }>();
+
+  const known = (name: string): Promise<string[]> | undefined => {
+    const entry = names.get(name);
+    return entry && now() - entry.since < KEEP_NAMES_MS ? entry.found : undefined;
+  };
+
+  /** `undefined`: the client had to wait too long for its turn. */
+  const addresses = async (name: string, from: string): Promise<string[] | undefined> => {
+    const until = now() + (settings.timeoutMs ?? 50_000);
+    const turn = turns.get(from) ?? { running: 0, waiting: [] };
+    turns.set(from, turn);
+    // The one that ends gives its place to the next one.
+    if (turn.running < LOOKUPS_PER_CLIENT) turn.running++;
+    else await new Promise<void>((go) => turn.waiting.push(go));
+    try {
+      if (closed || now() >= until) return undefined;
+      const same = known(name);
+      if (same) return await same;
+      const found = lookup(name, { all: true }).then((all) => all.map((a) => a.address));
+      names.delete(name);
+      if (names.size >= MAX_NAMES) names.delete(names.keys().next().value!);
+      const entry = { since: now(), found };
+      names.set(name, entry);
+      try {
+        return await found;
+      } catch (error) {
+        if (names.get(name) === entry) names.delete(name);
+        throw error;
+      }
+    } finally {
+      const next = turn.waiting.shift();
+      if (next) next();
+      else if (--turn.running === 0) turns.delete(from);
+    }
+  };
 
   /** The proxy uses exactly the address that this checks, so a second lookup cannot change it. */
-  const find = async (name: string, to: number, chosen: boolean): Promise<string | CoapResponse> => {
-    let found: string[];
+  const find = async (name: string, to: number, from: string, chosen: boolean): Promise<string | CoapResponse> => {
+    let found: string[] | undefined;
     try {
-      found = isIP(name) ? [name] : (await lookup(name, { all: true })).map((a) => a.address);
+      found = isIP(name) ? [name] : await (known(name) ?? addresses(name, chosen ? name : from));
     } catch {
       return new CoapResponse('unknown host', { code: '5.02' });
     }
+    if (!found) return new CoapResponse('too many name lookups', { code: '5.04' });
     const usable = found.filter((a) => servers6 || !isIPv6(a));
     const address = usable.find((a) => chosen || allowInternal || !call('uri.internal', a));
     if (address === undefined) return new CoapResponse('not a public address', { code: '4.03' });
@@ -116,12 +158,12 @@ export async function serveProxy(options: ProxyOptions = {}): Promise<ProxyServe
     return `${to} ${address}`;
   };
 
-  const route = async ({ host, port, request }: Action): Promise<string | CoapResponse> => {
-    if (host !== undefined) return port === undefined ? new CoapResponse(null, { code: '5.05' }) : find(host, port, false);
+  const route = async ({ host, port, request, from }: Asked): Promise<string | CoapResponse> => {
+    if (host !== undefined) return port === undefined ? new CoapResponse(null, { code: '5.05' }) : find(host, port, from, false);
     const server = reverse?.(new CoapRequest(request!, {}));
     if (server === undefined) return new CoapResponse('no such resource', { code: '4.04' });
     const uri = call('uri.parse', server);
-    return find(uri.host, uri.port, true);
+    return find(uri.host, uri.port, from, true);
   };
 
   const run = (name: string, ...args: unknown[]): void => {
@@ -133,7 +175,7 @@ export async function serveProxy(options: ProxyOptions = {}): Promise<ProxyServe
         const [to, address] = split(a.server);
         (isIPv6(address) ? servers6 : servers4)?.send(a.bytes!, to, address, () => {});
       } else {
-        route(a)
+        route(a as Asked)
           .catch((error) => {
             console.error('CoAP proxy failed', error);
             return new CoapResponse(null, { code: '5.00' });
@@ -142,7 +184,7 @@ export async function serveProxy(options: ProxyOptions = {}): Promise<ProxyServe
       }
     }
     clearTimeout(timer);
-    if (at !== null && at !== undefined) timer = setTimeout(() => run('poll'), Math.max(at - now(), 1));
+    if (at !== null && at !== undefined) timer = setTimeout(() => run('poll'), delay(at));
   };
 
   clients.on('message', (bytes, from) => run('client', `${from.port} ${from.address}`, bytes));

@@ -33,6 +33,7 @@ use web_time::Instant;
 
 mod certificates;
 
+use crate::hello::Hello;
 use certificates::Checker;
 pub use certificates::{Certificate, Roots};
 
@@ -398,7 +399,8 @@ pub struct Limits {
     /// If a new device comes and this number is reached, the device with the most sessions
     /// loses its oldest one.
     pub sessions: usize,
-    /// Handshakes at the same time. Addresses that did not answer yet are removed first.
+    /// Handshakes at the same time. Addresses that did not answer yet are removed first, then those
+    /// that take longer than 5 seconds. Else a new device must try again.
     pub handshakes: usize,
     /// A session ends after this time without a message from the device, in milliseconds.
     pub idle: u64,
@@ -444,13 +446,23 @@ pub enum ServerEvent {
 struct Handshake {
     link: Link,
     started: u64,
+    /// From the hello. A device that restarts has a new one. Empty before the first piece of a hello
+    /// in pieces arrives.
+    random: Vec<u8>,
+    /// Number of the hello.
+    number: u16,
     /// The device returned the cookie, so it receives at its address.
     verified: bool,
+    /// Bytes that the address can get before that: three times what came from there (RFC 9147
+    /// section 5.1).
+    credit: usize,
     identity: Option<Vec<u8>>,
 }
 
 struct Session<P> {
     link: Link,
+    /// From the hello.
+    random: Vec<u8>,
     address: P,
     /// The address of the handshake.
     proven: P,
@@ -465,10 +477,13 @@ type ConnectionId = [u8; 8];
 /// A server for many devices. `P` is the address of a device.
 pub struct DtlsServer<P> {
     config: Config,
+    /// For the cookies.
+    secret: [u8; 32],
     keys: Arc<Keys>,
     own: Option<Certificate>,
     checker: Option<Arc<Checker>>,
     limits: Limits,
+    owner: fn(&P) -> P,
     clock: Clock,
     handshakes: HashMap<P, Handshake>,
     sessions: HashMap<SessionId, Session<P>>,
@@ -488,29 +503,30 @@ impl<P> fmt::Debug for DtlsServer<P> {
     }
 }
 
-/// The start of a first ClientHello: a plain handshake record with message 0 from its first byte.
-fn is_first_hello(datagram: &[u8]) -> bool {
-    is_hello(datagram) && datagram.get(17..22) == Some(&[0; 5])
-}
-
 fn is_hello(datagram: &[u8]) -> bool {
     datagram.first() == Some(&22)
         && datagram.get(3..5) == Some(&[0, 0])
         && datagram.get(13) == Some(&1)
 }
 
-/// A server sends any handshake message except the request for a cookie only after a correct
-/// cookie. The request is a HelloVerifyRequest, or for DTLS 1.3 a ServerHello with a fixed
-/// "random" value (RFC 8446 section 4.1.3).
-fn shows_cookie(datagram: &[u8]) -> bool {
+/// Takes the same time for each wrong cookie.
+fn is_same(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0, |all, (a, b)| all | (a ^ b)) == 0
+}
+
+/// The version of DTLS, if this is the question for a cookie: a HelloVerifyRequest, or for DTLS 1.3
+/// a ServerHello with a fixed "random" value (RFC 8446 section 4.1.3).
+fn question(datagram: &[u8]) -> Option<u8> {
     const RETRY: [u8; 32] = [
         0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11, 0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65, 0xb8,
         0x91, 0xc2, 0xa2, 0x11, 0x16, 0x7a, 0xbb, 0x8c, 0x5e, 0x07, 0x9e, 0x09, 0xe2, 0xc8, 0xa8,
         0x33, 0x9c,
     ];
-    datagram.first() == Some(&22)
-        && datagram.get(13).is_some_and(|kind| *kind != 3)
-        && datagram.get(27..59) != Some(&RETRY)
+    match datagram.get(13) {
+        _ if datagram.first() != Some(&22) => None,
+        Some(3) => Some(12),
+        _ => (datagram.get(27..59) == Some(&RETRY)).then_some(13),
+    }
 }
 
 /// The Connection ID of an encrypted record. It is only a number until the record is decrypted.
@@ -528,6 +544,21 @@ fn is_encrypted(datagram: &[u8]) -> bool {
     datagram.first().is_some_and(|b| b & 0xe0 == 0x20) || datagram.get(3..5) != Some(&[0, 0])
 }
 
+/// Shows the hellos before this one to a new server, because it counts the messages. The device has
+/// the answers. Here, they show which cookie is correct. With DTLS 1.3, the cookie is enough.
+fn recall(h: &mut Handshake, hello: &Hello, now: Instant) {
+    h.random = hello.random.to_vec();
+    h.number = hello.number;
+    if hello.number == 1 && hello.cookie.is_empty() {
+        h.link.dtls.expect_second_hello();
+    }
+    for earlier in hello.before() {
+        let (out, _) = h.link.step(now, |d| d.handle_packet(&earlier));
+        let mut questions = out.datagrams.iter().filter_map(|d| d.get(28..));
+        h.verified |= questions.any(|c| is_same(c, hello.cookie));
+    }
+}
+
 impl<P: Clone + Eq + Hash> DtlsServer<P> {
     /// `key` finds the key for the identity of a device. Without a key, or with one that has less
     /// than [`MIN_KEY`] bytes, the device sees the same failure as with a wrong key.
@@ -541,12 +572,19 @@ impl<P: Clone + Eq + Hash> DtlsServer<P> {
     ) -> Result<Self, DtlsError> {
         let keys = Keys::new(key);
         let config = config().with_psk_server(None, keys.clone()).build()?;
+        let mut secret = [0; 32];
+        let random = config.crypto_provider().secure_random;
+        random
+            .fill(&mut secret)
+            .map_err(|_| DtlsError::Refused("no random numbers".to_string()))?;
         Ok(Self {
             config,
+            secret,
             keys,
             own: None,
             checker: None,
             limits,
+            owner: P::clone,
             clock: Clock::new(now),
             handshakes: HashMap::new(),
             sessions: HashMap::new(),
@@ -583,6 +621,11 @@ impl<P: Clone + Eq + Hash> DtlsServer<P> {
         self.config = settings.build()?;
         self.own = Some(own.clone());
         Ok(self)
+    }
+
+    /// Says which addresses are the same client, see [`Endpoint::set_owner`](crate::endpoint::Endpoint::set_owner).
+    pub fn set_owner(&mut self, owner: fn(&P) -> P) {
+        self.owner = owner;
     }
 
     /// Open sessions.
@@ -628,75 +671,198 @@ impl<P: Clone + Eq + Hash> DtlsServer<P> {
             self.step(id, Some(from), now, |d| d.handle_packet(datagram));
             return;
         }
-        let pending = self.handshakes.contains_key(&from);
-        if is_hello(datagram) || pending {
+        let session = self.by_address.get(&from).copied();
+        if is_hello(datagram) {
+            let hello = Hello::parse(datagram);
+            let open = session.and_then(|id| self.sessions.get(&id));
+            // A late copy of the hello of this session must not start a new handshake. It would take
+            // the last messages of the old one, if the device must repeat them. Some devices restart
+            // with the same random numbers, so this is only for the first seconds.
+            let is_new = |s: &Session<P>| now.saturating_sub(s.last_used) < HANDSHAKE_IS_SLOW;
+            let copy = |(s, h): (&Session<P>, Hello)| is_new(s) && s.random == h.random;
+            if open.zip(hello).is_some_and(copy) {
+                return;
+            }
             // A device that restarts can use its old port. Its old session stays until the new
             // handshake is complete (RFC 6347 section 4.2.8), because a false sender address
             // could otherwise close the sessions of others.
-            self.handshake(from.clone(), datagram, now);
+            self.handshake(from, datagram, now);
+            return;
+        }
+        // Before the cookie, a device sends only its hello.
+        let pending = self.handshakes.get(&from).is_some_and(|h| h.verified);
+        if pending {
+            self.handshake(from, datagram, now);
         }
         // An encrypted record can also belong to the old session.
-        if !is_hello(datagram) && (!pending || is_encrypted(datagram)) {
-            if let Some(id) = self.by_address.get(&from).copied() {
-                self.step(id, None, now, |d| d.handle_packet(datagram));
-            }
+        if let Some(id) = session.filter(|_| !pending || is_encrypted(datagram)) {
+            self.step(id, None, now, |d| d.handle_packet(datagram));
         }
     }
 
-    fn handshake(&mut self, from: P, datagram: &[u8], now: u64) {
-        let at = self.clock.set(now);
-        // The remains of an earlier attempt, or of a false sender, must not block this device.
-        if is_first_hello(datagram) && self.handshakes.get(&from).is_some_and(|h| !h.verified) {
-            self.handshakes.remove(&from);
-        }
-        if !self.handshakes.contains_key(&from) {
-            if self.handshakes.len() >= self.limits.handshakes.max(1) {
-                let oldest = self
-                    .handshakes
-                    .iter()
-                    .min_by_key(|(_, h)| (h.verified, h.started))
-                    .map(|(address, _)| address.clone());
-                if let Some(address) = oldest {
-                    self.handshakes.remove(&address);
-                }
+    /// Proves that a device receives at its address. The number of the period is in it, so a
+    /// recorded one soon has no use (RFC 6347 section 4.2.1).
+    fn cookie_secret(&self, from: &P, period: u64) -> Option<[u8; 32]> {
+        /// The bytes of an address, for all types.
+        struct Bytes(Vec<u8>);
+        impl core::hash::Hasher for Bytes {
+            fn finish(&self) -> u64 {
+                0
             }
-            let mut id = ConnectionId::default();
-            let random = self.config.crypto_provider().secure_random;
-            let id = random.fill(&mut id).is_ok().then_some(id);
-            let config = self.config.with_connection_id(id.as_ref().map(|i| &i[..]));
-            let new = Handshake {
-                link: Link::new(config, self.own.as_ref(), false, at),
-                started: now,
-                verified: false,
-                identity: None,
-            };
-            self.handshakes.insert(from.clone(), new);
+            fn write(&mut self, bytes: &[u8]) {
+                self.0.extend(bytes);
+            }
         }
-        let Some(h) = self.handshakes.get_mut(&from) else {
-            return;
-        };
+        let mut bytes = Bytes(period.to_be_bytes().to_vec());
+        from.hash(&mut bytes);
+        let hmac = self.config.crypto_provider().hmac_provider;
+        hmac.hmac_sha256(&self.secret, &bytes.0).ok()
+    }
+
+    fn begin(&self, from: &P, period: u64, now: Instant) -> Handshake {
+        let mut id = ConnectionId::default();
+        let random = self.config.crypto_provider().secure_random;
+        let id = random.fill(&mut id).is_ok().then_some(id);
+        let mut config = self.config.with_connection_id(id.as_ref().map(|i| &i[..]));
+        if let Some(secret) = self.cookie_secret(from, period) {
+            let old = self.cookie_secret(from, period.saturating_sub(1));
+            config = config.with_cookie_secret(secret, old);
+        }
+        Handshake {
+            link: Link::new(config, self.own.as_ref(), false, now),
+            started: self.clock.now,
+            random: Vec::new(),
+            number: 0,
+            verified: false,
+            credit: 0,
+            identity: None,
+        }
+    }
+
+    /// One datagram for one handshake. Remembers which device asks.
+    fn advance(&self, h: &mut Handshake, datagram: &[u8], now: Instant) -> (Drained, bool) {
         self.keys.take_asked();
         if let Some(checker) = &self.checker {
             checker.take_found();
         }
-        let (out, result) = h.link.step(at, |d| d.handle_packet(datagram));
+        let (out, result) = h.link.step(now, |d| d.handle_packet(datagram));
         let name = self.checker.as_ref().and_then(|c| c.take_found());
         let found = self.keys.take_asked().or(name.map(String::into_bytes));
         h.identity = found.or(h.identity.take());
-        h.verified |= out.datagrams.iter().any(|d| shows_cookie(d));
-        for d in out.datagrams {
-            self.datagrams.push_back((from.clone(), d));
+        // All other messages of a handshake come after a correct cookie.
+        let mut messages = out.datagrams.iter().filter(|d| d.first() == Some(&22));
+        h.verified |= messages.any(|d| question(d).is_none());
+        let failed = result.is_err() || out.closed;
+        (out, failed)
+    }
+
+    /// Makes place for one more handshake. A young one of a device that returned its cookie stays:
+    /// when many devices connect at the same moment, else none of them would ever finish.
+    /// The client with the most handshakes gives a place to one with fewer.
+    fn has_place(&mut self, from: &P) -> bool {
+        if self.handshakes.len() < self.limits.handshakes.max(1) {
+            return true;
         }
-        if result.is_err() || out.closed {
-            self.handshakes.remove(&from);
-            return;
+        let oldest = self
+            .handshakes
+            .iter()
+            .min_by_key(|(_, h)| (h.verified, h.started));
+        if let Some((false_one, _)) = oldest.filter(|(_, h)| !h.verified) {
+            let false_one = false_one.clone();
+            return self.handshakes.remove(&false_one).is_some();
         }
-        if !out.connected {
-            return;
+        let mut used = HashMap::new();
+        for address in self.handshakes.keys() {
+            *used.entry((self.owner)(address)).or_insert(0) += 1;
         }
-        let Some(h) = self.handshakes.remove(&from) else {
-            return;
+        let own = used.get(&(self.owner)(from)).copied().unwrap_or(0);
+        let most = used.iter().max_by_key(|(_, count)| **count);
+        let most = most.filter(|(_, count)| **count > own + 1);
+        let of_most = most.and_then(|(owner, _)| {
+            let all = self.handshakes.iter();
+            let its = all.filter(|(address, _)| (self.owner)(address) == *owner);
+            its.min_by_key(|(_, h)| h.started)
+        });
+        let slow =
+            oldest.filter(|(_, h)| self.clock.now.saturating_sub(h.started) >= HANDSHAKE_IS_SLOW);
+        let ends = of_most.or(slow).map(|(address, _)| address.clone());
+        ends.is_some_and(|a| self.handshakes.remove(&a).is_some())
+    }
+
+    fn handshake(&mut self, from: P, datagram: &[u8], now: u64) {
+        let at = self.clock.set(now);
+        let hello = Hello::parse(datagram);
+        // A whole hello needs nothing from before: it gets a question, or it has the cookie.
+        let whole = hello.as_ref().is_some_and(|new| new.whole);
+        let goes_on = |h: &Handshake| match &hello {
+            None => true,
+            // The other pieces were faster than this one, or it got lost the first time.
+            Some(_) if h.random.is_empty() => !whole,
+            Some(new) if h.verified => new.random == h.random,
+            Some(new) => !whole && new.random == h.random && new.number <= h.number,
         };
+        let pending = self.handshakes.get(&from);
+        let goes_on = pending.is_some_and(goes_on);
+        // The pieces of an earlier attempt, or of a false sender, must not block this device.
+        let ends = !whole && pending.is_some_and(|h| !h.verified);
+        let going = if goes_on || ends {
+            self.handshakes.remove(&from).filter(|_| goes_on)
+        } else {
+            None
+        };
+        let period = self.clock.now / COOKIE_PERIOD;
+        let mut h = going.unwrap_or_else(|| self.begin(&from, period, at));
+        if let Some(hello) = hello.as_ref().filter(|_| h.random.is_empty()) {
+            recall(&mut h, hello, at);
+            if !h.verified && !hello.cookie.is_empty() {
+                // Perhaps the cookie is from the period before.
+                let mut old = self.begin(&from, period.saturating_sub(1), at);
+                recall(&mut old, hello, at);
+                if old.verified {
+                    h = old;
+                }
+            }
+        }
+        h.credit += 3 * datagram.len();
+        let (out, failed) = self.advance(&mut h, datagram, at);
+        // A false sender address must not end the handshake of a device that returned its cookie.
+        let pending = self.handshakes.get(&from).is_some_and(|h| h.verified);
+        let other = pending && !h.verified;
+        // The question for a cookie needs nothing in memory. If the hello came in pieces, DTLS 1.3
+        // still keeps it for a while: then any piece is enough to get a lost question again.
+        let asked = out.datagrams.first().and_then(|d| question(d));
+        let stays = asked == Some(13) && !whole;
+        if stays {
+            h.number = 1;
+        }
+        // A hello that got no answer, and not the first piece of one that can become good.
+        let bad =
+            hello.is_some_and(|h| h.whole || !h.cookie.is_empty()) && out.datagrams.is_empty();
+        let asked = !h.verified && (asked.is_some() && !stays || bad);
+        if failed && other {
+            return;
+        }
+        let ends = failed || out.connected || other || asked;
+        if !ends && !goes_on {
+            self.handshakes.remove(&from);
+            if !self.has_place(&from) {
+                // The device repeats its message.
+                return;
+            }
+        }
+        for d in out.datagrams {
+            if h.verified || d.len() <= h.credit {
+                h.credit = h.credit.saturating_sub(d.len());
+                self.datagrams.push_back((from.clone(), d));
+            }
+        }
+        if !ends {
+            self.handshakes.insert(from, h);
+            return;
+        }
+        if failed || !out.connected {
+            return;
+        }
         let identity = match h.identity {
             Some(identity) => identity,
             // Nobody asked the device for a certificate.
@@ -723,6 +889,7 @@ impl<P: Clone + Eq + Hash> DtlsServer<P> {
         }
         let session = Session {
             link: h.link,
+            random: h.random,
             address: from.clone(),
             proven: from,
             connection_id,
@@ -900,6 +1067,10 @@ impl<P: Clone + Eq + Hash> DtlsServer<P> {
 
 /// A handshake that takes longer than this ends, in milliseconds.
 const HANDSHAKE_TIME: u64 = 40_000;
+/// Without a free place, a handshake of this age ends for a new one.
+const HANDSHAKE_IS_SLOW: u64 = 5000;
+/// A cookie is good for the rest of its period and the next one.
+const COOKIE_PERIOD: u64 = 60_000;
 
 #[cfg(test)]
 mod tests {

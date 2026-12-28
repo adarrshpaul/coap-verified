@@ -4,11 +4,8 @@ import { isIPv6 } from 'node:net';
 import * as core from '#wasm-dtls';
 import type { CoapApp, Sender } from './app.js';
 import type { Certificates, ClientSocket, SharedKey } from './client.js';
-import { Engine, now } from './engine.js';
-import type { UdpOptions, UdpServer } from './udp.js';
-
-/** `setTimeout` runs at once if the time is more than 2^31 - 1. */
-const delay = (at: number) => Math.min(Math.max(at - now(), 1), 2 ** 31 - 1);
+import { delay, Engine, now } from './engine.js';
+import { listen, type UdpOptions, type UdpServer } from './udp.js';
 
 class HandshakeError extends Error {
   override readonly name = 'HandshakeError';
@@ -162,32 +159,37 @@ export async function serveDtls(app: CoapApp, options: DtlsOptions = {}): Promis
     if (step.at !== undefined) timer = setTimeout(() => run('poll', now()), delay(step.at));
     for (const { kind, session, version, detail, proven } of step.events) {
       const id = String(session);
+      // In the engine, the peer is the number of the session, a space, and the name of the device.
+      const peer = `${id} ${sessions.get(id)?.identity ?? ''}`;
       if (kind === 'connected') {
         const [identity, from] = [detail as string, senderOf(session)];
         sessions.set(id, { identity, from });
-        options.onConnect?.({ ...(identity && { identity }), from, version: version === 13 ? '1.3' : '1.2' });
+        const device = { ...(identity && { identity }), from, version: version === 13 ? '1.3' : '1.2' } as const;
+        // An error in it, also a later one, must not stop the server.
+        (async () => options.onConnect?.(device))().catch((error) => console.error('onConnect failed', error));
       }
       if (kind === 'moved') {
         sessions.get(id)!.from = senderOf(session);
-        engine.distrust(id);
+        engine.distrust(peer);
       }
       if (kind === 'closed') {
         sessions.delete(id);
-        engine.endPeer(id);
+        engine.endPeer(peer);
       }
       if (kind === 'message') {
         // Without a proof of the new address, the engine asks for one before a large answer.
-        if (proven) engine.trust(id);
-        engine.receive(id, detail as Uint8Array);
+        if (proven) engine.trust(peer);
+        engine.receive(peer, detail as Uint8Array);
       }
     }
   };
+  const numberOf = (peer: string): string => peer.slice(0, peer.indexOf(' '));
   const engine = new Engine(
     app,
-    (session, bytes) => run('send', Number(session), bytes, now()),
+    (peer, bytes) => run('send', Number(numberOf(peer)), bytes, now()),
     options,
-    (session) => sessions.get(session)?.from ?? { address: '', port: 0 },
-    (session) => sessions.get(session)?.identity || undefined,
+    (peer) => sessions.get(numberOf(peer))?.from ?? { address: '', port: 0 },
+    (peer) => sessions.get(numberOf(peer))?.identity || undefined,
   );
   const close = () => {
     if (!engine.close()) return;
@@ -201,14 +203,7 @@ export async function serveDtls(app: CoapApp, options: DtlsOptions = {}): Promis
   try {
     for (const [name, key] of Object.entries(devices)) run('add', name, key);
     socket.on('message', (bytes, from) => run('receive', `${from.port} ${from.address}`, bytes, now()));
-    await new Promise<void>((resolve, reject) => {
-      socket.once('error', reject);
-      socket.bind(port, host, () => {
-        socket.off('error', reject);
-        socket.on('error', (error) => console.error('UDP socket error', error));
-        resolve();
-      });
-    });
+    await listen(socket, port, host);
   } catch (error) {
     close();
     throw error;

@@ -263,6 +263,15 @@ pub(crate) fn host_from_option(value: &str) -> Option<String> {
     (!host.is_empty() && authority_ok(&host)).then_some(host)
 }
 
+/// One client can use each address of its IPv6 network (/64), so a limit for each
+/// client must count such a network as one address. IPv4 stays, also if it is written as IPv6.
+pub fn network(address: IpAddr) -> IpAddr {
+    match address.to_canonical() {
+        IpAddr::V6(a) => Ipv6Addr::from_bits(a.to_bits() & !u128::from(u64::MAX)).into(),
+        v4 => v4,
+    }
+}
+
 /// `true` for an address that is not on the public internet: this computer, private and local
 /// networks, multicast, and reserved ranges, also if an IPv6 address contains an IPv4 address.
 ///

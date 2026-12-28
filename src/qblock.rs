@@ -287,6 +287,8 @@ struct Upload {
     expires: u64,
     /// The body is complete. Repeated blocks get this answer.
     done: bool,
+    /// The program has the request, and did not answer yet.
+    running: bool,
     reply: Vec<u8>,
 }
 
@@ -367,15 +369,15 @@ impl<P: Ord + Clone + Hash> QServer<P> {
             blocks(&m.options, N::Q_BLOCK1),
             blocks(&m.options, N::Q_BLOCK2),
         ) else {
-            return self.refuse(&m, Code::BAD_REQUEST);
+            return self.refuse(&peer, &m, Code::BAD_REQUEST);
         };
         if mixed || q1.len() > 1 {
-            return self.refuse(&m, Code::BAD_OPTION);
+            return self.refuse(&peer, &m, Code::BAD_OPTION);
         }
         let ascending = q2.windows(2).all(|w| w[0].num() < w[1].num());
         let same_size = q2.windows(2).all(|w| w[0].szx() == w[1].szx());
         if !ascending || !same_size || q2.len() > MAX_PAYLOADS as usize {
-            return self.refuse(&m, Code::BAD_REQUEST);
+            return self.refuse(&peer, &m, Code::BAD_REQUEST);
         }
         m.options.retain(|(n, _)| *n != N::Q_BLOCK2);
         let mut upload = None;
@@ -415,7 +417,7 @@ impl<P: Ord + Clone + Hash> QServer<P> {
         let later = blocks.as_ref().is_some_and(|b| !b.1.is_empty());
         if later && !matches!(m.code, Code::GET | Code::FETCH) {
             // The request must not run again only to make its response again.
-            return self.refuse(&m, Code::REQUEST_ENTITY_INCOMPLETE);
+            return self.refuse(&peer, &m, Code::REQUEST_ENTITY_INCOMPLETE);
         }
         if !q2.is_empty() {
             m.options.retain(|(n, _)| *n != N::OBSERVE);
@@ -426,6 +428,9 @@ impl<P: Ord + Clone + Hash> QServer<P> {
         let event = self.endpoint.receive(peer, &bytes, now);
         match &event {
             Event::Request(id, _) => {
+                if let Some(u) = upload.as_ref().and_then(|k| self.uploads.get_mut(k)) {
+                    u.running = true;
+                }
                 let wanted = Wanted {
                     key,
                     upload,
@@ -461,22 +466,22 @@ impl<P: Ord + Clone + Hash> QServer<P> {
     ) -> Result<Vec<u8>, Event> {
         let size = first(&m.options, N::SIZE1).and_then(decode_uint);
         let (Some(size), Some(_)) = (size, first(&m.options, N::REQUEST_TAG)) else {
-            return Err(self.refuse(m, Code::BAD_REQUEST));
+            return Err(self.refuse(peer, m, Code::BAD_REQUEST));
         };
         let size = size as usize;
         let confirmable = m.msg_type == Type::Confirmable;
         if !self.uploads.contains_key(key) {
             if size > self.config.max_body {
-                return Err(self.refuse(m, Code::REQUEST_ENTITY_TOO_LARGE));
+                return Err(self.refuse(peer, m, Code::REQUEST_ENTITY_TOO_LARGE));
             }
             // The list of blocks also needs memory.
             let cost = size + size.div_ceil(block.size()) + message_size(m);
-            let used = self.uploads.iter().map(|(k, u)| (&k.0, u.size));
-            if !has_space(used, peer, cost, &self.config) {
-                return Err(self.refuse(m, Code::SERVICE_UNAVAILABLE));
+            let look = |u: &Upload| (u.size, u.expires, u.done && !u.running);
+            if !make_room(&mut self.uploads, peer, cost, &self.config, look) {
+                return Err(self.refuse(peer, m, Code::SERVICE_UNAVAILABLE));
             }
             let Some(receiver) = Receiver::new(size, block.szx(), now) else {
-                return Err(self.refuse(m, Code::BAD_REQUEST));
+                return Err(self.refuse(peer, m, Code::BAD_REQUEST));
             };
             let upload = Upload {
                 receiver,
@@ -485,6 +490,7 @@ impl<P: Ord + Clone + Hash> QServer<P> {
                 size: cost,
                 expires: now + NON_PARTIAL_TIMEOUT_MS,
                 done: false,
+                running: false,
                 reply: Vec::new(),
             };
             self.uploads.insert(key.clone(), upload);
@@ -508,7 +514,7 @@ impl<P: Ord + Clone + Hash> QServer<P> {
         let step = u.receiver.insert(block, &m.payload, now).filter(|_| fits);
         let Some(step) = step else {
             self.uploads.remove(key);
-            return Err(self.refuse(m, Code::BAD_REQUEST));
+            return Err(self.refuse(peer, m, Code::BAD_REQUEST));
         };
         u.last = m.clone();
         u.last.payload.clear();
@@ -532,7 +538,7 @@ impl<P: Ord + Clone + Hash> QServer<P> {
             Step::Wait | Step::GiveUp => return Err(Event::None),
         };
         let token = m.token.clone();
-        Err(Event::Send(self.non(&token, &response)))
+        Err(Event::Send(self.non(peer, &token, &response)))
     }
 
     /// Continues a stored response. False if there is none.
@@ -588,11 +594,12 @@ impl<P: Ord + Clone + Hash> QServer<P> {
             }
         }
         let sent = self.endpoint.complete(id, &response, now);
-        if let (Some(u), Some((_, bytes))) =
-            (w.upload.and_then(|k| self.uploads.get_mut(&k)), &sent)
-        {
-            u.reply.clone_from(bytes);
-            u.size += bytes.len();
+        if let Some(u) = w.upload.and_then(|k| self.uploads.get_mut(&k)) {
+            u.running = false;
+            if let Some((_, bytes)) = &sent {
+                u.reply.clone_from(bytes);
+                u.size += bytes.len();
+            }
         }
         self.out.extend(sent);
         let Some((full, szx, nums, count)) = rest else {
@@ -600,8 +607,8 @@ impl<P: Ord + Clone + Hash> QServer<P> {
         };
         let size = full.payload.len() + message_size(&Message::from_response(&full));
         self.downloads.retain(|k, d| *k != w.key && d.expires > now);
-        let used = self.downloads.iter().map(|(k, d)| (&k.0, d.size));
-        if !has_space(used, &w.key.0, size, &self.config) {
+        let look = |d: &Download| (d.size, d.expires, d.sender.deadline().is_none());
+        if !make_room(&mut self.downloads, &w.key.0, size, &self.config, look) {
             // The client will ask again for the missing blocks.
             return;
         }
@@ -650,6 +657,13 @@ impl<P: Ord + Clone + Hash> QServer<P> {
         out.extend(self.endpoint.poll(now));
         self.uploads.retain(|_, u| u.expires > now);
         self.downloads.retain(|_, d| d.expires > now);
+        // The program never answered these requests.
+        while let Some(oldest) = self.wanted.first_entry() {
+            if self.endpoint.remembers(*oldest.key()) {
+                break;
+            }
+            oldest.remove();
+        }
         let mut answers = Vec::new();
         self.uploads.retain(|key, u| {
             if u.done || u.confirmable {
@@ -684,25 +698,25 @@ impl<P: Ord + Clone + Hash> QServer<P> {
             let bytes = if confirmable {
                 self.endpoint.push_reliably(&peer, &token, &r, now)
             } else {
-                self.non(&token, &r)
+                self.non(&peer, &token, &r)
             };
             out.push((peer, bytes));
         }
         out
     }
 
-    fn non(&mut self, token: &[u8], r: &Response) -> Vec<u8> {
-        let mid = self.endpoint.message_id();
+    fn non(&mut self, peer: &P, token: &[u8], r: &Response) -> Vec<u8> {
+        let mid = self.endpoint.message_id(peer);
         response_bytes(Type::NonConfirmable, mid, token, r)
     }
 
-    fn refuse(&mut self, m: &Message, code: Code) -> Event {
+    fn refuse(&mut self, peer: &P, m: &Message, code: Code) -> Event {
         let r = Response::new(code);
         Event::Send(match m.msg_type {
             Type::Confirmable => {
                 response_bytes(Type::Acknowledgement, m.message_id.0, &m.token, &r)
             }
-            _ => self.non(&m.token, &r),
+            _ => self.non(peer, &m.token, &r),
         })
     }
 }
@@ -756,26 +770,44 @@ fn message_size(m: &Message) -> usize {
     m.token.len() + 2 * m.options.iter().map(|(_, v)| each + v.len()).sum::<usize>()
 }
 
-fn has_space<'a, P: PartialEq + 'a>(
-    used: impl Iterator<Item = (&'a P, usize)>,
+/// Drops the oldest finished transfers until there is space for one more: they stay only for a client
+/// that asks again. If the peer has too many, it loses its own ones. `look` gives the size, when it
+/// expires, and if it is finished.
+fn make_room<P: Ord + Clone, T>(
+    all: &mut BTreeMap<TransferKey<P>, T>,
     peer: &P,
     size: usize,
     config: &Config,
+    look: impl Fn(&T) -> (usize, u64, bool),
 ) -> bool {
-    let (mut count, mut own, mut own_bytes, mut bytes) = (0, 0, size, size);
-    for (p, size) in used {
-        count += 1;
-        if p == peer {
-            own += 1;
-            own_bytes += size;
-        }
-        bytes += size;
+    if size > config.max_transfer_bytes {
+        return false;
     }
-    count < config.max_transfers
-        && own < config.max_per_peer
-        && bytes <= config.max_transfer_bytes
-        // One peer can use half of the bytes, or one transfer.
-        && (own == 0 || own_bytes <= config.max_transfer_bytes / 2)
+    loop {
+        let (mut own, mut own_bytes, mut bytes) = (0, size, size);
+        for (k, t) in &*all {
+            let (size, ..) = look(t);
+            if k.0 == *peer {
+                own += 1;
+                own_bytes += size;
+            }
+            bytes += size;
+        }
+        let own_is_full = own >= config.max_per_peer
+            // One peer can use half of the bytes, or one transfer.
+            || own > 0 && own_bytes > config.max_transfer_bytes / 2;
+        if !own_is_full && all.len() < config.max_transfers && bytes <= config.max_transfer_bytes {
+            return true;
+        }
+        let finished = all
+            .iter()
+            .filter(|(k, t)| look(t).2 && (!own_is_full || k.0 == *peer));
+        let Some((old, _)) = finished.min_by_key(|(_, t)| look(t).1) else {
+            return false;
+        };
+        let old = old.clone();
+        all.remove(&old);
+    }
 }
 
 /// Result of a [`QRequest`].

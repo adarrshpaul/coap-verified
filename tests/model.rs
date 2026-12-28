@@ -29,9 +29,11 @@ enum Expect {
     Run(Vec<u8>),
 }
 
+/// The peer and its message. A copy is equal, and a new request with a used message ID is not.
+type Key = (u8, Message);
+
 struct Exchange {
-    peer: u8,
-    mid: u16,
+    key: Key,
     confirmable: bool,
     token: Vec<u8>,
     observe: bool,
@@ -69,7 +71,7 @@ struct Model {
     config: Config,
     exchanges: Vec<Exchange>,
     /// In the order in which the requests finished.
-    finished: Vec<(u8, u16)>,
+    finished: Vec<Key>,
     uploads: Vec<Upload>,
     observers: BTreeMap<u64, Observer>,
     sent: Vec<Sent>,
@@ -79,7 +81,7 @@ impl Model {
     fn tick(&mut self, now: u64) {
         self.exchanges.retain(|e| e.expires > now);
         let all = &self.exchanges;
-        let known = |k: &(u8, u16)| all.iter().any(|e| (e.peer, e.mid) == *k);
+        let known = |k: &Key| all.iter().any(|e| e.key == *k);
         self.finished.retain(known);
         self.uploads.retain(|u| u.expires > now);
     }
@@ -90,12 +92,12 @@ impl Model {
                 return false;
             }
             // A client with a quarter of the places loses its own oldest request.
-            let own = |k: &(u8, u16)| k.0 == e.peer;
+            let own = |k: &Key| k.0 == e.key.0;
             let many = self.finished.iter().filter(|k| own(k)).count() * 4;
             let fair = many >= self.config.max_exchanges;
-            let command = |k: &(u8, u16)| {
+            let command = |k: &Key| {
                 let mut all = self.exchanges.iter();
-                all.any(|e| (e.peer, e.mid) == *k && e.command)
+                all.any(|e| e.key == *k && e.command)
             };
             let places = 0..self.finished.len();
             // The reads of all clients go first.
@@ -104,10 +106,10 @@ impl Model {
                 .find(|i| !command(&self.finished[*i]))
                 .or_else(|| places.clone().find(|i| !fair || own(&self.finished[*i])));
             let key = self.finished.remove(place.unwrap());
-            self.exchanges.retain(|e| (e.peer, e.mid) != key);
+            self.exchanges.retain(|e| e.key != key);
         }
         if e.done.is_some() {
-            self.finished.push((e.peer, e.mid));
+            self.finished.push(e.key.clone());
         }
         self.exchanges.push(e);
         true
@@ -119,9 +121,8 @@ impl Model {
     }
 
     fn receive(&mut self, peer: u8, m: &Message, now: u64) -> Expect {
-        let mid = m.message_id.0;
         let confirmable = m.msg_type == Type::Confirmable;
-        let same = |e: &&mut Exchange| (e.peer, e.mid) == (peer, mid);
+        let same = |e: &&mut Exchange| e.key.0 == peer && e.key.1 == *m;
         if let Some(e) = self.exchanges.iter_mut().find(same) {
             return match &e.done {
                 Some(Some(reply)) => Expect::Same(reply.clone()),
@@ -144,13 +145,13 @@ impl Model {
             }
             // Also one that waits for its first answer.
             if observe != Some(0) {
-                let same = |e: &&mut Exchange| e.peer == peer && e.token == m.token;
+                let same = |e: &&mut Exchange| e.key.0 == peer && e.token == m.token;
                 for e in self.exchanges.iter_mut().filter(same) {
                     e.observe = false;
                 }
             }
         }
-        let busy = |e: &&Exchange| e.peer == peer && e.done.is_none();
+        let busy = |e: &&Exchange| e.key.0 == peer && e.done.is_none();
         let full = self.exchanges.iter().filter(busy).count() >= self.config.max_per_peer;
         let mut body = m.payload.clone();
         let mut quick = None;
@@ -168,8 +169,7 @@ impl Model {
             return Expect::Nothing;
         }
         let e = Exchange {
-            peer,
-            mid,
+            key: (peer, m.clone()),
             confirmable,
             token: m.token.clone(),
             observe: observe == Some(0) && m.code == Code::GET,
@@ -223,7 +223,20 @@ impl Model {
             return Ok(body);
         }
         self.uploads.retain(|u| u.key != key);
-        let own = self.uploads.iter().filter(|u| u.key.0 == key.0).count();
+        let of = |all: &[Upload], peer| all.iter().filter(|u| u.key.0 == peer).count();
+        let own = of(&self.uploads, key.0);
+        // The client with the most uploads gives its oldest one to a client with fewer.
+        while self.uploads.len() >= self.config.max_transfers && own < self.config.max_per_peer {
+            let peers = self.uploads.iter().map(|u| u.key.0);
+            let most = peers.max_by_key(|p| (of(&self.uploads, *p), *p)).unwrap();
+            if of(&self.uploads, most) <= own + 1 {
+                break;
+            }
+            let its = self.uploads.iter().enumerate();
+            let its = its.filter(|(_, u)| u.key.0 == most);
+            let oldest = its.min_by_key(|(_, u)| (u.expires, u.key.1)).unwrap().0;
+            self.uploads.remove(oldest);
+        }
         if self.uploads.len() >= self.config.max_transfers || own >= self.config.max_per_peer {
             return Err(Code::SERVICE_UNAVAILABLE);
         }
@@ -260,6 +273,7 @@ fn check(seed: u64, steps: usize) -> [u32; 6] {
     // Near the end of 32 bits, so that an overflow would show.
     let mut now = u64::from(u32::MAX) - 100_000;
     let mut log: Vec<String> = vec![];
+    let mut all: Vec<Key> = vec![];
     let mut count = [0; 6];
     for _ in 0..steps {
         let fail = |log: &[String], text: String| -> ! {
@@ -288,6 +302,12 @@ fn check(seed: u64, steps: usize) -> [u32; 6] {
                     m = m.option_uint(N::BLOCK1, num << 4 | u32::from(more) << 3);
                     m.payload = vec![rng.below(256) as u8; len as usize];
                 }
+                // Often a copy of an earlier one, also of an old one.
+                let (peer, m) = match rng.below(3) {
+                    0 if !all.is_empty() => all[rng.below(all.len() as u64) as usize].clone(),
+                    _ => (peer, m),
+                };
+                all.push((peer, m.clone()));
                 let bytes = m.to_vec().unwrap();
                 log.push(format!("{now}: from {peer}: {m:?}"));
                 let expect = model.receive(peer, &m, now);
@@ -301,7 +321,7 @@ fn check(seed: u64, steps: usize) -> [u32; 6] {
                     (Expect::Code(code), Event::Send(b)) => {
                         let reply = Message::parse(b).unwrap();
                         let e = model.exchanges.iter_mut();
-                        let e = e.rev().find(|e| (e.peer, e.mid) == (peer, m.message_id.0));
+                        let e = { e }.find(|e| e.key.0 == peer && e.key.1 == m);
                         if let Some(e) = e.filter(|e| e.done.is_some()) {
                             e.done = Some(e.confirmable.then(|| b.clone()));
                         }
@@ -342,25 +362,26 @@ fn check(seed: u64, steps: usize) -> [u32; 6] {
                 };
                 let m = Message::parse(&bytes).unwrap();
                 let separate = e.acked && e.confirmable;
-                let good = peer == e.peer
+                let mid = e.key.1.message_id.0;
+                let good = peer == e.key.0
                     && m.token == e.token
                     && m.code == r.code
                     && m.payload == r.payload
                     && match (separate, e.confirmable) {
                         (true, _) => m.msg_type == Type::Confirmable,
-                        (_, true) => m.msg_type == Type::Acknowledgement && m.message_id.0 == e.mid,
+                        (_, true) => m.msg_type == Type::Acknowledgement && m.message_id.0 == mid,
                         _ => m.msg_type == Type::NonConfirmable,
                     };
                 if !good {
                     fail(&log, format!("wrong answer {m:?}"));
                 }
-                let ack = vec![0x60, 0, (e.mid >> 8) as u8, e.mid as u8];
+                let ack = vec![0x60, 0, (mid >> 8) as u8, mid as u8];
                 e.done = Some(match (separate, e.confirmable) {
                     (true, _) => Some(ack),
                     (_, true) => Some(bytes),
                     _ => None,
                 });
-                let (key, token, observe) = ((e.peer, e.mid), e.token.clone(), e.observe);
+                let (key, token, observe) = (e.key.clone(), e.token.clone(), e.observe);
                 model.finished.push(key);
                 let own = model.observers.values().filter(|o| o.peer == peer).count();
                 let accepted = observe
@@ -482,11 +503,16 @@ fn check(seed: u64, steps: usize) -> [u32; 6] {
         for (peer, bytes) in server.poll(now) {
             let m = Message::parse(&bytes).unwrap();
             if m.code == Code::EMPTY {
-                let e = model.exchanges.iter_mut();
-                let e = { e }.find(|e| (e.peer, e.mid) == (peer, m.message_id.0));
+                let same =
+                    |e: &&mut Exchange| (e.key.0, e.key.1.message_id) == (peer, m.message_id);
+                let mut all: Vec<_> = model.exchanges.iter_mut().filter(same).collect();
+                let waits = |e: &&mut &mut Exchange| e.confirmable && e.done.is_none() && !e.acked;
                 // The acknowledgement can be from the moment before the exchange expired.
-                if let Some(e) = e {
-                    assert!(e.done.is_none() && !e.acked, "seed {seed}: useless ACK");
+                assert!(
+                    all.is_empty() || all.iter_mut().any(|e| waits(&e)),
+                    "seed {seed}: useless ACK"
+                );
+                if let Some(e) = all.iter_mut().find(waits) {
                     e.acked = true;
                 }
                 continue;

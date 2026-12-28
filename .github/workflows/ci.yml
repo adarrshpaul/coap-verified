@@ -194,6 +194,9 @@ jobs:
           python tests/interop/cid_library.py /tmp/cid_client
           python tests/interop/cluster.py /tmp/cid_client balance
           python tests/interop/cluster.py /tmp/cid_client update
+      - name: A plant with 1,500 sensors, and somebody who attacks it
+        if: ${{ !cancelled() && steps.packages.outcome == 'success' }}
+        run: ulimit -n 8192 && python tests/interop/plant.py
       - name: aiocoap over a network that loses 15% of the packets
         if: ${{ !cancelled() && steps.packages.outcome == 'success' }}
         run: |
@@ -379,8 +382,10 @@ jobs:
         with:
           toolchain: nightly
           components: miri, rust-src
+      # `timeout` fails with the name of the test that is too slow. The limit of the job says only
+      # "cancelled".
       - run: >
-          cargo miri test --target ${{ matrix.target }} --lib --test codec_properties
+          timeout 25m cargo miri test --target ${{ matrix.target }} --lib --test codec_properties
           --test parser_regressions --test rfc7252_unit_tests --test pockets --test fixed --test model
         env:
           MIRIFLAGS: -Zmiri-disable-isolation

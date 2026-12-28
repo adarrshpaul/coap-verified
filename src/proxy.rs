@@ -125,6 +125,10 @@ impl Default for Settings {
     }
 }
 
+/// Names from clients without an address proof that your program looks up at the same time. Then the
+/// next ones must prove their address, because false addresses avoid a limit for each client.
+const UNPROVEN_NAMES: usize = 2;
+
 /// What your program must do next. `P` is the address of a client, and `T` of a server.
 #[derive(Debug, Clone, PartialEq, Eq)]
 // With 32-bit pointers, the variants are small enough, and an unused `expect` is an error.
@@ -145,6 +149,9 @@ pub enum Action<P, T> {
     /// With a [`Uri`], the client asks the proxy to send the request there. Look up the name and
     /// check the address that you found, see [`is_internal`](crate::uri::is_internal). Without
     /// one, the request is for the proxy itself.
+    ///
+    /// A client chooses the name, and its DNS server can be slow on purpose. So limit the lookups
+    /// for each [`network`](crate::uri::network) of [`Endpoint::peer`].
     Request(ExchangeId, Request, Option<Uri>),
 }
 
@@ -168,6 +175,8 @@ struct Upstream<T> {
     observe: bool,
     /// The server accepted that.
     live: bool,
+    /// No notification came in the Max-Age of the last one: the server can have lost the observation.
+    stale: bool,
     /// Others can use the response.
     shared: bool,
     /// The request had the tag of the stored response.
@@ -196,6 +205,8 @@ pub struct Proxy<P, T> {
     /// Observations that a server accepted.
     live: BTreeMap<Key<T>, u64>,
     actions: VecDeque<Action<P, T>>,
+    /// See [`UNPROVEN_NAMES`].
+    unproven: BTreeSet<ExchangeId>,
     secret: u128,
     seeds: u64,
 }
@@ -213,6 +224,7 @@ impl<P: Ord + Clone + core::hash::Hash, T: Ord + Clone> Proxy<P, T> {
             open: BTreeMap::new(),
             live: BTreeMap::new(),
             actions: VecDeque::new(),
+            unproven: BTreeSet::new(),
             settings,
             secret,
             seeds: 0,
@@ -240,7 +252,17 @@ impl<P: Ord + Clone + core::hash::Hash, T: Ord + Clone> Proxy<P, T> {
             Event::None => {}
             Event::Send(bytes) => self.actions.push_back(Action::ToClient(peer, bytes)),
             Event::Request(id, mut request) => match self.destination(&mut request) {
-                Ok(uri) => self.actions.push_back(Action::Request(id, request, uri)),
+                Ok(uri) => {
+                    let ip = |u: &Uri| u.host.parse::<core::net::IpAddr>().is_ok();
+                    if uri.as_ref().is_some_and(|u| !ip(u)) && self.endpoint.is_unproven(id) {
+                        if self.unproven.len() >= UNPROVEN_NAMES {
+                            let question = self.endpoint.challenge(&peer, now);
+                            return self.complete(id, &question, now);
+                        }
+                        self.unproven.insert(id);
+                    }
+                    self.actions.push_back(Action::Request(id, request, uri));
+                }
                 Err(response) => self.complete(id, &response, now),
             },
         }
@@ -256,6 +278,7 @@ impl<P: Ord + Clone + core::hash::Hash, T: Ord + Clone> Proxy<P, T> {
 
     /// Answers a request without a server.
     pub fn complete(&mut self, id: ExchangeId, response: &Response, now: u64) {
+        self.unproven.remove(&id);
         let sent = self.endpoint.complete(id, response, now);
         let sent = sent.map(|(peer, bytes)| Action::ToClient(peer, bytes));
         self.actions.extend(sent);
@@ -377,6 +400,7 @@ impl<P: Ord + Clone + core::hash::Hash, T: Ord + Clone> Proxy<P, T> {
     /// Check first that this client may reach this server: the cache has the same content for all
     /// clients.
     pub fn forward(&mut self, id: ExchangeId, request: &Request, server: T, now: u64) {
+        self.unproven.remove(&id);
         let hops = request
             .option(N::HOP_LIMIT)
             .and_then(|v| v.first().copied());
@@ -402,7 +426,7 @@ impl<P: Ord + Clone + core::hash::Hash, T: Ord + Clone> Proxy<P, T> {
             !own && !(shared && *n == N::ETAG)
         });
         let key = Key::new(server, request.method, &options, &request.payload);
-        let live = self.live.contains_key(&key);
+        let live = self.live(&key).is_some();
         if shared && (live || !waiter.observe) {
             if let Some(response) = self.cache.fresh(&key, now) {
                 return self.answer(&key, waiter, &response, now);
@@ -424,6 +448,7 @@ impl<P: Ord + Clone + core::hash::Hash, T: Ord + Clone> Proxy<P, T> {
             waiters: vec![waiter],
             observers: BTreeSet::new(),
             live: false,
+            stale: false,
             shared,
             tagged: false,
             old: false,
@@ -498,10 +523,21 @@ impl<P: Ord + Clone + core::hash::Hash, T: Ord + Clone> Proxy<P, T> {
                 ClientEvent::TimedOut(id) => {
                     self.fail(server, id, &too_late(), now);
                 }
-                // Each client finds this with the Max-Age of the last notification.
-                ClientEvent::Stale(_) => {}
+                // Each client finds this with the Max-Age of the last notification, and asks again.
+                ClientEvent::Stale(id) => {
+                    if let Some(up) = self.upstream.get_mut(&(server.clone(), id.0)) {
+                        up.stale = true;
+                    }
+                }
             }
         }
+    }
+
+    /// The observation at the server that a new client can share.
+    fn live(&self, key: &Key<T>) -> Option<u64> {
+        let number = *self.live.get(key)?;
+        let up = self.upstream.get(&(key.target.clone(), number))?;
+        (!up.stale).then_some(number)
     }
 
     fn take(&mut self, server: &T, number: u64) -> Option<Upstream<T>> {
@@ -573,6 +609,7 @@ impl<P: Ord + Clone + core::hash::Hash, T: Ord + Clone> Proxy<P, T> {
         let waiters = core::mem::take(&mut up.waiters);
         if accepted && response.code.class == 2 {
             up.live = true;
+            up.stale = false;
             let key = up.key.clone();
             // Two requests can observe the same resource, if a change came between them. One is
             // enough, and nobody would end the other.
@@ -655,7 +692,7 @@ impl<P: Ord + Clone + core::hash::Hash, T: Ord + Clone> Proxy<P, T> {
                 .option_uint(N::MAX_AGE, max_age(response) as u32),
             None => response.clone(),
         };
-        let live = self.live.get(key).copied().filter(|_| waiter.observe);
+        let live = self.live(key).filter(|_| waiter.observe);
         if live.is_some() {
             response = response.option(N::OBSERVE, &[]);
         }

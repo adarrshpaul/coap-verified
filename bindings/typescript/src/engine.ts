@@ -183,9 +183,12 @@ export class Engine {
     this.#timer = setTimeout(() => {
       for (const sent of this.#endpoint.poll(now()) as Datagram[]) this.#sendOne(sent);
       this.#schedule();
-    }, Math.max(at - now(), 1));
+    }, delay(at));
   }
 }
 
 /** Milliseconds of a clock that never goes back. */
 export const now = () => Math.floor(performance.now());
+
+/** For `setTimeout`, which runs at once if the time is more than 2^31 - 1. */
+export const delay = (at: number) => Math.min(Math.max(at - now(), 1), 2 ** 31 - 1);

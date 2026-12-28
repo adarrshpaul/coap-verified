@@ -46,7 +46,7 @@ use core::hash::Hash;
 use crate::block::BlockValue;
 use crate::codec::{CoapEncoder, CoapPacket};
 use crate::error::CoapError;
-use crate::hash::{echo_value, etag_of, same_secret};
+use crate::hash::{echo_value, etag_of, fingerprint, same_secret};
 use crate::message::{Code, MessageId, Type};
 use crate::option::{decode_uint, encode_uint, CoapOption, OptionNumber as N};
 
@@ -125,6 +125,8 @@ impl Reply<'_> {
 struct Slot<P, const PACKET: usize> {
     peer: P,
     mid: u16,
+    /// Of the request, see [`fingerprint`].
+    same: [u8; 8],
     expires: u64,
     len: usize,
     bytes: [u8; PACKET],
@@ -146,6 +148,8 @@ struct Observer<P> {
     token: [u8; TOKEN],
     token_len: usize,
     resource: u16,
+    /// The block size of the notifications.
+    szx: u8,
     changed: bool,
     /// Message ID, time of the next attempt, and attempts of the notification on its way.
     sent: Option<(u16, u64, u8)>,
@@ -277,8 +281,10 @@ impl<
                 _ => 0,
             };
         }
+        let same = fingerprint(&self.secret, bytes);
         for slot in self.slots.iter().flatten() {
-            if slot.peer == peer && slot.mid == mid && slot.expires > now {
+            let id = slot.peer == peer && slot.mid == mid;
+            if id && slot.same == same && slot.expires > now {
                 let Some(out) = out.get_mut(..slot.len) else {
                     return 0;
                 };
@@ -301,6 +307,7 @@ impl<
             self.slots[slot] = Some(Slot {
                 peer,
                 mid,
+                same,
                 expires: now + life,
                 len: answer,
                 bytes,
@@ -470,7 +477,7 @@ impl<
             if let Some(resource) = observe {
                 if !verified {
                     extra.echo = echo;
-                } else if self.add_observer(peer, p.token, resource) {
+                } else if self.add_observer(peer, p.token, resource, block2) {
                     self.sequence = (self.sequence + 1) & 0x00ff_ffff;
                     extra.observe = Some(self.sequence);
                 }
@@ -642,7 +649,13 @@ impl<
         }
     }
 
-    fn add_observer(&mut self, peer: P, token: &[u8], resource: u16) -> bool {
+    fn add_observer(
+        &mut self,
+        peer: P,
+        token: &[u8],
+        resource: u16,
+        block2: Option<BlockValue>,
+    ) -> bool {
         let of_peer = self.observers.iter().flatten().filter(|o| o.peer == peer);
         if of_peer.count() >= OBSERVERS.div_ceil(2) {
             return false;
@@ -655,6 +668,7 @@ impl<
             token: [0; TOKEN],
             token_len: token.len(),
             resource,
+            szx: block2.map_or(Self::SZX, |b| b.szx().min(Self::SZX)),
             changed: false,
             sent: None,
         };
@@ -737,12 +751,12 @@ impl<
             let mut extra = Extra::default();
             let last = code.class != 2;
             if last {
-                len = len.min(16 << Self::SZX);
+                len = len.min(16 << o.szx);
             } else {
                 self.sequence = (self.sequence + 1) & 0x00ff_ffff;
                 extra.observe = Some(self.sequence);
-                if len > 16 << Self::SZX {
-                    extra.block2 = BlockValue::new(0, true, Self::SZX).ok();
+                if len > 16 << o.szx {
+                    extra.block2 = BlockValue::new(0, true, o.szx).ok();
                 }
             }
             let head = Head {

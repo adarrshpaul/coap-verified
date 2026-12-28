@@ -565,3 +565,227 @@ fn a_client_refuses_a_second_block_option_but_not_a_second_path() {
     give(&mut c, &m, 0);
     assert!(matches!(c.event(), Some(ClientEvent::Response(..))));
 }
+
+/// With a round trip of 230 ms, a file of 1 MB needs four minutes. An alarm cannot wait for its end.
+#[test]
+fn an_alarm_goes_between_two_blocks() {
+    let upload = con(Code::POST, 0, "large-post").payload(&common::large());
+    for (long, answers) in [(con(Code::GET, 0, "large"), 3), (upload, 5)] {
+        let mut server = Server::new(trusted());
+        let mut c = Client::new(1, 10_000);
+        let long = c.send(long, 0);
+        let mut alarm = None;
+        let mut events = vec![];
+        for number in 1.. {
+            let Some(b) = c.transmit() else { break };
+            alarm = alarm.or_else(|| Some(c.send(con(Code::PUT, 0, "alarm"), 0)));
+            give(&mut c, &server.send(&b, 0).unwrap(), 0);
+            events.extend(c.event().map(|e| (number, e)));
+        }
+        let [(2, ClientEvent::Response(first, _)), (last, ClientEvent::Response(second, r))] =
+            &events[..]
+        else {
+            panic!("{events:?}");
+        };
+        assert_eq!((Some(*first), *second), (alarm, long));
+        assert_eq!((*last, r.payload.len()), (answers + 1, 3000));
+    }
+}
+
+/// Ten files of twelve blocks and fifty small requests. The files must also end, and only four of them can
+/// need memory.
+#[test]
+fn large_files_end_when_there_are_always_other_requests() {
+    let mut server = Server::new(trusted());
+    let mut c = Client::new(1, 10_000).block_size(256);
+    for n in 0..10 {
+        let file = con(Code::GET, 0, "large");
+        c.send(file.option(N::URI_QUERY, &[n]), 0);
+    }
+    for _ in 0..50 {
+        c.send(con(Code::PUT, 0, "alarm"), 0);
+    }
+    let mut asked = std::collections::BTreeSet::new();
+    let (mut ends, mut most) = (vec![], 0);
+    for number in 1.. {
+        let Some(b) = c.transmit() else { break };
+        let m = Message::parse(&b).unwrap();
+        asked.extend(find(&m, N::URI_QUERY).first().map(|q| q[0]));
+        most = most.max(asked.len() - ends.len());
+        give(&mut c, &server.send(&b, 0).unwrap(), 0);
+        if let Some(ClientEvent::Response(_, r)) = c.event() {
+            ends.extend((r.payload.len() == 3000).then_some(number));
+        }
+    }
+    // The first one gets the messages 1, 3, 5 and so on.
+    assert_eq!((ends.len(), ends[0], most), (10, 23, 4), "{ends:?}");
+}
+
+/// A server without Request-Tag mixes two uploads for one resource (RFC 7959 section 2.5), and a small
+/// server has one place for all of them.
+#[test]
+fn one_upload_does_not_mix_with_the_next_one() {
+    let post = |path, n, len| con(Code::POST, 0, path).payload(&vec![n; len]);
+    let first = |b: &[u8]| Message::parse(b).unwrap().payload[0];
+    let mut c = Client::new(1, 10_000);
+    for (path, n, len) in [
+        ("x", 1, 3000),
+        ("x", 2, 3000),
+        ("x", 3, 9),
+        ("y", 4, 3000),
+        ("z", 5, 9),
+    ] {
+        c.send(post(path, n, len), 0);
+    }
+    let mut wire = std::collections::VecDeque::from([c.transmit().unwrap()]);
+    let (mut order, mut before_the_answer) = (vec![], vec![]);
+    while let Some(b) = wire.pop_front() {
+        let m = Message::parse(&b).unwrap();
+        order.push(m.payload[0]);
+        // A slow server: it has the message, and answers later.
+        c.receive(&ack(Type::Acknowledgement, m.message_id.0), 0);
+        let next = c.transmit();
+        before_the_answer.extend(next.iter().map(|b| first(b)));
+        wire.extend(next);
+        let more = find(&m, N::BLOCK1).first().is_some_and(|v| v[0] & 8 > 0);
+        let code = if more { Code::CONTINUE } else { Code::CHANGED };
+        let answer = Message::new(Type::NonConfirmable, code, 7);
+        give(&mut c, &answer.token(&m.token), 0);
+        wire.extend(c.transmit());
+    }
+    assert_eq!(order, [1, 5, 1, 1, 2, 2, 2, 3, 4, 4, 4]);
+    // The next upload can start when the server has the last block.
+    assert_eq!(before_the_answer, [5, 1, 2, 3, 4]);
+
+    // The program permits two at the same time.
+    let mut c = Client::new(1, 10_000).nstart(2);
+    for n in 1..=3 {
+        c.send(post("x", n, 3000), 0);
+    }
+    let two = [c.transmit(), c.transmit(), c.transmit()];
+    assert_eq!(two.map(|b| b.map(|b| first(&b))), [Some(1), Some(2), None]);
+}
+
+/// A server refuses an encrypted request if it already has one with a number that is 32 higher (RFC 8613
+/// section 7.4). So only 31 newer ones pass an upload, also while it waits for the upload of another device.
+#[test]
+fn few_encrypted_requests_go_between_the_blocks_of_an_upload() {
+    let secret = |device, number: u16, len| {
+        let [high, low] = number.to_be_bytes();
+        let m = Message::new(Type::Confirmable, Code::POST, 0);
+        m.option(N::OSCORE, &[8 | 2, high, low, device])
+            .payload(&vec![0; len])
+    };
+    for nstart in [1, 2] {
+        let mut c = Client::new(1, 10_000).block_size(16).nstart(nstart);
+        let uploads = [(1, 250), (2, 9000)];
+        for (device, number) in uploads {
+            c.send(secret(device, number, 3000), 0);
+        }
+        for i in 1..=50 {
+            for (device, number) in uploads {
+                c.send(secret(device, number + i, 1), 0);
+            }
+        }
+        let mut complete = vec![];
+        while let Some(b) = c.transmit() {
+            let m = Message::parse(&b).unwrap();
+            let v = find(&m, N::OSCORE)[0];
+            let block = find(&m, N::BLOCK1).first().map(|v| v[v.len() - 1]);
+            let more = block.is_some_and(|b| b & 8 != 0);
+            if !more {
+                complete.push((v[3], u16::from_be_bytes([v[1], v[2]])));
+            }
+            let code = if more { Code::CONTINUE } else { Code::CHANGED };
+            give(&mut c, &reply(&m, code), 0);
+        }
+        assert_eq!(complete.len(), 2 * 51);
+        // The upload of the first device does not stop the requests of the second one.
+        assert_eq!(complete[..2], [(1, 251), (2, 9001)]);
+        for (device, number) in uploads {
+            let own = complete.iter().filter(|(d, _)| *d == device);
+            let before = own.map(|(_, n)| *n).take_while(|n| *n != number);
+            assert!(before.eq(number + 1..number + 32), "{nstart} {complete:?}");
+        }
+    }
+}
+
+/// The next block waits for its turn, and until then no old message can change what it is.
+#[test]
+fn a_block_that_waits_for_its_turn_is_sent_one_time() {
+    let upload = con(Code::PUT, 0, "x");
+    let observing = con(Code::FETCH, 0, "x").option(N::OBSERVE, &[]);
+    for request in [upload, observing] {
+        let mut c = Client::new(1, 10_000);
+        c.send(request.payload(&[1; 3000]), 0);
+        let first = sent(&mut c);
+        c.send(con(Code::GET, 0, "y"), 0);
+        let next = Message::new(Type::NonConfirmable, Code::CONTINUE, 9).token(&first.token);
+        give(&mut c, &next, 0);
+        let y = sent(&mut c);
+        assert_eq!(find(&y, N::URI_PATH), [b"y"]);
+        give(&mut c, &next, 0);
+        give(&mut c, &reply(&y, Code::CONTENT), 0);
+        assert_eq!(find(&sent(&mut c), N::BLOCK1), [[1 << 4 | 8 | 6]]);
+    }
+
+    // A Non-confirmable request does not wait, and no other request waits for it.
+    let mut c = Client::new(1, 10_000);
+    let mut m = con(Code::PUT, 0, "x").payload(&[1; 3000]);
+    m.msg_type = Type::NonConfirmable;
+    c.send(m, 0);
+    let first = sent(&mut c);
+    c.send(con(Code::GET, 0, "x"), 0);
+    sent(&mut c);
+    let next = Message::new(Type::NonConfirmable, Code::CONTINUE, 9).token(&first.token);
+    give(&mut c, &next, 0);
+    assert_eq!(find(&sent(&mut c), N::BLOCK1), [[1 << 4 | 8 | 6]]);
+
+    // An observation: while the next block waits, there is a newer state. The request for the same address
+    // starts after the end of the body.
+    let get = |path| con(Code::GET, 0, path);
+    let with = |m: Message, token: &[u8]| m.token(token).payload(&[2; 16]);
+    for small in [false, true] {
+        let mut c = Client::new(1, 10_000);
+        for request in [get("x").option(N::OBSERVE, &[]), get("y"), get("x")] {
+            c.send(request, 0);
+        }
+        let x = sent(&mut c);
+        let state = reply(&x, Code::CONTENT).option(N::OBSERVE, &[1]);
+        give(&mut c, &state.option(N::BLOCK2, &[8]).payload(&[1; 16]), 0);
+        let y = sent(&mut c);
+        assert_eq!(find(&y, N::URI_PATH), [b"y"]);
+        let content = Message::new(Type::NonConfirmable, Code::CONTENT, 9);
+        let mut newer = content.clone().option(N::OBSERVE, &[2]);
+        if !small {
+            newer = newer.option(N::BLOCK2, &[8]);
+        }
+        give(&mut c, &with(newer, &x.token), 0);
+        give(&mut c, &reply(&y, Code::CONTENT), 0);
+        if !small {
+            let block = sent(&mut c);
+            assert_eq!(find(&block, N::BLOCK2), [[0x10]]);
+            c.receive(&ack(Type::Acknowledgement, block.message_id.0), 0);
+            assert_eq!(c.transmit(), None);
+            give(
+                &mut c,
+                &with(content.option(N::BLOCK2, &[0x10]), &block.token),
+                0,
+            );
+        }
+        let last = sent(&mut c);
+        assert_eq!(find(&last, N::URI_PATH), [b"x"]);
+        assert!(find(&last, N::OBSERVE).is_empty() && find(&last, N::BLOCK2).is_empty());
+        give(&mut c, &reply(&last, Code::CONTENT), 0);
+        assert_eq!(c.transmit(), None);
+        let events = std::iter::from_fn(|| c.event());
+        let bodies: Vec<_> = events
+            .map(|e| match e {
+                ClientEvent::Response(_, r) => r.payload,
+                e => panic!("{e:?}"),
+            })
+            .collect();
+        let state = vec![2; if small { 16 } else { 32 }];
+        assert!(bodies.len() == 3 && bodies.contains(&state), "{bodies:?}");
+    }
+}

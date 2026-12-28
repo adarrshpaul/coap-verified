@@ -332,7 +332,7 @@ impl Group {
         let n = nonce(&self.common_iv, &self.id, &piv);
         let mut data = key
             .encrypt(&n.into(), payload)
-            .map_err(|_| OscoreError::InvalidContent)?;
+            .map_err(|_| OscoreError::EncryptionFailed)?;
         if peer.is_none() {
             let signature: Signature = self.sign.sign(&Self::signed(&aad, &data));
             let mut signature = signature.to_bytes();

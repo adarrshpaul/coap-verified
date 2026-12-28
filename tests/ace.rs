@@ -404,6 +404,18 @@ fn revoked_tokens() {
     assert_eq!(read_revoked(b"\xa1\x01\x80"), None);
 }
 
+/// The device remembers two. Those of the newest list are more important than older ones.
+#[test]
+fn a_token_that_is_on_the_list_for_a_long_time_stays_refused() {
+    let mut d = guard();
+    let old = token_hash(&issue(&claims(1)));
+    d.revoke(&[old.clone(), vec![1; 33]]);
+    d.revoke(&[old, vec![2; 33]]);
+    let login = Login::new(&grant(&claims(1)), b"c", [0; 8]).unwrap();
+    let r = d.login(&request(&login.request()), [1; 8], NOW);
+    assert_eq!(r.code, Code::UNAUTHORIZED);
+}
+
 #[test]
 fn requests_to_the_authorization_server() {
     // RFC 9200 figure 6, with rights in the form of RFC 9237.

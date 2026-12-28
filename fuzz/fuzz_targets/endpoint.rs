@@ -35,7 +35,7 @@ impl Input<'_> {
             Type::Reset,
         ][usize::from(shape & 3)];
         let code = if t == Type::Reset { 0 } else { shape >> 2 & 7 };
-        // Few message IDs, so that duplicates are frequent.
+        // Few message IDs, so that different requests often have the same one.
         let mid = u16::from(self.byte() % 16);
         let mut m = Message::new(t, Code::from_u8(code), mid);
         if code == 0 {
@@ -91,14 +91,19 @@ fuzz_target!(|data: &[u8]| {
     };
     let mut open: Vec<ExchangeId> = vec![];
     // When each request ran, to prove that a duplicate never runs again.
-    let mut ran: HashMap<(u8, u16), u64> = HashMap::new();
+    let mut ran: HashMap<(u8, Vec<u8>), u64> = HashMap::new();
+    let mut sent: Vec<(u8, Vec<u8>)> = vec![];
     let mut requests = 0;
 
     while !input.0.is_empty() {
         match input.byte() % 8 {
-            0..=3 => {
-                let peer = input.byte() % 3;
-                let bytes = input.datagram();
+            step @ 0..=3 => {
+                let (peer, bytes) = if step == 3 && !sent.is_empty() {
+                    sent[usize::from(input.byte()) % sent.len()].clone()
+                } else {
+                    (input.byte() % 3, input.datagram())
+                };
+                sent.push((peer, bytes.clone()));
                 if let Ok(m) = Message::parse(&bytes) {
                     longest_token = longest_token.max(m.token.len());
                 }
@@ -111,7 +116,7 @@ fuzz_target!(|data: &[u8]| {
                         } else {
                             145_000
                         };
-                        let before = ran.insert((peer, m.message_id.0), now + life);
+                        let before = ran.insert((peer, bytes), now + life);
                         assert!(
                             requests >= MAX || before.is_none_or(|until| until <= now),
                             "a duplicate ran again"

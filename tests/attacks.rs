@@ -900,3 +900,243 @@ fn answers_to_fetch_leave_room_for_those_to_commands() {
     assert_eq!(ask(5000, Code::POST, 0), Code::CONTENT);
     assert_eq!(ask(5000, Code::POST, 1), Code::CONTENT);
 }
+
+/// (device, session). All sessions of one device are one client.
+fn devices(config: Config) -> Endpoint<(u8, u16)> {
+    let mut server = Endpoint::new(config, 1);
+    server.set_owner(|(device, _)| (*device, 0));
+    server
+}
+
+fn part(num: u32, more: bool, mid: u16) -> Vec<u8> {
+    let block = BlockValue::new(num, more, 6).unwrap();
+    Message::new(Type::Confirmable, Code::POST, mid)
+        .option(N::BLOCK1, block.encode(&mut [0; 4]))
+        .payload(&[7; 1024])
+        .to_vec()
+        .unwrap()
+}
+
+/// A thief has the key of one sensor. It opens many sessions and starts uploads without an end, before and
+/// during the upload of an honest device.
+#[test]
+fn one_stolen_key_cannot_stop_the_uploads_of_others() {
+    let config = Config {
+        verify_addresses: false,
+        ..Config::default()
+    };
+    // Few sessions with many uploads each, then the opposite.
+    for sessions in [5, 1000] {
+        let mut server = devices(config.clone());
+        let mut code = |peer, bytes: &[u8]| match server.receive(peer, bytes, 0) {
+            Event::Send(b) => Message::parse(&b).unwrap().code,
+            Event::Request(..) => Code::CHANGED,
+            Event::None => Code::EMPTY,
+        };
+        let start = |i: u16| {
+            let mut m = Message::parse(&part(0, true, i)).unwrap();
+            m.options.insert(0, (N::URI_PATH, i.to_be_bytes().to_vec()));
+            ((0, i % sessions), m.to_vec().unwrap())
+        };
+        for (thief, first) in (0..1000).map(start) {
+            code(thief, &first);
+        }
+        for num in 0..64 {
+            let want = if num == 63 {
+                Code::CHANGED
+            } else {
+                Code::CONTINUE
+            };
+            assert_eq!(
+                code((1, 0), &part(num, num < 63, num as u16)),
+                want,
+                "{num}"
+            );
+            let more = 1000 + num as u16 * 50;
+            for (thief, first) in (more..more + 50).map(start) {
+                code(thief, &first);
+            }
+        }
+    }
+}
+
+/// More uploads than places, all from honest devices: the first ones must end, and not push out each other.
+#[test]
+fn equal_clients_do_not_end_the_uploads_of_each_other() {
+    let mut server = devices(Config {
+        verify_addresses: false,
+        max_transfers: 10,
+        ..Config::default()
+    });
+    let mut done = 0;
+    let mut open: Vec<u8> = (0..30).collect();
+    for num in 0..3 {
+        open.retain(|&device| {
+            match server.receive((device, 0), &part(num, num < 2, num as u16), 0) {
+                Event::Send(b) => Message::parse(&b).unwrap().code == Code::CONTINUE,
+                Event::Request(..) => {
+                    done += 1;
+                    false
+                }
+                Event::None => false,
+            }
+        });
+    }
+    assert_eq!(done, 10);
+}
+
+/// The memory for repeated commands: one key with many sessions fills it, but only its own part.
+#[test]
+fn one_stolen_key_cannot_make_the_server_forget_the_commands_of_others() {
+    let mut server = devices(Config {
+        verify_addresses: false,
+        max_exchanges: 200,
+        ..Config::default()
+    });
+    let mut run = |peer, mid| {
+        let m = Message::new(Type::Confirmable, Code::POST, mid);
+        match server.receive(peer, &m.to_vec().unwrap(), 0) {
+            Event::Request(id, _) => {
+                let _ = server.complete(id, &Response::new(Code::CHANGED), 0);
+                true
+            }
+            _ => false,
+        }
+    };
+    assert!(run((1, 0), 1));
+    for i in 0..2000 {
+        assert!(run((0, i), 1));
+    }
+    assert!(!run((1, 0), 1), "it ran again");
+}
+
+/// The rest of a large answer stays, also while one stolen key asks for many large answers.
+#[test]
+fn one_stolen_key_cannot_end_the_large_answers_of_others() {
+    let mut server = devices(Config {
+        verify_addresses: false,
+        ..Config::default()
+    });
+    let mut post = |peer, mid: u16, num, now| {
+        let block = BlockValue::new(num, false, 6).unwrap();
+        let m = Message::new(Type::Confirmable, Code::POST, mid)
+            .option(N::URI_PATH, b"history")
+            .option(N::BLOCK2, block.encode(&mut [0; 4]))
+            .to_vec();
+        match server.receive(peer, &m.unwrap(), now) {
+            Event::Request(id, _) if num == 0 => {
+                let r = Response::content(0, &[1; 5000]);
+                server.complete(id, &r, now).map(|(_, b)| b)
+            }
+            // The server still has the answer. It does not run the command again.
+            Event::Send(b) => Some(b),
+            _ => None,
+        }
+        .map(|b| Message::parse(&b).unwrap().code)
+    };
+    assert_eq!(post((1, 0), 1, 0, 0), Some(Code::CONTENT));
+    for i in 0..2000 {
+        assert_eq!(post((0, i), 1, 0, i.into()), Some(Code::CONTENT));
+    }
+    assert_eq!(post((1, 0), 2, 1, 2000), Some(Code::CONTENT));
+}
+
+/// One key with many sessions, and requests that never end or observations.
+#[test]
+fn one_stolen_key_cannot_take_all_places_for_requests_and_observations() {
+    for observe in [false, true] {
+        let mut server = devices(Config {
+            verify_addresses: false,
+            max_exchanges: 400,
+            max_observers: 400,
+            ..Config::default()
+        });
+        let mut get = |peer| {
+            let mut m = Message::new(Type::Confirmable, Code::GET, 1);
+            if observe {
+                m = m.option(N::OBSERVE, b"");
+            }
+            let Event::Request(id, _) = server.receive(peer, &m.to_vec().unwrap(), 0) else {
+                return false;
+            };
+            if !observe {
+                return true;
+            }
+            let r = Response::content(0, b"on").option(N::OBSERVE, b"");
+            let (_, bytes) = server.complete(id, &r, 0).unwrap();
+            let answer = Message::parse(&bytes).unwrap();
+            // A client that cannot observe still gets the value.
+            assert_eq!(answer.code, Code::CONTENT);
+            answer.options.iter().any(|(n, _)| *n == N::OBSERVE)
+        };
+        let thief = (0..1000).filter(|i| get((0, *i))).count();
+        assert_eq!(thief, 300, "observe: {observe}");
+        assert!((1..4).all(|device| get((device, 0))));
+    }
+}
+
+/// All clients behind one router are one owner. Without an attack, they can use most places.
+#[test]
+fn many_clients_of_one_network_can_observe_and_wait() {
+    for observe in [false, true] {
+        let mut server: Endpoint<u32> = Endpoint::new(
+            Config {
+                verify_addresses: false,
+                max_exchanges: 400,
+                max_observers: 400,
+                ..Config::default()
+            },
+            1,
+        );
+        server.set_owner(|_| 0);
+        let accepted = (0..300).filter(|peer| {
+            let mut m = Message::new(Type::Confirmable, Code::GET, 1);
+            if observe {
+                m = m.option(N::OBSERVE, b"");
+            }
+            let Event::Request(id, _) = server.receive(*peer, &m.to_vec().unwrap(), 0) else {
+                return false;
+            };
+            if !observe {
+                return true;
+            }
+            let r = Response::content(0, b"on").option(N::OBSERVE, b"");
+            let (_, bytes) = server.complete(id, &r, 0).unwrap();
+            let answer = Message::parse(&bytes).unwrap();
+            answer.options.iter().any(|(n, _)| *n == N::OBSERVE)
+        });
+        assert_eq!(accepted.count(), 300, "observe: {observe}");
+    }
+}
+
+/// A computer with many ports proves the address of each one.
+#[test]
+fn many_proofs_of_one_computer_do_not_hide_those_of_others() {
+    let config = Config {
+        max_exchanges: 100,
+        ..Config::default()
+    };
+    let mut server: Endpoint<(u8, u16)> = Endpoint::new(config, 1);
+    let mut proved = |peer| {
+        let ask = |mid| Message::new(Type::Confirmable, Code::GET, mid);
+        let first = ask(1).option(N::OBSERVE, b"").to_vec().unwrap();
+        let Event::Request(id, _) = server.receive(peer, &first, 0) else {
+            panic!()
+        };
+        let (_, bytes) = server
+            .complete(id, &Response::content(0, b"on"), 0)
+            .unwrap();
+        let answer = Message::parse(&bytes).unwrap();
+        let echo = answer.options.iter().find(|(n, _)| *n == N::ECHO).unwrap();
+        let again = ask(2).option(N::ECHO, &echo.1).to_vec().unwrap();
+        let Event::Request(id, _) = server.receive(peer, &again, 0) else {
+            panic!()
+        };
+        server
+            .complete(id, &Response::content(0, b"on"), 0)
+            .unwrap();
+        server.is_trusted(&peer, 0)
+    };
+    assert!((0..1000).all(|port| proved((0, port))));
+    assert!((1..20).all(|device| proved((device, 0))));
+}

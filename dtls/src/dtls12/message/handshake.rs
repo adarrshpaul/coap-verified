@@ -13,7 +13,6 @@ use super::HelloVerifyRequest;
 use super::ServerHello;
 use super::ServerKeyExchange;
 use crate::buffer::Buf;
-use arrayvec::ArrayVec;
 use nom::Err;
 use nom::IResult;
 use nom::bytes::complete::take;
@@ -25,7 +24,6 @@ use nom::number::complete::{be_u16, be_u24, be_u32};
 // defragmentation attempt. This intentionally does not mirror the receive
 // queue's record-count cap; exceeding 50 fragments for one handshake implies
 // pathologically tiny records and is treated as invalid input.
-const MAX_DEFRAGMENT_HANDSHAKES: usize = 50;
 
 #[derive(Debug, PartialEq, Eq, Default, Clone, Copy)]
 pub struct Header {
@@ -170,10 +168,7 @@ impl Handshake {
         let Body::Fragment(range) = &first_handshake.body else {
             unreachable!("Non-Fragment body in defragment()")
         };
-        let mut handled = ArrayVec::<&Handshake, MAX_DEFRAGMENT_HANDSHAKES>::new();
-        handled
-            .try_push(first_handshake)
-            .map_err(|_| crate::InternalError::too_many_records())?;
+        let mut handled = vec![first_handshake];
         buffer.extend_from_slice(&first_buffer[range.clone()]);
 
         for (handshake, source_buf) in iter {
@@ -187,11 +182,13 @@ impl Handshake {
                 unreachable!("Non-Fragment body in defragment()")
             };
 
-            handled
-                .try_push(handshake)
-                .map_err(|_| crate::InternalError::too_many_records())?;
+            handled.push(handshake);
 
-            buffer.extend_from_slice(&source_buf[range.clone()]);
+            // A piece can start before the end of the one before it.
+            let known = buffer
+                .len()
+                .saturating_sub(handshake.header.fragment_offset as usize);
+            buffer.extend_from_slice(source_buf[range.clone()].get(known..).unwrap_or(&[]));
         }
 
         if buffer.len() != first_handshake.header.length as usize {
@@ -331,7 +328,7 @@ impl Handshake {
     }
 }
 
-fn mark_handled(handled: ArrayVec<&Handshake, MAX_DEFRAGMENT_HANDSHAKES>) {
+fn mark_handled(handled: Vec<&Handshake>) {
     for handshake in handled {
         handshake.set_handled();
     }

@@ -5,22 +5,27 @@ later; set OPENSSL to its path), and `cargo build --example dtls --features dtls
 All certificates are new for each run.
 """
 
+import asyncio
+import collections
 import contextlib
 import os
 import pathlib
+import random
 import select
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 
-from programs import LANGUAGE, free_port, ours, wait_for
+from programs import LANGUAGE, Relay, free_port, ours, wait_for
 
 OURS = ours("dtls")
 TMP = pathlib.Path(tempfile.mkdtemp())
 OPENSSL = os.environ.get("OPENSSL") or shutil.which("openssl")
-# NON GET /clock with message ID 0x1234 and token 0x77
-GET = bytes.fromhex("5101123477") + b"\xb5clock"
+# CON GET /clock with message ID 0x1234 and token 0x77
+GET = bytes.fromhex("4101123477") + b"\xb5clock"
 checks = 0
 
 
@@ -76,7 +81,7 @@ def running(*command):
         p.wait(10)
 
 
-def run(*command, timeout=20):
+def run(*command, timeout=70):
     p = subprocess.run([*map(str, command)], capture_output=True, timeout=timeout)
     return p.returncode, p.stdout + p.stderr
 
@@ -85,22 +90,23 @@ def own(name):
     return TMP / f"{name}.pem", TMP / f"{name}.key"
 
 
-def libcoap(port, *more):
+def libcoap(port, *more, wait=3):
     uri = f"coaps://127.0.0.1:{port}/clock"
-    return run(tool("coap-client"), "-B", "3", *more, uri)[1]
+    return run(tool("coap-client"), "-B", wait, *more, uri)[1]
 
 
-def s_client(port, *more):
-    """Sends one CoAP request in the session, and returns all that comes back."""
-    command = [OPENSSL, "s_client", "-connect", f"127.0.0.1:{port}", "-quiet", "-verify_return_error",
-               "-CAfile", TMP / "root.pem", "-verify_hostname", "localhost", *more]
+def s_client(port, *more, wait=5):
+    """Sends a CoAP request in the session until the answer comes, and returns all that comes back."""
+    # Without -nbio it can wait for a datagram for ever, and does not read our request.
+    command = [OPENSSL, "s_client", "-connect", f"127.0.0.1:{port}", "-brief", "-nbio", "-nocommands",
+               "-verify_return_error", "-CAfile", TMP / "root.pem", "-verify_hostname", "localhost", *more]
     p = subprocess.Popen([*map(str, command)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0)
-    time.sleep(0.7)
-    with contextlib.suppress(BrokenPipeError):
-        p.stdin.write(GET)
-        p.stdin.flush()
-    data, end = b"", time.time() + 5
-    while time.time() < end and b"\x77" not in data:
+    data, end, again = b"", time.time() + wait, 0
+    while time.time() < end and not answered(data):
+        if b"ESTABLISHED" in data and time.time() > again:
+            again = time.time() + 2
+            with contextlib.suppress(BrokenPipeError):
+                p.stdin.write(GET)
         if select.select([p.stdout], [], [], 0.2)[0]:
             more = os.read(p.stdout.fileno(), 4096)
             if not more:
@@ -112,8 +118,8 @@ def s_client(port, *more):
 
 
 def answered(data):
-    # NON 2.05 with our token
-    return b"\x51\x45" in data and b"\x77" in data
+    # ACK 2.05 with our message ID and token
+    return bytes.fromhex("6145123477") in data
 
 
 for ca in "root", "other":
@@ -137,6 +143,9 @@ with running(*OURS, "serve", address, *own("server"), ROOT) as server:
     check("the server knows the name of the device", "\"lamp-7\" with DTLS 12" in server.text(), server.text())
     text = libcoap(port, *mine)
     check("libcoap reads with its certificate", text.strip().isdigit(), text)
+    # A new libcoap offers DTLS 1.3 too, and our DTLS 1.3 has only certificates.
+    text = libcoap(port, "-u", "lamp-7", "-k", "public test key!")
+    check("libcoap reads with its shared key from the same server", text.strip().isdigit(), text)
     text = s_client(port, "-dtls1_3", "-cert", cert, "-key", key)
     check("OpenSSL reads with DTLS 1.3", answered(text), text)
     check("the server knows the name with DTLS 1.3", "\"lamp-7\" with DTLS 13" in server.text(), server.text())
@@ -161,6 +170,9 @@ with running(*OURS, "serve", f"127.0.0.1:{port}", *own("server384")):
     for version in "-dtls1_2", "-dtls1_3":
         text = s_client(port, version)
         check(f"OpenSSL accepts a server with P-384 ({version})", answered(text), text)
+        # Then the hello with the cookie comes in two datagrams.
+        text = s_client(port, version, "-mtu", 256)
+        check(f"OpenSSL connects in a network with small packets ({version})", answered(text), text)
 
 port = free_port()
 libcoap_server = tool("coap-server"), "-A", "127.0.0.1", "-p", port
@@ -170,6 +182,26 @@ for name, good in ("server", True), ("false-server", False):
         code, text = run(*OURS, "get", f"127.0.0.1:{port + 1}", "", "localhost", ROOT, *own("lamp-7"))
         what = "our client reads from libcoap" if good else "our client refuses a false libcoap server"
         check(what, (code == 0 and b"libcoap" in text) == good, text)
+
+port, relay = free_port(), free_port()
+loop, stats = asyncio.new_event_loop(), collections.Counter()
+loop.run_until_complete(loop.create_datagram_endpoint(
+    lambda: Relay(port, random.Random(), stats), local_addr=("127.0.0.1", relay)))
+threading.Thread(target=loop.run_forever, daemon=True).start()
+with running(*OURS, "serve", f"127.0.0.1:{port}", *own("server"), ROOT), ThreadPoolExecutor(40) as pool:
+    cert, key = own("lamp-7")
+    clients = {
+        "OpenSSL 1.2": lambda _: answered(s_client(relay, "-dtls1_2", "-mtu", 256, "-cert", cert, "-key", key, wait=40)),
+        "OpenSSL 1.3": lambda _: answered(s_client(relay, "-dtls1_3", "-cert", cert, "-key", key, wait=40)),
+        "libcoap": lambda _: libcoap(relay, "-c", cert, "-j", key, "-C", ROOT, wait=40).strip().isdigit(),
+        "libcoap with a key": lambda _: libcoap(relay, "-u", "lamp-7", "-k", "public test key!", wait=40).strip().isdigit(),
+    }
+    tries = {name: pool.map(client, range(10)) for name, client in clients.items()}
+    good = {name: sum(results) for name, results in tries.items()}
+    # libcoap itself stops after 4 repeats, so some of its clients fail: 36 to 40 of 40 connected in 24 runs, and 20 before
+    # we repaired the handshake.
+    check("the clients connect over a network that loses 15% of the packets", sum(good.values()) >= 28, good)
+    print(good, dict(stats))
 
 for version in "-dtls1_2", "-dtls1_3":
     for name, good in ("server", True), ("false-server", False):

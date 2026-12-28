@@ -178,7 +178,8 @@ impl Server {
 
     pub fn new_with_engine(mut engine: Engine, now: Instant, auto_mode: bool) -> Server {
         // Preserve the seeded sequence while deferring provider draws until needed.
-        let cookie_secret = engine.seeded_random_arr();
+        let seeded = engine.seeded_random_arr();
+        let cookie_secret = engine.config().cookie_secret().or(seeded);
         let extension_data = engine.pop_buffer();
         let defragment_buffer = engine.pop_buffer();
 
@@ -238,6 +239,10 @@ impl Server {
 
     pub(crate) fn state_name(&self) -> &'static str {
         self.state.name()
+    }
+
+    pub fn expect_second_hello(&mut self) {
+        self.engine.expect_second_hello();
     }
 
     pub fn newest_record(&self) -> u64 {
@@ -501,9 +506,16 @@ impl State {
             .into());
         }
 
-        let supported_versions_ok = client_hello
-            .supported_versions()
-            .is_some_and(|sv| sv.versions.contains(&ProtocolVersion::DTLS1_3));
+        let offers = |version| {
+            client_hello
+                .supported_versions()
+                .is_some_and(|sv| sv.versions.contains(&version))
+        };
+        let supported_versions_ok = offers(ProtocolVersion::DTLS1_3);
+        // Only DTLS 1.2 has shared keys here. Nobody gets a ticket, so an offered key is one of them.
+        let has_key = server.engine.config().psk().is_some()
+            && offers(ProtocolVersion::DTLS1_2)
+            && client_hello.has_pre_shared_key();
         let key_shares = client_hello
             .key_share()
             .map(|ks| ks.entries.as_slice())
@@ -516,16 +528,14 @@ impl State {
             server.engine.use_connection_ids(id);
         }
         let client_srtp_profiles = client_hello.srtp_profiles();
-        let mut client_cookie_data: Option<ArrayVec<u8, 32>> = None;
+        let mut client_cookie_data = None;
         for ext in &client_hello.extensions {
             if ext.extension_type == ExtensionType::Cookie {
                 // This parser only checks a u16 length and returns a borrowed slice.
                 let (_, cookie) =
                     parse_cookie_extension(ext.extension_data(&server.defragment_buffer))
                         .map_err(InternalError::from)?;
-                client_cookie_data = Some(ArrayVec::try_from(cookie).map_err(|_| {
-                    Error::SecurityError(crate::SecurityError::InvalidCookieInClientHello)
-                })?);
+                client_cookie_data = Some(cookie.to_vec());
             }
         }
 
@@ -535,10 +545,10 @@ impl State {
             return Err(Error::SecurityError(error).into());
         }
 
+        if (!supported_versions_ok || has_key) && server.auto_mode && !server.hello_retry {
+            return Err((Error::Dtls12Fallback).into());
+        }
         if !supported_versions_ok {
-            if server.auto_mode && !server.hello_retry {
-                return Err((Error::Dtls12Fallback).into());
-            }
             return Err(Error::SecurityError(
                 crate::SecurityError::ClientHelloMissingDtls13SupportedVersions,
             )
@@ -563,16 +573,26 @@ impl State {
         let matching_entry = group.and_then(|g| key_shares.iter().find(|entry| entry.group == g));
         let retry_group = group.filter(|_| matching_entry.is_none());
 
-        let offered_cookie = client_cookie_data.as_deref();
-        let retry_cookie = validate_or_request_cookie(server, &client_random, offered_cookie)?;
+        let needs_cookie =
+            client_cookie_data.is_none() && server.engine.config().use_server_cookie();
+        if let Some(cookie) = client_cookie_data {
+            let start = transcript_len_before;
+            recall_retry(
+                server,
+                selected_cipher_suite,
+                &client_random,
+                &cookie,
+                start,
+            )?;
+        }
 
-        if retry_cookie.is_some() && server.hello_retry {
+        if needs_cookie && server.hello_retry {
             // Discard a stale pre-HRR ClientHello and let the flight timer retransmit the HRR.
             debug!("Discarding stale ClientHello retransmission after HRR");
             server.engine.transcript.resize(transcript_len_before, 0);
             return Ok(Self::AwaitClientHello);
         }
-        if retry_cookie.is_some() || retry_group.is_some() {
+        if needs_cookie || retry_group.is_some() {
             if server.hello_retry {
                 return Err(Error::SecurityError(
                     crate::SecurityError::CannotSendSecondHelloRetryRequest,
@@ -582,7 +602,7 @@ impl State {
             send_hello_retry_request(
                 server,
                 selected_cipher_suite,
-                retry_cookie.as_ref(),
+                needs_cookie.then_some(&client_random),
                 retry_group,
             )?;
             return Ok(Self::AwaitClientHello);
@@ -1223,28 +1243,49 @@ fn select_key_exchange_group(
     groups().find(|group| group.is_supported() && client_groups.contains(group))
 }
 
-/// Validate any supplied cookie, or return the cookie to send in a required retry.
-fn validate_or_request_cookie(
+/// Validate the cookie, and take from it what the server knew after its HelloRetryRequest. So a server
+/// can forget the client until then (RFC 9147 section 5.1). The second ClientHello is in the
+/// transcript from `start` on.
+fn recall_retry(
     server: &mut Server,
+    cipher_suite: Dtls13CipherSuite,
     random: &Random,
-    offered: Option<&[u8]>,
-) -> Result<Option<[u8; 32]>, Error> {
-    if offered.is_none() && !server.engine.config().use_server_cookie() {
-        return Ok(None);
-    }
+    cookie: &[u8],
+    start: usize,
+) -> Result<(), Error> {
     let secret = server_cookie_secret(&mut server.cookie_secret, &mut server.engine)?;
+    let secrets = [Some(secret), server.engine.config().old_cookie_secret()];
     let hmac = server.engine.config().crypto_provider().hmac_provider;
-    let expected = compute_cookie(&secret, random, hmac);
-    let Some(cookie) = offered else {
-        return Ok(Some(expected));
+    let is_good = |content: &[u8], tag: &[u8; 32]| {
+        let mut tags = secrets.iter().flatten();
+        tags.any(|secret| cookie_tag(secret, random, content, hmac).ct_eq(tag).into())
     };
-    if !bool::from(cookie.ct_eq(&expected)) {
+    let suite = cipher_suite.as_u16().to_be_bytes();
+    let content = cookie.split_last_chunk().filter(|(c, tag)| is_good(c, tag));
+    // The client must get the suite of the HelloRetryRequest (RFC 8446 section 4.1.4).
+    let content = content.and_then(|(content, _)| content.strip_prefix(&suite));
+    let Some((group, hash)) = content.and_then(<[u8]>::split_first_chunk) else {
+        server.engine.refuse(47)?; // illegal_parameter
         return Err(Error::SecurityError(
             crate::SecurityError::InvalidCookieInClientHello,
         ));
-    }
+    };
     debug!("Cookie validated successfully");
-    Ok(None)
+    let group = Some(u16::from_be_bytes(*group)).filter(|group| *group != 0);
+    let retry = hello_retry_request(cipher_suite, group.map(NamedGroup::from_u16), Some(cookie));
+
+    // RFC 8446 section 4.4.1
+    let mut transcript = server.engine.pop_buffer();
+    transcript.extend_from_slice(&[0xfe, 0, 0, hash.len() as u8]);
+    transcript.extend_from_slice(hash);
+    transcript.push(MessageType::ServerHello.as_u8());
+    transcript.extend_from_slice(&(retry.len() as u32).to_be_bytes()[1..]);
+    transcript.extend_from_slice(&retry);
+    transcript.extend_from_slice(&server.engine.transcript[start..]);
+    let old = std::mem::replace(&mut server.engine.transcript, transcript);
+    server.engine.push_buffer(old);
+    server.hello_retry = true;
+    Ok(())
 }
 
 /// The server's cookie secret: drawn from the engine's random source the first time, then kept.
@@ -1260,25 +1301,26 @@ fn server_cookie_secret(
     Ok(secret)
 }
 
-/// Compute a cookie for DoS protection using HMAC-SHA256.
-///
-/// The cookie is HMAC-SHA256(cookie_secret, client_random.bytes), truncated to 32 bytes.
-fn compute_cookie(
-    cookie_secret: &[u8; 32],
+/// HMAC-SHA256(cookie_secret, client_random.bytes || content of the cookie)
+fn cookie_tag(
+    secret: &[u8; 32],
     client_random: &Random,
+    content: &[u8],
     hmac_provider: &'static dyn crate::crypto::HmacProvider,
 ) -> [u8; 32] {
     // unwrap: HMAC-SHA256 should not fail with valid key/data
     hmac_provider
-        .hmac_sha256(cookie_secret, &client_random.bytes)
+        .hmac_sha256(secret, &[&client_random.bytes, content].concat())
         .unwrap()
 }
 
-/// Send a HelloRetryRequest (encoded as a ServerHello with magic random).
+/// Send a HelloRetryRequest. With the random value of the client, it asks for a cookie.
+///
+/// The cookie: cipher suite, the group that we ask for or 0, hash of the first ClientHello, tag.
 fn send_hello_retry_request(
     server: &mut Server,
     cipher_suite: Dtls13CipherSuite,
-    cookie: Option<&[u8; 32]>,
+    client_random: Option<&Random>,
     selected_group: Option<NamedGroup>,
 ) -> Result<(), Error> {
     server.engine.set_cipher_suite(cipher_suite);
@@ -1288,11 +1330,43 @@ fn send_hello_retry_request(
         .engine
         .replace_transcript_with_message_hash(transcript_len);
 
-    let hrr_random = Random { bytes: HRR_RANDOM };
-    let client_session_id = SessionId::empty();
+    let cookie = match client_random {
+        Some(random) => {
+            let secret = server_cookie_secret(&mut server.cookie_secret, &mut server.engine)?;
+            let hmac = server.engine.config().crypto_provider().hmac_provider;
+            let suite = cipher_suite.as_u16().to_be_bytes();
+            let group = selected_group
+                .map_or(0, |group| group.as_u16())
+                .to_be_bytes();
+            let hash = &server.engine.transcript[4..];
+            let content = [&suite, &group, hash].concat();
+            let tag = cookie_tag(&secret, random, &content, hmac);
+            Some([&content[..], &tag].concat())
+        }
+        None => None,
+    };
+    let retry = hello_retry_request(cipher_suite, selected_group, cookie.as_deref());
 
     server.engine.flight_begin(2);
+    server
+        .engine
+        .create_handshake(MessageType::ServerHello, |body, _engine| {
+            body.extend_from_slice(&retry);
+            Ok(())
+        })?;
 
+    server.engine.advance_peer_handshake_seq();
+    server.engine.reset_for_hello_retry();
+    server.hello_retry = true;
+    Ok(())
+}
+
+/// The body of a HelloRetryRequest (encoded as a ServerHello with magic random).
+fn hello_retry_request(
+    cipher_suite: Dtls13CipherSuite,
+    selected_group: Option<NamedGroup>,
+    cookie: Option<&[u8]>,
+) -> Buf {
     // Build extension data into a local buffer
     let mut ext_buf = Buf::new();
     let mut extensions: ArrayVec<Extension, 5> = ArrayVec::new();
@@ -1338,24 +1412,15 @@ fn send_hello_retry_request(
 
     let server_hello = ServerHello::new(
         ProtocolVersion::DTLS1_2,
-        hrr_random,
-        client_session_id,
+        Random { bytes: HRR_RANDOM },
+        SessionId::empty(),
         cipher_suite,
         CompressionMethod::Null,
         Some(extensions),
     );
-
-    server
-        .engine
-        .create_handshake(MessageType::ServerHello, |body, _engine| {
-            server_hello.serialize(&ext_buf, body);
-            Ok(())
-        })?;
-
-    server.engine.advance_peer_handshake_seq();
-    server.engine.reset_for_hello_retry();
-    server.hello_retry = true;
-    Ok(())
+    let mut body = Buf::new();
+    server_hello.serialize(&ext_buf, &mut body);
+    body
 }
 
 fn handshake_create_server_hello(
@@ -1502,24 +1567,13 @@ mod tests {
     #[test]
     #[cfg(all(feature = "rcgen", any(feature = "aws-lc-rs", feature = "rust-crypto")))]
     fn auto_retains_hello_when_assembly_is_incomplete() {
-        // The coverage check sees both bytes, but defragmentation stops at the
-        // different message type, leaving both fragments queued for later.
+        // The second piece is of a different message.
         let fragments = [
             (MessageType::ClientHello, 0, 1),
             (MessageType::ServerHello, 1, 1),
         ];
         let packet = client_hello_fragments(2, &fragments);
-        assert_auto_retains_unconsumed_hello(packet, false);
-    }
-
-    #[test]
-    #[cfg(all(feature = "rcgen", any(feature = "aws-lc-rs", feature = "rust-crypto")))]
-    fn auto_retains_hello_when_fragment_capacity_is_exceeded() {
-        let fragments: Vec<_> = (0..51)
-            .map(|offset| (MessageType::ClientHello, offset, 1))
-            .collect();
-        let packet = client_hello_fragments(51, &fragments);
-        assert_auto_retains_unconsumed_hello(packet, true);
+        assert_auto_retains_unconsumed_hello(packet);
     }
 
     #[cfg(all(feature = "rcgen", any(feature = "aws-lc-rs", feature = "rust-crypto")))]
@@ -1547,9 +1601,8 @@ mod tests {
     }
 
     #[cfg(all(feature = "rcgen", any(feature = "aws-lc-rs", feature = "rust-crypto")))]
-    fn assert_auto_retains_unconsumed_hello(packet: Vec<u8>, capacity_error: bool) {
+    fn assert_auto_retains_unconsumed_hello(packet: Vec<u8>) {
         use crate::certificate::generate_self_signed_certificate;
-        use crate::error::TransientError;
 
         let now = Instant::now();
         let certificate = generate_self_signed_certificate().expect("certificate");
@@ -1564,22 +1617,11 @@ mod tests {
         while !matches!(server.poll_output(&mut output), Output::Timeout(_)) {}
         assert!(server.engine.transcript.is_empty());
 
-        // Reattempting assembly proves that the candidate was not consumed.
-        let error = server
+        let hello = server
             .engine
-            .next_client_hello_for_auto_sense(&mut server.defragment_buffer)
-            .expect_err("unconsumed fragments still fail assembly");
-        if capacity_error {
-            assert!(matches!(
-                error,
-                InternalError::Transient(TransientError::TooManyRecords)
-            ));
-        } else {
-            assert!(matches!(
-                error,
-                InternalError::Transient(TransientError::ParseIncomplete)
-            ));
-        }
+            .next_client_hello_for_auto_sense(&mut server.defragment_buffer);
+        assert!(matches!(hello, Ok(None)));
+        assert_eq!(server.engine.pending_records().count(), 1);
 
         let (_, _, _, retained, _) = server.into_parts();
         assert_eq!(

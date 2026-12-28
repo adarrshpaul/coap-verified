@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import uuid
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Callable, Dict, Mapping, Optional, Tuple, Union
@@ -14,6 +15,8 @@ from ._values import Handle
 if TYPE_CHECKING:
     from ._app import App
     from .client import Client
+
+log = logging.getLogger("coap_verified")
 
 
 @dataclass(frozen=True)
@@ -144,7 +147,7 @@ class Session:
 class DtlsServer(UdpServer):
     """Made by :meth:`App.serve_dtls`."""
 
-    # In the endpoint, the peer is (number of the session, 0).
+    # In the endpoint, the peer is (number of the session + space + name of the device, 0).
 
     def __init__(
         self, app: App, max_body: int, settings: Dict[str, Any], on_connect: Optional[Callable[[Session], Any]]
@@ -183,10 +186,10 @@ class DtlsServer(UdpServer):
 
     def _send(self, peer: Tuple[str, int], data: bytes) -> None:
         if not self._closed:
-            self._step(self._dtls.call("send", int(peer[0]), data, _now()))
+            self._step(self._dtls.call("send", _number(peer), data, _now()))
 
     def _who(self, peer: Tuple[str, int], token: bytes) -> Tuple[Sender, Optional[str]]:
-        session = self._sessions.get(int(peer[0]))
+        session = self._sessions.get(_number(peer))
         if session is None:
             return Sender("", 0, token), None
         return session.sender._replace(token=token), session.identity
@@ -207,12 +210,16 @@ class DtlsServer(UdpServer):
             self._dtls_timer = asyncio.get_running_loop().call_later(delay, self._dtls_poll)
         for event in step["events"]:
             kind, id, detail = event["kind"], event["session"], event.get("detail")
-            peer = (str(id), 0)
+            known = self._sessions.get(id)
+            peer = (f"{id} {(known and known.identity) or ''}", 0)
             if kind == "connected":
                 session = Session(detail or None, self._sender_of(id), "1.3" if event["version"] == 13 else "1.2")
                 self._sessions[id] = session
                 if self._on_connect:
-                    self._on_connect(session)
+                    try:
+                        self._on_connect(session)
+                    except Exception:
+                        log.exception("on_connect failed")
             elif kind == "moved":
                 old = self._sessions[id]
                 self._sessions[id] = Session(old.identity, self._sender_of(id), old.version)
@@ -228,6 +235,10 @@ class DtlsServer(UdpServer):
 
     def _dtls_poll(self) -> None:
         self._step(self._dtls.call("poll", _now()))
+
+
+def _number(peer: Tuple[str, int]) -> int:
+    return int(peer[0].partition(" ")[0])
 
 
 async def serve(

@@ -50,6 +50,10 @@ def test_a_handler_can_call_notify_and_close():
 
 
 def test_an_invalid_answer_gives_an_error_not_silence():
+    async def cancelled(request):
+        # For example a pool of connections that somebody closes.
+        raise asyncio.CancelledError
+
     bad = {
         "a": lambda r: Response(b"x", options=[(70000, b"")]),
         "b": lambda r: Response(b"x", options=[(-1, b"")]),
@@ -59,6 +63,7 @@ def test_an_invalid_answer_gives_an_error_not_silence():
         "f": lambda r: 1.5,
         "g": lambda r: Response("text"),
         "h": lambda r: Response(b"x", content_format=-1),
+        "i": cancelled,
     }
     app = App()
     for name, handler in bad.items():

@@ -26,6 +26,10 @@ impl Incoming {
         &self.records
     }
 
+    pub fn records_mut(&mut self) -> &mut ArrayVec<Record, 8> {
+        &mut self.records.records
+    }
+
     pub fn first(&self) -> &Record {
         // Invariant: Every Incoming must have at least one Record
         // or the parser of Incoming returns None.
@@ -398,6 +402,10 @@ impl Record {
 
     pub fn handshakes(&self) -> &[Handshake] {
         &self.parsed.handshakes
+    }
+
+    pub fn retain_handshakes(&mut self, mut keep: impl FnMut(&Handshake) -> bool) {
+        self.parsed.handshakes.retain(|handshake| keep(handshake));
     }
 
     pub fn first_handshake(&self) -> Option<&Handshake> {

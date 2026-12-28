@@ -32,6 +32,8 @@ run() {
   done
   # The address of the load balancer can appear on this VM after the gateway starts.
   sysctl -qw net.ipv4.ip_nonlocal_bind=1
+  # Space for the datagrams of all devices that come back at the same moment. It also works with less.
+  sysctl -qw net.core.rmem_max=4194304 || true
   devices
   COAP_ROUTES=$(secret "$ROUTES")
   COAP_CLUSTER_KEY=$(secret "$CLUSTER")

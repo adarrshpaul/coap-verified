@@ -29,7 +29,8 @@ test('CBOR: the examples of RFC 8949 Appendix A', () => {
 });
 
 test('CBOR: bad content and bad values', () => {
-  for (const bad of ['', '18', 'a201020103', '0000', '81'.repeat(100) + '00']) {
+  // The last two: 1 and 1.0 are two keys in CBOR and one in JavaScript, and a simple value without a meaning.
+  for (const bad of ['', '18', 'a201020103', '0000', '81'.repeat(100) + '00', 'a20101f93c0002', 'f863']) {
     assert.throws(() => cbor.decode(hex(bad)), { name: 'ContentError', code: '4.00' }, bad);
   }
   const loop = [];
@@ -41,8 +42,6 @@ test('CBOR: bad content and bad values', () => {
   const odd = cbor.decode(cbor.encode(JSON.parse('{"__proto__": {"admin": true}}')));
   assert.equal(odd.admin, undefined);
   assert.equal({}.admin, undefined);
-  // Two keys in CBOR, one key in JavaScript: 1 and 1.0.
-  assert.throws(() => cbor.decode(hex('a20101f93c0002')), /apart/);
 });
 
 test('SenML in JSON and CBOR', () => {

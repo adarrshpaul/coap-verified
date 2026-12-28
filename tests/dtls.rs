@@ -375,3 +375,201 @@ fn a_false_hello_does_not_stop_a_handshake_of_the_same_address() {
         "{events:?}"
     );
 }
+
+/// Devices on a slow network: many strangers say hello before each datagram arrives.
+#[test]
+fn a_flood_of_first_hellos_does_not_stop_a_new_device() {
+    let mut s = server(Limits::default());
+    let strange = client(0).transmit().unwrap();
+    let mut c = client(0);
+    let mut now = 0;
+    let mut connected = false;
+    while !connected && now < 60_000 {
+        c.poll(now);
+        let sent: Vec<_> = core::iter::from_fn(|| c.transmit()).collect();
+        for port in 1000..3000 {
+            s.receive(port, &strange, now);
+        }
+        while s.transmit().is_some() {}
+        for d in sent {
+            s.receive(1, &d, now);
+        }
+        while let Some((_, d)) = s.transmit() {
+            c.receive(&d, now);
+        }
+        while let Some(e) = c.event() {
+            connected |= e == ClientEvent::Connected;
+        }
+        now += 200;
+    }
+    assert!(connected);
+}
+
+/// The power comes back, and all devices of a plant say hello at the same moment.
+#[test]
+fn more_devices_than_places_all_connect() {
+    let limits = Limits {
+        handshakes: 20,
+        ..Limits::default()
+    };
+    let mut s = server(limits);
+    let mut all: Vec<_> = (0..50).map(|_| client(0)).collect();
+    let mut connected = 0;
+    for now in (0..60_000).step_by(200) {
+        // All datagrams of one moment cross each other.
+        let mut sent = Vec::new();
+        for (port, c) in (0..).zip(&mut all) {
+            c.poll(now);
+            sent.extend(core::iter::from_fn(|| c.transmit()).map(|d| (port, d)));
+        }
+        for (port, d) in sent {
+            s.receive(port, &d, now);
+        }
+        s.poll(now);
+        while let Some((port, d)) = s.transmit() {
+            all[port as usize].receive(&d, now);
+        }
+        for c in &mut all {
+            while let Some(e) = c.event() {
+                connected += usize::from(e == ClientEvent::Connected);
+            }
+        }
+    }
+    assert_eq!((connected, s.len()), (50, 50));
+}
+
+/// Else somebody could record the cookies of many addresses and use all of them later.
+#[test]
+fn a_recorded_cookie_soon_has_no_use() {
+    for (wait, good) in [(0, true), (59_000, true), (119_000, false)] {
+        let (mut s, mut c, start) = (server(Limits::default()), client(0), 50_000);
+        s.receive(1, &c.transmit().unwrap(), start);
+        c.receive(&s.transmit().unwrap().1, 0);
+        s.receive(1, &c.transmit().unwrap(), start + wait);
+        let answer = s.transmit().unwrap().1;
+        assert_eq!(answer[13] != 3, good, "after {wait} ms");
+    }
+}
+
+/// One computer returns the cookie from many ports, and never ends a handshake.
+#[test]
+fn one_client_cannot_take_all_places_for_handshakes() {
+    let mut s = server(Limits {
+        handshakes: 20,
+        ..Limits::default()
+    });
+    s.set_owner(|address| address / 1000);
+    let mut c = client(0);
+    let mut connected = false;
+    for step in 0..4 {
+        let now = 450 * step;
+        for port in 0..30 {
+            let mut stranger = client(0);
+            for _ in 0..2 {
+                while let Some(d) = stranger.transmit() {
+                    s.receive(1000 + 30 * step as u32 + port, &d, now);
+                }
+                while let Some((_, d)) = s.transmit() {
+                    stranger.receive(&d, 0);
+                    // Only the question for a cookie gets an answer.
+                    if d[13] != 3 {
+                        while stranger.transmit().is_some() {}
+                    }
+                }
+            }
+        }
+        while let Some(d) = c.transmit() {
+            s.receive(1, &d, now);
+        }
+        while let Some((_, d)) = s.transmit() {
+            c.receive(&d, now);
+        }
+        connected |= std::iter::from_fn(|| c.event()).any(|e| e == ClientEvent::Connected);
+    }
+    assert!(connected);
+}
+
+/// A hello in two pieces, as a device sends it on a network with small packets.
+fn pieces(d: &[u8]) -> [Vec<u8>; 2] {
+    let half = (d.len() - 25) / 2 + 20;
+    [(0, half), (half, d.len() - 25)].map(|(from, to)| {
+        let mut piece = d[..25].to_vec();
+        // The client uses the next numbers itself.
+        piece[10] = 40 + u8::from(from > 0);
+        piece[12] = (12 + to - from) as u8;
+        piece[21] = from as u8;
+        piece[24] = (to - from) as u8;
+        piece.extend(&d[25 + from..25 + to]);
+        piece
+    })
+}
+
+#[test]
+fn a_second_hello_in_pieces_connects() {
+    // At 60 seconds a new period starts, and the cookie from the one before is good too.
+    for now in [0, 59_990] {
+        let (mut s, mut c) = (server(Limits::default()), client(now));
+        let mut connected = false;
+        for step in 0..12 {
+            let now = now + 20 * step;
+            while let Some(d) = c.transmit() {
+                let second = d[13] == 1 && d[18] == 1;
+                let parts = if second { pieces(&d).to_vec() } else { vec![d] };
+                parts.iter().for_each(|d| s.receive(1, d, now));
+            }
+            while let Some((_, d)) = s.transmit() {
+                c.receive(&d, now);
+            }
+            connected |= std::iter::from_fn(|| c.event()).any(|e| e == ClientEvent::Connected);
+        }
+        assert!(connected, "{now}");
+    }
+}
+
+#[test]
+fn a_late_copy_of_the_hello_does_not_take_the_messages_of_a_new_session() {
+    let (mut s, mut c) = (server(Limits::default()), client(0));
+    let mut hellos = Vec::new();
+    while s.is_empty() {
+        while let Some(d) = c.transmit() {
+            s.receive(1, &d, 0);
+            hellos.extend((d[13] == 1).then_some(d));
+        }
+        while let Some((_, d)) = s.transmit().filter(|_| s.is_empty()) {
+            c.receive(&d, 0);
+        }
+    }
+    // The last messages of the server get lost, and then copies of the hellos arrive.
+    while s.transmit().is_some() {}
+    hellos.iter().for_each(|d| s.receive(1, d, 10));
+    assert_eq!(s.transmit(), None);
+    let Some(ServerEvent::Connected(id, _)) = s.event() else {
+        panic!("not connected");
+    };
+    let later = c.next_deadline().unwrap();
+    c.poll(later);
+    run(&mut s, &mut c, 1, later);
+    assert_eq!(c.event(), Some(ClientEvent::Connected));
+    assert!(works(&mut s, &mut c, id, 1, later));
+    // A device that restarts with the same random numbers can connect again.
+    s.receive(1, &hellos[0], later + 5000);
+    assert!(s.transmit().is_some());
+}
+
+/// Without the alert, it repeats its hello for a minute (RFC 5246 section 7.4.1.3).
+#[test]
+fn a_device_without_a_common_cipher_gets_an_alert() {
+    let (mut s, mut c) = (server(Limits::default()), client(0));
+    s.receive(1, &c.transmit().unwrap(), 0);
+    c.receive(&s.transmit().unwrap().1, 0);
+    let mut hello = c.transmit().unwrap();
+    // After the version, the random numbers, no session ID and the cookie.
+    let ciphers = 25 + 35 + 1 + 32;
+    let len = usize::from(hello[ciphers + 1]);
+    hello[ciphers + 2..][..len].fill(0xee);
+    s.receive(1, &hello, 0);
+    let (_, alert) = s.transmit().unwrap();
+    assert_eq!((alert[0], &alert[13..]), (21, &[2, 40][..]));
+    c.receive(&alert, 0);
+    assert_eq!(c.event(), Some(ClientEvent::Closed));
+}

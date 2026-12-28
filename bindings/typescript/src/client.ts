@@ -2,7 +2,7 @@ import { createSocket } from 'node:dgram';
 import { lookup } from 'node:dns/promises';
 import { isIP } from 'node:net';
 import { CoapResponse } from './app.js';
-import { now } from './engine.js';
+import { delay, now } from './engine.js';
 import { parseCode, uint, type Method, type Option } from './message.js';
 import { toCoap, type PlainMessage } from './sealed.js';
 import type { Algorithm } from './secure.js';
@@ -484,7 +484,7 @@ export class CoapClient {
     }
     clearTimeout(this.#timer);
     if (step.at === null || step.at === undefined) return;
-    this.#timer = setTimeout(() => this.#step(this.#client.call('poll', now())), Math.max(step.at - now(), 1));
+    this.#timer = setTimeout(() => this.#step(this.#client.call('poll', now())), delay(step.at));
   }
 }
 

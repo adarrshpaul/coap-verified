@@ -33,6 +33,17 @@ fn audit(e: &Endpoint<u8>) {
         assert_eq!(x.size, real, "size of an exchange");
     }
     assert_eq!(e.busy, busy, "requests in progress");
+    let (mut busy_of, mut observers_of) = (Used::new(), Used::new());
+    for x in e.exchanges.values() {
+        if matches!(x.state, State::Processing { .. }) {
+            busy_of.take(e.owner(&x.peer), x.size);
+        }
+    }
+    for o in e.observers.values() {
+        observers_of.take(e.owner(&o.peer), o.size);
+    }
+    assert_eq!(e.busy_of, busy_of, "requests in progress of an owner");
+    assert_eq!(e.observers_of, observers_of, "observations of an owner");
     let all = || e.exchanges.values();
     let sum = |list: &mut dyn Iterator<Item = &Exchange<u8>>| {
         list.fold((0, 0), |(n, bytes), x| (n + 1, bytes + x.size))
@@ -52,7 +63,7 @@ fn audit(e: &Endpoint<u8>) {
     );
     let mut finished = 0;
     for (peer, (places, bytes)) in &e.finished_of {
-        let real = sum(&mut all().filter(done).filter(|x| x.peer == *peer));
+        let real = sum(&mut all().filter(done).filter(|x| e.owner(&x.peer) == *peer));
         assert_eq!((places.len(), *bytes), real, "finished requests of a peer");
         assert!(places.iter().all(|p| e.finished.contains_key(p)));
         finished += places.len();
@@ -96,6 +107,8 @@ fn audit(e: &Endpoint<u8>) {
         }
     }
     assert!(e.exchanges.len() <= c.max_exchanges && e.verified.len() <= c.max_exchanges);
+    let proofs = e.verified.iter().map(|(peer, until)| (*until, *peer));
+    assert_eq!(e.oldest_proof, proofs.collect());
     assert_eq!(e.outgoing.len(), e.outgoing_by_mid.len());
     let timers = e.exchanges.len()
         + e.exchanges.values().filter(|x| x.ack_at.is_some()).count()
@@ -127,6 +140,9 @@ fn every_counter_is_correct_after_every_step() {
             ..Config::default()
         };
         let mut e = Endpoint::<u8>::new(config, seed.into());
+        if seed % 3 == 0 {
+            e.set_owner(|peer| peer / 2);
+        }
         let (mut now, mut open) = (0, vec![]);
         for _ in 0..steps {
             let peer = below(6) as u8;
@@ -239,6 +255,7 @@ fn transfer_limits_are_exact() {
     let new = || Transfers::<u8, Vec<u8>> {
         map: BTreeMap::new(),
         bytes: 0,
+        owner: Clone::clone,
     };
     let mut all = new();
     assert!(all.insert(key(1, Code::PUT), t(100), &config, false, 0));
@@ -272,7 +289,7 @@ fn a_proof_of_address_has_a_limited_life() {
         let Incoming::Request(r) = classify(&m.to_vec().unwrap(), &policy) else {
             panic!()
         };
-        e.verified.clear();
+        e.distrust(&peer);
         e.is_verified(&peer, &r, now)
     };
     assert!(ask(1, start) && ask(1, start + 2 * PERIOD - 1));
@@ -288,18 +305,15 @@ fn a_proof_of_address_has_a_limited_life() {
         panic!()
     };
     e.trust(1, 0);
-    e.trust(2, 1);
-    e.trust(3, 2);
-    // The table is full, and a peer that is in it can stay.
-    assert!(e.verified.len() == 2 && !e.is_verified(&3, &plain, 2));
     assert!(e.is_verified(&1, &plain, 299_999) && !e.is_verified(&1, &plain, 300_000));
-    e.trust(2, 3);
-    assert!(e.is_verified(&2, &plain, 300_002));
-    e.trust(3, 300_000);
-    assert!(
-        e.is_verified(&3, &plain, 300_001),
-        "an old entry makes place"
-    );
+    e.trust(2, 1);
+    e.trust(1, 2);
+    e.trust(3, 3);
+    let known = |e: &mut Endpoint<u8>, now| [1, 2, 3].map(|p| e.is_verified(&p, &plain, now));
+    assert_eq!(known(&mut e, 3), [true, false, true], "the oldest one goes");
+    assert_eq!(known(&mut e, 300_002), [false, false, true]);
+    e.trust(2, 300_003);
+    assert_eq!(e.verified.len(), 1, "old ones need no memory");
 }
 
 /// RFC 7252 section 4.8: the first repeat after 2 to 3 seconds, and then two times as long.
@@ -308,7 +322,7 @@ fn retransmission_times() {
     let mut first = BTreeSet::new();
     for secret in 0..200 {
         let mut e = Endpoint::<u8>::new(Config::default(), secret);
-        e.send_reliably(1, 1, e.next_mid, vec![1], 0);
+        e.send_reliably(1, 1, 7, vec![1], 0);
         let mut at = e.next_deadline().unwrap();
         assert!((2000..=3000).contains(&at), "{at}");
         let start = at;
@@ -333,7 +347,17 @@ fn done(e: &mut Endpoint<u8>, peer: u8, mid: u16, size: usize, unverified: bool)
     let state = State::Done {
         reply: Some(vec![0; size]),
     };
-    e.remember(peer, mid, true, None, None, state, size, unverified, 0)
+    e.remember(
+        peer,
+        (mid, ANY),
+        true,
+        None,
+        None,
+        state,
+        size,
+        unverified,
+        0,
+    )
 }
 
 #[test]
@@ -348,7 +372,7 @@ fn the_table_of_requests_is_used_to_the_last_byte() {
             1,
         )
     };
-    let mids = |e: &Endpoint<u8>| e.by_mid.keys().map(|k| k.1).collect::<Vec<_>>();
+    let mids = |e: &Endpoint<u8>| e.by_mid.keys().map(|k| k.1 .0).collect::<Vec<_>>();
     // One entry can have all bytes, but not one more.
     assert!(done(&mut new(), 1, 1, 100, false).is_some());
     assert!(done(&mut new(), 1, 1, 101, false).is_none());
@@ -451,7 +475,7 @@ fn answers_move_to_a_different_server() {
     old.trust(3, 0);
     old.receive(3, &ask(5), 0);
     let list = old.answered(&1, 10);
-    let expected = [(1, Some(reply.clone())), (2, None)];
+    let expected = [(2, None), (1, Some(reply.clone()))];
     let expected = expected.map(|(message_id, reply)| Answered { message_id, reply });
     assert_eq!(list, expected, "not the requests of others");
     assert_eq!(old.answered(&1, EXCHANGE_LIFETIME_MS), []);
