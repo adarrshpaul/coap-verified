@@ -1,11 +1,12 @@
 //! Calls the function that is responsible for a request.
 
-use std::collections::BTreeMap;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use coap_verified::server::{Request, Response};
-use coap_verified::{BlockValue, Code, Message, OptionNumber};
+use coap_verified::{BlockValue, Code, Message, OptionNumber, Type};
 use reqwest::{redirect, Client};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
@@ -24,18 +25,32 @@ pub struct Answer {
     _memory: Option<OwnedSemaphorePermit>,
 }
 
-/// The device or its network, and the options of its GET. The function sees nothing else, so the same key
-/// means the same answer.
-type Key = (String, Vec<(u16, Vec<u8>)>);
+/// Who asks.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Asker {
+    /// The device, or the network of a device without a name.
+    pub source: String,
+    /// The device, or the address and port of one without a name. Two of them can be behind one address,
+    /// and each one must get all blocks from the same answer.
+    pub client: String,
+}
 
-fn key(request: &Request, source: &str) -> Option<Key> {
-    (request.method == Code::GET && request.payload.is_empty()).then(|| {
-        let mut options = request.to_message().options;
-        // A device can leave these out in its next request, and the content stays the same.
-        let not = [OptionNumber::OBSERVE, OptionNumber::ETAG];
-        options.retain(|(n, _)| !not.contains(n) && !OptionNumber::is_no_cache_key(*n));
-        (source.to_string(), options)
-    })
+/// Who asks, and a hash of the options of the GET. The function sees nothing else, so the same key means the
+/// same answer. The options themselves can have 64 KB.
+type Key = (Asker, [u8; 32]);
+
+fn key(request: &Request, asker: &Asker) -> Option<Key> {
+    if request.method != Code::GET || !request.payload.is_empty() {
+        return None;
+    }
+    let mut message = Message::new(Type::Confirmable, Code::GET, 0);
+    message.options = request.to_message().options;
+    // A device can leave these out in its next request, and the content stays the same.
+    let not = [OptionNumber::OBSERVE, OptionNumber::ETAG];
+    let is_content = |n| !not.contains(&n) && !OptionNumber::is_no_cache_key(n);
+    message.options.retain(|(n, _)| is_content(*n));
+    let hash = openssl::sha::sha256(&message.to_vec().ok()?);
+    Some((asker.clone(), hash))
 }
 
 /// Large answers to GET, for the next blocks. A function always returns the whole answer, so without this
@@ -44,7 +59,8 @@ fn key(request: &Request, source: &str) -> Option<Key> {
 struct Downloads(BTreeMap<Key, (Arc<Answer>, Instant)>);
 
 impl Downloads {
-    /// For each device, so one stolen key cannot use all the memory.
+    /// For each client, so one stolen key cannot use all the memory. The clients of one network share a
+    /// quarter of the memory and of the list.
     const EACH: usize = 4;
     /// Without encryption, each false address is a new device. With a full list, the function runs again
     /// for each block.
@@ -70,30 +86,53 @@ impl Downloads {
     }
 
     fn keep(&mut self, key: Key, answer: Answer, now: Instant) -> Arc<Answer> {
-        let is_full = self.0.len() >= Self::ALL;
-        let idle = if is_full {
-            Self::IDLE_IF_FULL
-        } else {
-            Self::IDLE
-        };
-        self.end_idle(idle, now);
-        self.0.remove(&key);
-        let own = self.0.range((key.0.clone(), Vec::new())..);
-        let own = own.take_while(|(other, _)| other.0 == key.0);
-        let own: Vec<_> = own.map(|(k, (_, used))| (*used, k.clone())).collect();
-        if own.len() >= Self::EACH {
-            if let Some((_, oldest)) = own.into_iter().min() {
-                self.0.remove(&oldest);
-            }
+        if self.0.len() >= Self::ALL {
+            self.end_idle(Self::IDLE_IF_FULL, now);
         }
+        self.0.remove(&key);
         // Many devices can download the same file. It is in memory one time.
         let mut all = self.0.values().map(|(other, _)| other);
         let same = all.find(|other| other.response == answer.response);
         let answer = same.cloned().unwrap_or_else(|| Arc::new(answer));
+        self.make_room(&key.0, &answer);
         if self.0.len() < Self::ALL {
             self.0.insert(key, (answer.clone(), now));
         }
         answer
+    }
+
+    /// Ends the oldest downloads of this client, and of others in its network, if a new one is too much.
+    fn make_room(&mut self, new: &Asker, answer: &Arc<Answer>) {
+        let own = self.0.iter();
+        let mut own: Vec<_> = own.filter(|((a, _), _)| a.source == new.source).collect();
+        own.sort_by_key(|(_, (_, used))| Reverse(*used));
+        // Many clients can have the same file, and it counts one time.
+        let mut files = HashSet::from([Arc::as_ptr(answer)]);
+        let mut bytes = answer.response.payload.len();
+        let (mut of_client, mut of_network) = (1, 1);
+        let mut too_much = Vec::new();
+        for (key, (answer, _)) in own {
+            let file = Arc::as_ptr(answer);
+            let is_new = !files.contains(&file);
+            let size = answer.response.payload.len() * usize::from(is_new);
+            let is_client = key.0.client == new.client;
+            let has_place = if is_client {
+                of_client < Self::EACH
+            } else {
+                of_network < Self::ALL / 4 && bytes + size <= LARGE_ANSWERS / 4
+            };
+            if has_place {
+                files.insert(file);
+                bytes += size;
+                of_client += usize::from(is_client);
+                of_network += 1;
+            } else {
+                too_much.push(key.clone());
+            }
+        }
+        for key in too_much {
+            self.0.remove(&key);
+        }
     }
 }
 
@@ -176,11 +215,15 @@ impl Targets {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The answer for a later block, if the gateway still has it. `source` is the device, or the network of
-    /// a device without a name.
-    pub fn next_block(&self, request: &Request, source: &str) -> Option<Arc<Answer>> {
+    /// Ends the downloads that nobody continues. Call this each second.
+    pub fn tick(&self, now: Instant) {
+        self.downloads().end_idle(Downloads::IDLE, now);
+    }
+
+    /// The answer for a later block, if the gateway still has it.
+    pub fn next_block(&self, request: &Request, asker: &Asker) -> Option<Arc<Answer>> {
         let block = BlockValue::decode(request.option(OptionNumber::BLOCK2)?).ok()?;
-        let key = key(request, source).filter(|_| block.num() > 0)?;
+        let key = key(request, asker).filter(|_| block.num() > 0)?;
         self.downloads().next(&key, block, Instant::now())
     }
 
@@ -188,12 +231,12 @@ impl Targets {
         &self,
         request: &Request,
         identity: Option<&str>,
-        source: &str,
+        asker: &Asker,
     ) -> Arc<Answer> {
         let answer = self.run(request, identity).await;
         let is_large = answer.response.payload.len() > SMALL_ANSWER;
         let is_file = is_large && answer.response.code == Code::CONTENT;
-        match key(request, source).filter(|_| is_file) {
+        match key(request, asker).filter(|_| is_file) {
             Some(key) => self.downloads().keep(key, answer, Instant::now()),
             None => Arc::new(answer),
         }
@@ -342,6 +385,10 @@ mod tests {
         } else {
             m.option(OptionNumber::ETAG, b"old")
         };
+        accept(&m)
+    }
+
+    fn accept(m: &Message) -> Request {
         let accepted = coap_verified::server::accept(&m.to_vec().unwrap(), &Default::default());
         let coap_verified::server::Incoming::Request(request) = accepted else {
             panic!("a correct request");
@@ -351,7 +398,8 @@ mod tests {
 
     async fn ask(targets: &Targets) -> (Response, Duration) {
         let start = Instant::now();
-        let answer = targets.call(&request(Code::GET, None), None, "").await;
+        let request = request(Code::GET, None);
+        let answer = targets.call(&request, None, &asker("a", "a")).await;
         (answer.response.clone(), start.elapsed())
     }
 
@@ -413,11 +461,19 @@ mod tests {
         }
     }
 
+    fn asker(source: &str, client: &str) -> Asker {
+        let (source, client) = (source.into(), client.into());
+        Asker { source, client }
+    }
+
+    fn block(num: u32) -> BlockValue {
+        BlockValue::new(num, false, 6).unwrap()
+    }
+
     #[test]
     fn a_download_stays_until_its_last_block() {
         let file = |n: u8| Answer::from(Response::content(42, &[n; 3000]));
-        let key = |name: &str, path: u8| (name.to_string(), vec![(11, vec![path])]);
-        let block = |num| BlockValue::new(num, false, 6).unwrap();
+        let key = |name: &str, path: u8| (asker(name, name), [path; 32]);
         let start = Instant::now();
         let at = |s| start + Duration::from_secs(s);
         let mut d = Downloads::default();
@@ -457,6 +513,123 @@ mod tests {
         assert_eq!(d.0.len(), 1);
     }
 
+    /// Two devices without encryption can have the same address, or addresses of the same network.
+    #[test]
+    fn clients_of_one_network_never_get_blocks_of_each_other() {
+        let file = |n: u8, size| Answer::from(Response::content(42, &vec![n; size]));
+        let key = |source: &str, port: usize| (asker(source, &format!("{source}:{port}")), [1; 32]);
+        let now = Instant::now();
+        let mut d = Downloads::default();
+        d.keep(key("net", 1), file(1, 3000), now);
+        d.keep(key("net", 2), file(2, 3000), now);
+        let mut first = |port| {
+            d.next(&key("net", port), block(1), now)
+                .unwrap()
+                .response
+                .payload[0]
+        };
+        assert_eq!(
+            (first(1), first(2)),
+            (1, 2),
+            "the file changed between them"
+        );
+
+        // Many devices of one network can download the same file.
+        let mut d = Downloads::default();
+        for port in 0..1000 {
+            d.keep(key("net", port), file(1, 1 << 16), now);
+        }
+        // It counts one time, also for the next one with a different file.
+        d.keep(key("net", 1000), file(2, 1 << 16), now);
+        assert!((0..=1000).all(|port| d.next(&key("net", port), block(1), now).is_some()));
+
+        // But one network cannot take the list, or the memory, from others.
+        let at = |i: usize| now + Duration::from_millis(i as u64);
+        d.keep(key("other", 1), file(1, 3000), now);
+        for port in 0..Downloads::ALL / 4 + 100 {
+            d.keep(key("net", port), file(1, 3000), at(port));
+        }
+        assert_eq!(d.0.len(), Downloads::ALL / 4 + 1);
+        for port in 0..40 {
+            d.keep(
+                key("net", port),
+                file(port as u8 + 9, 1 << 20),
+                at(20_000 + port),
+            );
+        }
+        let files: HashSet<_> = d.0.values().map(|(a, _)| Arc::as_ptr(a)).collect();
+        assert_eq!(
+            files.len(),
+            16 + 1,
+            "16 MB of one network, and the file of the other one"
+        );
+        let mut has = |source, port| d.next(&key(source, port), block(1), at(20_100)).is_some();
+        assert!(has("other", 1) && has("net", 39) && has("net", 24) && !has("net", 23));
+
+        // A file above the share of a network is still possible, and so are four of them for one client.
+        for n in 1..=4 {
+            let key = (asker("net", "net:50"), [n; 32]);
+            d.keep(key, file(n, LARGE_ANSWERS / 4 + 1), at(20_200));
+        }
+        let mut has = |client, n| {
+            let key = (asker("net", client), [n; 32]);
+            d.next(&key, block(1), at(20_200)).is_some()
+        };
+        assert!((1..=4).all(|n| has("net:50", n)) && !has("net:39", 1));
+        assert_eq!(d.0.len(), 4 + 1);
+    }
+
+    /// One datagram can have 64 KB of options that no function knows.
+    #[test]
+    fn the_key_of_a_download_is_small_and_exact() {
+        let ask = |options: &[(u16, Vec<u8>)]| {
+            let mut m = Message::new(Type::Confirmable, Code::GET, 7);
+            m.options = options.to_vec();
+            key(&accept(&m), &asker("a", "a")).unwrap()
+        };
+        let path = (OptionNumber::URI_PATH, b"file".to_vec());
+        let plain = ask(std::slice::from_ref(&path));
+        let block = (OptionNumber::BLOCK2, vec![0x16]);
+        let echo = (OptionNumber::ECHO, vec![1; 8]);
+        assert_eq!(ask(&[path.clone(), block, echo]), plain, "the next block");
+        let query = |v: &[u8]| ask(&[path.clone(), (OptionNumber::URI_QUERY, v.to_vec())]);
+        assert!(query(b"a=1") != plain && query(b"a=1") != query(b"a=2"));
+        let two = [path.clone(), (OptionNumber::URI_PATH, b"file".to_vec())];
+        assert_ne!(ask(&two), plain);
+        let large = ask(&[path, (2004, vec![1; 60_000])]);
+        assert!(large != plain && size_of_val(&large.1) == 32);
+
+        let get = request(Code::GET, Some(1));
+        let of = |port| key(&get, &asker("net", port)).unwrap();
+        assert!(of("net:1") == of("net:1") && of("net:1") != of("net:2"));
+    }
+
+    /// Also if nobody asks for another file.
+    #[tokio::test]
+    async fn an_old_download_gives_its_memory_back() {
+        let targets = Targets::new(Vec::new(), Duration::from_secs(5), 1 << 20).unwrap();
+        let free = || targets.download_memory.available_permits();
+        let (all, now, a) = (free(), Instant::now(), asker("a", "a"));
+        let Ok(memory) = targets.take_memory(Code::GET, 1 << 20).await else {
+            panic!("no memory");
+        };
+        let answer = Answer {
+            response: Response::content(42, &vec![1; 1 << 20]),
+            _memory: Some(memory),
+        };
+        let next = request(Code::GET, Some(1));
+        targets
+            .downloads()
+            .keep(key(&next, &a).unwrap(), answer, now);
+        // This counts as a request at a time shortly after `now`.
+        assert!(targets.next_block(&next, &a).is_some());
+        targets.tick(now + Downloads::IDLE);
+        assert_eq!(free(), all - (1 << 20));
+        targets.tick(now + Downloads::IDLE + Duration::from_secs(5));
+        assert!(targets.next_block(&next, &a).is_none());
+        assert_eq!(free(), all);
+    }
+
     /// Each device has a file of its own with 1 MB, and "meter" has 800 bytes.
     #[tokio::test]
     async fn large_answers_use_limited_memory_and_one_call() {
@@ -494,9 +667,10 @@ mod tests {
             let (targets, name) = (targets.clone(), name.to_string());
             async move {
                 let request = request(method, num);
-                match targets.next_block(&request, &name) {
+                let asker = asker(&name, &name);
+                match targets.next_block(&request, &asker) {
                     Some(answer) => answer,
-                    None => targets.call(&request, Some(&name), &name).await,
+                    None => targets.call(&request, Some(&name), &asker).await,
                 }
             }
         };

@@ -47,7 +47,7 @@ use dtls::{Dtls, Payer, SessionId};
 use handover::Moving;
 use metrics::Metrics;
 use net::{Route, UdpSocket};
-use target::{Answer, Targets};
+use target::{Answer, Asker, Targets};
 
 /// A DTLS device is its session, not its address. So one device never sees the state of another
 /// device that had the same address before, and a repeated request does not run again after the
@@ -65,6 +65,20 @@ fn owner(peer: &Peer) -> Peer {
         Peer::Plain(from) => Peer::Plain(SocketAddr::new(network(from.peer.ip()), 0).into()),
         Peer::Secure(id) => Peer::Secure(id.owner()),
     }
+}
+
+/// A device without a name is an address and a port, and shares the limits of its [`network`].
+fn asker(peer: &Peer, identity: Option<&str>) -> Asker {
+    let client = match (peer, identity) {
+        (_, Some(name)) => format!("device {name}"),
+        (Peer::Plain(from), None) => from.peer.to_string(),
+        (Peer::Secure(session), None) => format!("{session:?}"),
+    };
+    let source = match peer {
+        Peer::Plain(from) => network(from.peer.ip()).to_string(),
+        Peer::Secure(_) => client.clone(),
+    };
+    Asker { source, client }
 }
 
 /// Limits datagrams for each payer in each [`network`]: one second of burst, then `rate` each second.
@@ -486,16 +500,12 @@ impl Gateway {
                     (Peer::Secure(session), Some(d)) => d.identity(session).map(String::from),
                     _ => None,
                 };
-                let source = match (peer, &identity) {
-                    (_, Some(name)) => format!("device {name}"),
-                    (Peer::Plain(from), None) => network(from.peer.ip()).to_string(),
-                    (Peer::Secure(session), None) => format!("{session:?}"),
-                };
-                if let Some(answer) = self.targets.next_block(&request, &source) {
+                let asker = asker(&peer, identity.as_deref());
+                if let Some(answer) = self.targets.next_block(&request, &asker) {
                     self.complete(id, &answer.response).await;
                     return;
                 }
-                if self.draining || !self.in_flight.start(&source) {
+                if self.draining || !self.in_flight.start(&asker.source) {
                     self.metrics.overloaded.fetch_add(1, Relaxed);
                     self.complete(id, &target::busy()).await;
                     return;
@@ -503,8 +513,8 @@ impl Gateway {
                 let (targets, done) = (self.targets.clone(), self.done.clone());
                 tokio::spawn(async move {
                     let start = Instant::now();
-                    let answer = targets.call(&request, identity.as_deref(), &source).await;
-                    let _ = done.send((id, answer, start.elapsed(), source));
+                    let answer = targets.call(&request, identity.as_deref(), &asker).await;
+                    let _ = done.send((id, answer, start.elapsed(), asker.source));
                 });
             }
         }
@@ -533,6 +543,7 @@ impl Gateway {
             }
         }
         self.announce().await;
+        self.targets.tick(now);
         let Some(dtls) = &mut self.dtls else { return };
         for (to, bytes) in dtls.tick(now) {
             self.send_record(to, &bytes).await;
@@ -786,6 +797,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn two_devices_behind_one_address_are_two_clients_of_one_source() {
+        let plain = |a: &str| {
+            let from: SocketAddr = a.parse().unwrap();
+            asker(&Peer::Plain(from.into()), None)
+        };
+        for (a, b) in [
+            ("192.0.2.1:5000", "192.0.2.1:5001"),
+            ("[2001:db8::1]:5000", "[2001:db8::2]:5000"),
+        ] {
+            let (a, b) = (plain(a), plain(b));
+            assert!(a.source == b.source && a.client != b.client, "{a:?} {b:?}");
+        }
+        let (a, b) = (plain("192.0.2.1:5000"), plain("192.0.2.2:5000"));
+        assert!(a.source != b.source && a.client != b.client);
+    }
 
     #[test]
     fn one_source_cannot_take_all_places() {
