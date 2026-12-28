@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import inspect
 import ipaddress
 import logging
 import secrets
 import socket
-from typing import Any, Awaitable, Callable, Dict, Optional, Sequence, Set, Union
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence, Set, Tuple, Union
+from weakref import WeakValueDictionary
 
 from ._app import Request, Response, _address, _is_loopback, _now, _peer
 from ._socket import close_socket
@@ -17,6 +20,13 @@ from ._values import Handle, call, plain_of, raw_request, settings
 log = logging.getLogger("coap_verified")
 
 Permit = Callable[[str, str, int], Union[bool, Awaitable[bool]]]
+
+
+# A slow DNS server holds a thread for many seconds.
+_THREADS = 32
+_LOOKUPS_PER_CLIENT = 2
+_KEEP_NAMES_MS = 30_000
+_MAX_NAMES = 1000
 
 
 class _Socket(asyncio.DatagramProtocol):
@@ -31,6 +41,14 @@ class _Socket(asyncio.DatagramProtocol):
         """The protocol repeats what is lost."""
 
 
+def _is_ip(host: str) -> bool:
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        return False
+
+
 def _is_v6(host: str) -> bool:
     try:
         return ipaddress.ip_address(host.partition("%")[0]).version == 6
@@ -41,13 +59,19 @@ def _is_v6(host: str) -> bool:
 class ProxyServer:
     """Made by :func:`serve_proxy`."""
 
-    def __init__(self, proxy: Handle, allow_internal: bool, permit: Optional[Permit], reverse: Any) -> None:
+    def __init__(self, proxy: Handle, allow_internal: bool, permit: Optional[Permit], reverse: Any, timeout: float) -> None:
         self._proxy, self._allow, self._permit, self._reverse = proxy, allow_internal, permit, reverse
         self._clients: Any = None
         self._servers: Dict[bool, Any] = {}
         self._timer: Optional[asyncio.TimerHandle] = None
         self._tasks: Set[asyncio.Task] = set()
         self._closed = False
+        self._timeout_ms = timeout * 1000
+        # Not the threads of the program, which it needs for other work.
+        self._threads = ThreadPoolExecutor(_THREADS, "coap-names")
+        self._names: Dict[str, Tuple[float, asyncio.Future]] = {}
+        # A client without lookups has no entry.
+        self._turns: WeakValueDictionary[str, asyncio.Semaphore] = WeakValueDictionary()
 
     async def _start(self, host: str, port: int) -> None:
         loop = asyncio.get_running_loop()
@@ -76,6 +100,7 @@ class ProxyServer:
             self._timer.cancel()
         for task in self._tasks:
             task.cancel()
+        self._threads.shutdown(wait=False, cancel_futures=True)
         for transport in [self._clients, *self._servers.values()]:
             if transport:
                 close_socket(transport)
@@ -117,7 +142,7 @@ class ProxyServer:
         if a.get("host") is not None:
             if a.get("port") is None:
                 return Response(code="5.05")
-            return await self._find(a["host"], a["port"], False)
+            return await self._find(a["host"], a["port"], a["from"], False)
         server = None
         if self._reverse:
             method, path, query, options, payload = raw_request(a["request"])
@@ -128,12 +153,43 @@ class ProxyServer:
         if server is None:
             return Response(b"no such resource", "4.04")
         uri = call("uri.parse", server)
-        return await self._find(uri["host"], uri["port"], True)
+        return await self._find(uri["host"], uri["port"], a["from"], True)
 
-    async def _find(self, name: str, port: int, chosen: bool) -> Union[str, Response]:
+    def _known(self, name: str) -> Optional[asyncio.Future]:
+        since, found = self._names.get(name, (0, None))
+        return found if found and _now() - since < _KEEP_NAMES_MS else None
+
+    async def _addresses(self, name: str, source: str) -> List[Any]:
+        """A client has two lookups at a time. The next ones wait."""
+        until = _now() + self._timeout_ms
+        turn = self._turns.setdefault(source, asyncio.Semaphore(_LOOKUPS_PER_CLIENT))
+        async with turn:
+            if _now() >= until:
+                raise asyncio.TimeoutError
+            found = self._known(name)
+            if found is None:
+                lookup = functools.partial(socket.getaddrinfo, name, None, type=socket.SOCK_DGRAM)
+                found = asyncio.get_running_loop().run_in_executor(self._threads, lookup)
+                self._names.pop(name, None)
+                if len(self._names) >= _MAX_NAMES:
+                    del self._names[next(iter(self._names))]
+                self._names[name] = (_now(), found)
+            try:
+                return await found
+            except (OSError, UnicodeError):
+                if self._names.get(name, (0, None))[1] is found:
+                    del self._names[name]
+                raise
+
+    async def _find(self, name: str, port: int, source: str, chosen: bool) -> Union[str, Response]:
         """The proxy uses exactly the address that this checks, so a second lookup cannot change it."""
         try:
-            found = await asyncio.get_running_loop().getaddrinfo(name, port, type=socket.SOCK_DGRAM)
+            if _is_ip(name):
+                found = [(socket.AF_INET6 if _is_v6(name) else socket.AF_INET, 0, 0, "", (name, port))]
+            else:
+                found = await (self._known(name) or self._addresses(name, name if chosen else source))
+        except asyncio.TimeoutError:
+            return Response(b"too many name lookups", "5.04")
         except (OSError, UnicodeError):
             return Response(b"unknown host", "5.02")
         for family, _, _, _, addr in found:
@@ -171,7 +227,7 @@ async def serve_proxy(
     max_body: int = 1024 * 1024,
 ) -> ProxyServer:
     """Starts a proxy on the running event loop. Clients that observe the same resource share one
-    observation.
+    observation. One client (an IPv6 network counts as one) has two name lookups at a time.
 
     insecure: an address that other computers can reach needs True: there is no encryption to the
         proxy.
@@ -202,6 +258,6 @@ async def serve_proxy(
         max_servers=max_servers,
         max_body=max_body,
     )
-    proxy = ProxyServer(Handle("proxy", options, secrets.token_bytes(16)), allow_internal, permit, reverse)
+    proxy = ProxyServer(Handle("proxy", options, secrets.token_bytes(16)), allow_internal, permit, reverse, timeout)
     await proxy._start(host, port)
     return proxy

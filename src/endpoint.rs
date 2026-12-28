@@ -1166,6 +1166,11 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
         self.verified.remove(peer);
     }
 
+    /// Who sent this request. `None`: it is too old.
+    pub fn peer(&self, id: ExchangeId) -> Option<&P> {
+        self.exchanges.get(&id.0).map(|e| &e.peer)
+    }
+
     /// Ends the observations of a peer that is gone, for example because its DTLS session closed.
     pub fn end_peer(&mut self, peer: &P) {
         self.distrust(peer);
@@ -1180,6 +1185,11 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
     /// The peer proved its address earlier, or no proof is necessary.
     pub fn is_trusted(&self, peer: &P, now: u64) -> bool {
         !self.config.verify_addresses || self.verified.get(peer).is_some_and(|until| *until > now)
+    }
+
+    /// The sender address of this request can be false.
+    pub(crate) fn is_unproven(&self, id: ExchangeId) -> bool {
+        self.exchanges.get(&id.0).is_some_and(|e| e.unverified)
     }
 
     pub(crate) fn random(&mut self) -> u64 {
@@ -1221,7 +1231,7 @@ impl<P: Ord + Clone + Hash> Endpoint<P> {
     }
 
     /// 4.01 with a value that only the owner of the address can repeat.
-    fn challenge(&self, peer: &P, now: u64) -> Response {
+    pub(crate) fn challenge(&self, peer: &P, now: u64) -> Response {
         let value = echo_value(&self.secret, peer, now >> 16);
         Response::new(Code::UNAUTHORIZED).option(N::ECHO, &value)
     }

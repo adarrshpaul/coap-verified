@@ -125,6 +125,10 @@ impl Default for Settings {
     }
 }
 
+/// Names from clients without an address proof that your program looks up at the same time. Then the
+/// next ones must prove their address, because false addresses avoid a limit for each client.
+const UNPROVEN_NAMES: usize = 2;
+
 /// What your program must do next. `P` is the address of a client, and `T` of a server.
 #[derive(Debug, Clone, PartialEq, Eq)]
 // With 32-bit pointers, the variants are small enough, and an unused `expect` is an error.
@@ -145,6 +149,9 @@ pub enum Action<P, T> {
     /// With a [`Uri`], the client asks the proxy to send the request there. Look up the name and
     /// check the address that you found, see [`is_internal`](crate::uri::is_internal). Without
     /// one, the request is for the proxy itself.
+    ///
+    /// A client chooses the name, and its DNS server can be slow on purpose. So limit the lookups
+    /// for each [`network`](crate::uri::network) of [`Endpoint::peer`].
     Request(ExchangeId, Request, Option<Uri>),
 }
 
@@ -196,6 +203,8 @@ pub struct Proxy<P, T> {
     /// Observations that a server accepted.
     live: BTreeMap<Key<T>, u64>,
     actions: VecDeque<Action<P, T>>,
+    /// See [`UNPROVEN_NAMES`].
+    unproven: BTreeSet<ExchangeId>,
     secret: u128,
     seeds: u64,
 }
@@ -213,6 +222,7 @@ impl<P: Ord + Clone + core::hash::Hash, T: Ord + Clone> Proxy<P, T> {
             open: BTreeMap::new(),
             live: BTreeMap::new(),
             actions: VecDeque::new(),
+            unproven: BTreeSet::new(),
             settings,
             secret,
             seeds: 0,
@@ -240,7 +250,17 @@ impl<P: Ord + Clone + core::hash::Hash, T: Ord + Clone> Proxy<P, T> {
             Event::None => {}
             Event::Send(bytes) => self.actions.push_back(Action::ToClient(peer, bytes)),
             Event::Request(id, mut request) => match self.destination(&mut request) {
-                Ok(uri) => self.actions.push_back(Action::Request(id, request, uri)),
+                Ok(uri) => {
+                    let ip = |u: &Uri| u.host.parse::<core::net::IpAddr>().is_ok();
+                    if uri.as_ref().is_some_and(|u| !ip(u)) && self.endpoint.is_unproven(id) {
+                        if self.unproven.len() >= UNPROVEN_NAMES {
+                            let question = self.endpoint.challenge(&peer, now);
+                            return self.complete(id, &question, now);
+                        }
+                        self.unproven.insert(id);
+                    }
+                    self.actions.push_back(Action::Request(id, request, uri));
+                }
                 Err(response) => self.complete(id, &response, now),
             },
         }
@@ -256,6 +276,7 @@ impl<P: Ord + Clone + core::hash::Hash, T: Ord + Clone> Proxy<P, T> {
 
     /// Answers a request without a server.
     pub fn complete(&mut self, id: ExchangeId, response: &Response, now: u64) {
+        self.unproven.remove(&id);
         let sent = self.endpoint.complete(id, response, now);
         let sent = sent.map(|(peer, bytes)| Action::ToClient(peer, bytes));
         self.actions.extend(sent);
@@ -377,6 +398,7 @@ impl<P: Ord + Clone + core::hash::Hash, T: Ord + Clone> Proxy<P, T> {
     /// Check first that this client may reach this server: the cache has the same content for all
     /// clients.
     pub fn forward(&mut self, id: ExchangeId, request: &Request, server: T, now: u64) {
+        self.unproven.remove(&id);
         let hops = request
             .option(N::HOP_LIMIT)
             .and_then(|v| v.first().copied());

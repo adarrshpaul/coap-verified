@@ -669,6 +669,44 @@ fn the_question_of_the_server_goes_to_the_client() {
 }
 
 #[test]
+fn false_addresses_cannot_start_many_name_lookups() {
+    let mut proxy = Proxy::<u8, String>::new(Settings::default(), 7);
+    let mut send = |proxy: &mut Proxy<u8, String>, who: u8, uri: &str, echo: Option<Vec<u8>>| {
+        let mut m = get(uri);
+        m.message_id.0 = u16::from(who) + if echo.is_some() { 1000 } else { 0 };
+        m.options.extend(echo.map(|v| (N::ECHO, v)));
+        m.options.sort_by_key(|(n, _)| *n);
+        proxy.receive_client(who, &m.to_vec().unwrap(), 0);
+        proxy.action().expect("an action")
+    };
+    let open: Vec<_> = (0..2)
+        .map(|who| match send(&mut proxy, who, "coap://slow/", None) {
+            Action::Request(id, _, Some(_)) => id,
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    let Action::ToClient(2, bytes) = send(&mut proxy, 2, "coap://slow/", None) else {
+        panic!("a lookup without a proof");
+    };
+    let question = Message::parse(&bytes).unwrap();
+    assert_eq!(question.code, Code::UNAUTHORIZED);
+    let echo = question.options.iter().find(|(n, _)| *n == N::ECHO);
+    let echo = echo.unwrap().1.clone();
+    let is_request = |a: Action<u8, String>| matches!(a, Action::Request(_, _, Some(_)));
+    // The value is only for the address that got it.
+    let other = send(&mut proxy, 3, "coap://slow/", Some(echo.clone()));
+    assert!(!is_request(other));
+    assert!(is_request(send(&mut proxy, 2, "coap://slow/", Some(echo))));
+    // An address needs no lookup.
+    assert!(is_request(send(&mut proxy, 4, "coap://192.0.2.1/", None)));
+    for (id, who) in open.into_iter().zip(5..) {
+        proxy.complete(id, &text("done"), 0);
+        assert!(matches!(proxy.action(), Some(Action::ToClient(..))));
+        assert!(is_request(send(&mut proxy, who, "coap://slow/", None)));
+    }
+}
+
+#[test]
 fn too_many_servers() {
     let few = Settings {
         max_servers: 2,

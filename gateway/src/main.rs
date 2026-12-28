@@ -29,7 +29,7 @@ mod target;
 
 use std::collections::{HashMap, HashSet};
 use std::io;
-use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex};
@@ -37,6 +37,7 @@ use std::time::{Duration, Instant};
 
 use coap_verified::endpoint::{Config, Endpoint, Event, ExchangeId};
 use coap_verified::server::{Policy, Response};
+use coap_verified::uri::network;
 use coap_verified::OptionNumber;
 use tokio::sync::mpsc;
 
@@ -55,14 +56,6 @@ use target::Targets;
 enum Peer {
     Plain(Route),
     Secure(SessionId),
-}
-
-/// One client can use each address of its IPv6 network (/64), so such a network counts as one address.
-fn network(address: IpAddr) -> IpAddr {
-    match address.to_canonical() {
-        IpAddr::V6(a) => Ipv6Addr::from_bits(a.to_bits() & !u128::from(u64::MAX)).into(),
-        v4 => v4,
-    }
 }
 
 /// Limits datagrams for each [`network`]: one second of burst, then `rate` each second.

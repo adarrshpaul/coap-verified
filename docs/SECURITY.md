@@ -113,6 +113,8 @@ which command it is; there is no padding.
 |---|---|---|
 | Use a server to reach internal hosts (SSRF) | Holds: a server is never a proxy. `Proxy-Uri` and `Proxy-Scheme` get 5.05. The gateway calls only the URLs in its settings | `a_server_is_never_a_proxy` |
 | Use the proxy (`proxy`) to reach internal hosts | Your program decides for each request. `internal_addresses` tests the function that finds loopback, private and link-local addresses, and [`examples/proxy.rs`](../examples/proxy.rs) uses it. A proxy without that check reaches everything | `internal_addresses` |
+| Ask the proxy in TypeScript or Python for names with a slow DNS server, so that nobody else gets a lookup | **Fixed** for one client: it has two lookups at a time, and the others do not wait for its queue. An IPv6 network (/64) is one client. Many real addresses together can still fill the threads: 32 in Python, and 4 in Node without `UV_THREADPOOL_SIZE`. Limit the names with a firewall or a DNS server of your own | `the_proxy_names_the_network_of_the_client`, and `slow names` in the network tests of both packages |
+| The same with false sender addresses | **Fixed** in `proxy`: two names at a time for all clients without an address proof, then 4.01 with an Echo option | `false_addresses_cannot_start_many_name_lookups` |
 | Endless loops between proxies | Holds: Hop-Limit | `a_loop_ends_and_names_the_proxies` |
 | Read the encrypted answer for another client from the cache | Holds: the proxy does not store encrypted messages | `encrypted_requests_pass_and_are_not_stored` |
 | Observe with many different Hop-Limits, so that the proxy forgets observations | **Fixed**: all of them end | `observations_with_different_hop_limits_all_end` |

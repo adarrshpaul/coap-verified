@@ -13,6 +13,9 @@
 ### Security
 - **Forged answers.** While a request of our client waited for the one before it, a datagram with a false sender address could
   be its answer, and nobody had to guess a token. A proxy could store this answer for other clients.
+- **Proxy: one client could stop the name lookups of all others** with names that have a slow DNS server. In TypeScript and
+  Python, a client now has two lookups at a time, and all share an answer for 30 seconds. While two names of clients without an
+  address proof are open, the next such client gets 4.01 with an Echo option, also in Rust. New: `uri::network` and `Endpoint::peer`.
 - Proxy: observations of the same resource with different Hop-Limits stayed at the server after all clients were gone, and a
   2.03 could make the cache larger than its limit.
 - **A missing secret is an error.** `token: undefined` in TypeScript and `token=None` in Python opened the function to everyone,

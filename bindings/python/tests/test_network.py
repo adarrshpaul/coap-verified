@@ -3,6 +3,8 @@
 import asyncio
 import json
 import re
+import socket
+import threading
 import time
 from unittest.mock import patch
 
@@ -648,6 +650,52 @@ async def test_proxy(use):
     assert (await a.get("http://127.0.0.1/x")).code == "5.05"
     with pytest.raises(ValueError, match="insecure"):
         await serve_proxy("0.0.0.0", 0)
+
+
+@scenario
+async def test_slow_names_of_one_client_do_not_take_all_threads(use):
+    server = use(await Lamp().app.serve_udp(port=0))
+    names, running, most, lock = [], 0, 0, threading.Lock()
+
+    def lookup(name, port, *_, **__):
+        nonlocal running, most
+        with lock:
+            names.append(name)
+            running += 1
+            most = max(most, running)
+        time.sleep(0.2)
+        with lock:
+            running -= 1
+        if name == "gone.example":
+            raise socket.gaierror
+        return [(socket.AF_INET, socket.SOCK_DGRAM, 17, "", ("127.0.0.1", port))]
+
+    proxy = use(await serve_proxy("::", 0, insecure=True, verify_addresses=False, allow_internal=True, timeout=0.7))
+    # One client sends one request at a time, so these are 13 clients with one address, and another.
+    clients = [use(await connect(f"coap://127.0.0.1:{proxy.port}", proxy=True)) for _ in range(13)]
+    clients.append(use(await connect(f"coap://[::1]:{proxy.port}", proxy=True)))
+
+    async def get(i, host):
+        return (await clients[i].get(f"coap://{host}:{server.port}/lamp")).code
+
+    with patch.object(socket, "getaddrinfo", lookup):
+        slow = asyncio.gather(*(get(i, f"slow{i}.example") for i in range(12)))
+        await asyncio.sleep(0.05)
+        assert await get(12, "127.0.0.1") == "2.05", "an address needs no lookup"
+        assert most == 2
+        assert await get(13, "other.example") == "2.05"
+        codes = await slow
+        assert most == 3, "a different client does not wait"
+        assert "2.05" in codes and "5.04" in codes, f"the last ones waited too long: {codes}"
+        assert len(names) < 12, "and need no lookup after that"
+
+        names.clear()
+        assert await asyncio.gather(get(0, "same.example"), get(1, "same.example")) == ["2.05", "2.05"]
+        assert await get(2, "same.example") == "2.05"
+        assert names == ["same.example"], "one lookup for all"
+        for _ in range(2):
+            assert await get(0, "gone.example") == "5.02"
+        assert len(names) == 3, "a failure is not stored"
 
 
 @scenario
