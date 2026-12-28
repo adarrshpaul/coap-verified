@@ -32,4 +32,5 @@ branch is merged. No release has them.
 - DTLS 1.3 does not have the false cookie fault: such a hello costs the same as one without a cookie.
 - Open: an attacker with more IPv6 networks than places in the table can still end address proofs. SECURITY.md says so.
 - A new test can fail, or pass, for a wrong reason. Two of the first tests did. Break the new code on purpose, one line at a
-  time, and look if a test notices. This showed that no test covered the client in the key of a download.
+  time, and look if a test notices. This showed two cases without a test: the client in the key of a
+  download, and the new cookie for a device whose cookie is too old.
