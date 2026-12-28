@@ -12,7 +12,7 @@ use openssl::ex_data::Index;
 use openssl::hash::MessageDigest;
 use openssl::memcmp;
 use openssl::nid::Nid;
-use openssl::pkey::PKey;
+use openssl::pkey::{PKey, PKeyRef, Private};
 use openssl::rand::rand_bytes;
 use openssl::sign::Signer;
 use openssl::ssl::{
@@ -29,6 +29,10 @@ use crate::net::Route;
 const MTU: u32 = 1200;
 const MAX_HANDSHAKES: usize = 1000;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Without a free place, a handshake of this age ends for a new one.
+const HANDSHAKE_IS_SLOW: Duration = Duration::from_secs(5);
+/// How often a device can get a new question, for example after a restart of this gateway.
+const MAX_QUESTIONS: u16 = 4;
 
 /// The mandatory suites of RFC 7252 section 9 are the two CCM_8 suites. OpenSSL permits their
 /// short tag only at security level 0, so weak keys are refused in `parse_devices` instead.
@@ -65,7 +69,92 @@ impl Write for Pipe {
     }
 }
 
+/// The first message of a handshake, if it is complete in one datagram.
+struct Hello<'a> {
+    datagram: &'a [u8],
+    /// Record number: epoch (2), sequence (6).
+    record: &'a [u8],
+    /// Number of the handshake message. Each question for a cookie makes it one higher.
+    number: u16,
+    random: &'a [u8],
+    cookie: &'a [u8],
+}
+
+impl<'a> Hello<'a> {
+    /// Where the handshake message starts, and where its body starts.
+    const MESSAGE: usize = 13;
+    const BODY: usize = 25;
+
+    fn parse(datagram: &'a [u8]) -> Option<Self> {
+        let message = datagram.get(Self::MESSAGE..Self::BODY)?;
+        let body = &datagram[Self::BODY..];
+        let whole = message[1..4] == message[9..12] && message[6..9] == [0; 3];
+        let len = message[1..4]
+            .iter()
+            .fold(0, |n, b| n << 8 | usize::from(*b));
+        let record = usize::from(u16::from_be_bytes([datagram[11], datagram[12]]));
+        if datagram[0] != 22 || datagram[3..5] != [0, 0] || message[0] != 1 {
+            return None;
+        }
+        if !whole || len != body.len() || record != 12 + len {
+            return None;
+        }
+        // Version (2), random (32), then the session ID and the cookie with their lengths.
+        let random = body.get(2..34)?;
+        let at = 35 + usize::from(*body.get(34)?);
+        let len = usize::from(*body.get(at)?);
+        Some(Self {
+            datagram,
+            record: &datagram[3..11],
+            number: u16::from_be_bytes([message[4], message[5]]),
+            random,
+            cookie: body.get(at + 1..at + 1 + len)?,
+        })
+    }
+
+    /// HelloVerifyRequest (RFC 6347 section 4.2.1). It is shorter than each hello, and this server
+    /// remembers nothing for it.
+    fn question(&self, cookie: &[u8]) -> Vec<u8> {
+        let body = [&[0xfe, 0xff, cookie.len() as u8][..], cookie].concat();
+        let len = body.len() as u8;
+        let head = [&[22, 0xfe, 0xff][..], self.record, &[0, 12 + len]].concat();
+        let number = self.number.to_be_bytes();
+        let message = [&[3, 0, 0, len][..], &number, &[0, 0, 0, 0, 0, len]].concat();
+        [head, message, body].concat()
+    }
+
+    /// The same hello as it was before the cookie, with this message number.
+    fn before(&self, number: u16) -> Vec<u8> {
+        let mut d = self.datagram.to_vec();
+        let cookie = Self::BODY + 36 + usize::from(d[Self::BODY + 34]);
+        d.drain(cookie..cookie + self.cookie.len());
+        d[cookie - 1] = 0;
+        let len = (d.len() - Self::BODY) as u32;
+        d[11..13].copy_from_slice(&(12 + len as u16).to_be_bytes());
+        d[14..17].copy_from_slice(&len.to_be_bytes()[1..]);
+        d[22..25].copy_from_slice(&len.to_be_bytes()[1..]);
+        d[17..19].copy_from_slice(&number.to_be_bytes());
+        // Each record number works one time, and the numbers after this hello belong to the device.
+        let own = u64::from_be_bytes([0, 0, d[5], d[6], d[7], d[8], d[9], d[10]]);
+        let free = own
+            .checked_sub(u64::from(self.number - number))
+            .unwrap_or(40 + u64::from(number));
+        d[5..11].copy_from_slice(&free.to_be_bytes()[2..]);
+        d
+    }
+}
+
+/// Proves that the peer receives at its address. Without it, a false sender address could make this
+/// server send large handshakes to a victim.
+fn cookie(secret: &PKeyRef<Private>, peer: Route) -> Result<Vec<u8>, ErrorStack> {
+    let mut signer = Signer::new(MessageDigest::sha256(), secret)?;
+    signer.update(peer.peer.to_string().as_bytes())?;
+    signer.sign_to_vec()
+}
+
 struct Handshake {
+    /// From the hello. A device that restarts has a new one.
+    random: Vec<u8>,
     tls: SslStream<Pipe>,
     written: Option<(u64, u64)>,
     started: Instant,
@@ -222,6 +311,7 @@ pub struct Dtls {
     context: SslContext,
     info: Index<Ssl, PeerInfo>,
     devices: Arc<RwLock<Devices>>,
+    cookie_key: PKey<Private>,
     handshakes: HashMap<Route, Handshake>,
     sessions: HashMap<SessionId, Session>,
     by_address: HashMap<Route, SessionId>,
@@ -263,26 +353,23 @@ impl Dtls {
         b.set_mode(SslMode::RELEASE_BUFFERS);
         b.set_session_cache_mode(SslSessionCacheMode::OFF);
 
-        // The cookie proves that the peer receives at its address. Without it, a false
-        // sender address could make this server send large handshakes to a victim.
         let mut secret = [0; 32];
         rand_bytes(&mut secret)?;
-        let secret = PKey::hmac(&secret)?;
-        let cookie = move |ssl: &openssl::ssl::SslRef| -> Result<Vec<u8>, ErrorStack> {
-            let mut signer = Signer::new(MessageDigest::sha256(), &secret)?;
-            if let Some(info) = ssl.ex_data(info) {
-                signer.update(info.address.peer.to_string().as_bytes())?;
-            }
-            signer.sign_to_vec()
+        let cookie_key = PKey::hmac(&secret)?;
+        let of = move |ssl: &openssl::ssl::SslRef, key: &PKey<Private>| {
+            let info = ssl.ex_data(info);
+            info.map_or_else(|| Err(ErrorStack::get()), |i| cookie(key, i.address))
         };
-        let verify = cookie.clone();
+        let key = cookie_key.clone();
         b.set_cookie_generate_cb(move |ssl, buf| {
-            let value = cookie(ssl)?;
+            let value = of(ssl, &key)?;
             buf[..value.len()].copy_from_slice(&value);
             Ok(value.len())
         });
+        let key = cookie_key.clone();
         b.set_cookie_verify_cb(move |ssl, given| {
-            let ok = verify(ssl).is_ok_and(|v| v.len() == given.len() && memcmp::eq(&v, given));
+            let own = of(ssl, &key);
+            let ok = own.is_ok_and(|v| v.len() == given.len() && memcmp::eq(&v, given));
             if let Some(info) = ssl.ex_data_mut(info) {
                 info.verified |= ok;
             }
@@ -342,6 +429,7 @@ impl Dtls {
             context: b.build(),
             info,
             devices,
+            cookie_key,
             handshakes: HashMap::new(),
             sessions: HashMap::new(),
             by_address: HashMap::new(),
@@ -447,50 +535,79 @@ impl Dtls {
         }
     }
 
+    fn has_cookie(&self, peer: Route, hello: &Hello) -> bool {
+        let own = cookie(&self.cookie_key, peer);
+        own.is_ok_and(|v| v.len() == hello.cookie.len() && memcmp::eq(&v, hello.cookie))
+    }
+
+    /// Makes place for one more handshake. A young one of a device that returned its cookie stays:
+    /// when a whole plant connects at the same moment, else none of them would ever finish. A device
+    /// without a place repeats its hello.
+    fn has_place(&mut self, now: Instant) -> bool {
+        if self.handshakes.len() < MAX_HANDSHAKES {
+            return true;
+        }
+        let info = self.info;
+        let all = self.handshakes.iter();
+        let oldest = all.min_by_key(|(_, h)| (h.verified(info), h.started));
+        let ends = oldest.filter(|(_, h)| {
+            !h.verified(info) || now.duration_since(h.started) >= HANDSHAKE_IS_SLOW
+        });
+        let ends = ends.map(|(a, _)| *a);
+        ends.is_some_and(|a| self.handshakes.remove(&a).is_some())
+    }
+
     fn handshake(&mut self, peer: Route, datagram: &[u8], now: Instant) -> Output {
         let mut out = Output::default();
-        // The first part of a first hello (message 0, fragment offset 0) starts again. Else the
+        let info = self.info;
+        let hello = Hello::parse(datagram);
+        if let Some(h) = &hello {
+            if !self.has_cookie(peer, h) {
+                let question = cookie(&self.cookie_key, peer).map(|c| h.question(&c));
+                out.datagrams.extend(question);
+                return out;
+            }
+            let pending = self.handshakes.get(&peer);
+            if pending.is_some_and(|p| p.random != h.random) {
+                self.handshakes.remove(&peer);
+            }
+        }
+        // The first part of a hello in parts (message 0, fragment offset 0) starts again. Else the
         // remains of an earlier attempt, or of a false sender, would block this device.
         let first = datagram.first() == Some(&22)
             && datagram.get(3..5) == Some(&[0, 0])
             && datagram.get(13) == Some(&1)
             && datagram.get(17..22) == Some(&[0; 5]);
-        let info = self.info;
-        if first
-            && self
-                .handshakes
-                .get(&peer)
-                .is_some_and(|h| !h.verified(info))
-        {
+        let pending = self.handshakes.get(&peer);
+        if first && pending.is_some_and(|h| !h.verified(info)) {
             self.handshakes.remove(&peer);
         }
         if !self.handshakes.contains_key(&peer) {
-            if self.handshakes.len() >= MAX_HANDSHAKES {
-                // Peers with a false address never return the cookie. Remove those first.
-                let oldest = self
-                    .handshakes
-                    .iter()
-                    .min_by_key(|(_, h)| (h.verified(info), h.started));
-                if let Some(address) = oldest.map(|(a, _)| *a) {
-                    self.handshakes.remove(&address);
-                }
+            if !self.has_place(now) {
+                return out;
             }
-            match self.connection(peer) {
-                Ok(tls) => {
-                    self.handshakes.insert(
-                        peer,
-                        Handshake {
-                            tls,
-                            written: None,
-                            started: now,
-                        },
-                    );
+            let Ok(mut tls) = self.connection(peer) else {
+                out.handshake_failed = true;
+                return out;
+            };
+            // OpenSSL must see the messages before this one, because it counts them.
+            if let Some(h) = &hello {
+                for number in 0..h.number.min(MAX_QUESTIONS) {
+                    tls.get_mut().input.push_back(h.before(number));
+                    let _ = tls.accept();
                 }
-                Err(_) => {
-                    out.handshake_failed = true;
-                    return out;
-                }
+                tls.get_mut().output.clear();
             }
+            let random = hello.map_or_else(Vec::new, |h| h.random.to_vec());
+            self.handshakes.insert(
+                peer,
+                Handshake {
+                    random,
+                    tls,
+                    written: None,
+                    started: now,
+                },
+            );
         }
         let Some(h) = self.handshakes.get_mut(&peer) else {
             return out;
@@ -984,6 +1101,103 @@ mod tests {
         assert!(connect(&mut s, &mut slow, addr(2), now), "verified peer");
         let d = encrypt(&mut good, b"x");
         assert_eq!(s.receive(addr(1), &d, now).messages.len(), 1);
+    }
+
+    /// A device on a slow network: many others say hello before it can answer with its cookie.
+    #[test]
+    fn a_flood_of_first_hellos_does_not_stop_a_new_device() {
+        let (mut s, now) = (server(10), Instant::now());
+        let mut c = client("a", &KEY, "PSK-AES128-CCM8");
+        let strange = first_hello();
+        for step in 0..4 {
+            let done = c.connect().is_ok();
+            let sent = std::mem::take(&mut c.get_mut().output);
+            for port in 1000..4000 {
+                s.receive(addr(port), &strange, now);
+            }
+            for d in sent {
+                let out = s.receive(addr(1), &d, now);
+                c.get_mut().input.extend(out.datagrams);
+            }
+            assert!(step < 3 || done);
+        }
+        assert_eq!(s.len(), 1);
+    }
+
+    fn first_hello() -> Vec<u8> {
+        let mut c = client("b", &[9; 16], "PSK-AES128-CCM8");
+        let _ = c.connect();
+        c.get_mut().output.pop().unwrap()
+    }
+
+    /// The power comes back, and all devices of a plant say hello at the same moment.
+    #[test]
+    fn more_devices_than_places_all_connect() {
+        const ALL: u16 = 2500;
+        let (mut s, start) = (server(10_000), Instant::now());
+        let mut waiting: Vec<_> = (0..ALL)
+            .map(|i| {
+                (
+                    addr(i + 1),
+                    client("a", &KEY, "PSK-AES128-CCM8"),
+                    Vec::new(),
+                )
+            })
+            .collect();
+        for second in 0..60 {
+            let now = start + Duration::from_secs(second);
+            // Without a new answer, each device repeats its last datagrams.
+            for _ in 0..4 {
+                waiting.retain_mut(|(_, c, last)| {
+                    let done = c.connect().is_ok();
+                    let new = std::mem::take(&mut c.get_mut().output);
+                    if !new.is_empty() {
+                        *last = new;
+                    }
+                    !done
+                });
+                let mut answers = Vec::new();
+                for (from, _, last) in &waiting {
+                    let out = last.iter().map(|d| s.receive(*from, d, now).datagrams);
+                    answers.push(out.flatten().collect::<Vec<_>>());
+                }
+                for ((_, c, _), d) in waiting.iter_mut().zip(answers) {
+                    c.get_mut().input.extend(d);
+                }
+            }
+            s.tick(now);
+        }
+        assert_eq!((waiting.len(), s.len()), (0, usize::from(ALL)));
+    }
+
+    #[test]
+    fn a_device_that_restarts_in_its_handshake_starts_again() {
+        let (mut s, now) = (server(10), Instant::now());
+        let mut lost = client("a", &KEY, "PSK-AES128-CCM8");
+        for _ in 0..2 {
+            let _ = lost.connect();
+            for d in std::mem::take(&mut lost.get_mut().output) {
+                lost.get_mut()
+                    .input
+                    .extend(s.receive(addr(1), &d, now).datagrams);
+            }
+        }
+        assert_eq!(s.handshakes.len(), 1);
+        open(&mut s, 1, now);
+    }
+
+    /// Another gateway, or this one before a restart, made the cookie.
+    #[test]
+    fn a_device_with_an_old_cookie_gets_a_new_one() {
+        let (mut old, mut s, now) = (server(10), server(10), Instant::now());
+        let mut c = client("a", &KEY, "PSK-AES128-CCM8");
+        let _ = c.connect();
+        for d in std::mem::take(&mut c.get_mut().output) {
+            let out = old.receive(addr(1), &d, now);
+            c.get_mut().input.extend(out.datagrams);
+        }
+        assert!(connect(&mut s, &mut c, addr(1), now));
+        assert_eq!(s.len(), 1);
     }
 
     #[test]
