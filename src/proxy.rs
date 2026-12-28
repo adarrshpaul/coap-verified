@@ -255,6 +255,9 @@ impl<P: Ord + Clone + core::hash::Hash, T: Ord + Clone> Proxy<P, T> {
                 Ok(uri) => {
                     let ip = |u: &Uri| u.host.parse::<core::net::IpAddr>().is_ok();
                     if uri.as_ref().is_some_and(|u| !ip(u)) && self.endpoint.is_unproven(id) {
+                        // Your program can drop a request. Its lookup must not count for ever.
+                        let endpoint = &self.endpoint;
+                        self.unproven.retain(|id| endpoint.remembers(*id));
                         if self.unproven.len() >= UNPROVEN_NAMES {
                             let question = self.endpoint.challenge(&peer, now);
                             return self.complete(id, &question, now);
