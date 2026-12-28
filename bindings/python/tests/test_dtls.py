@@ -14,7 +14,10 @@ from coap_verified import (
     RequestError,
     SecureApp,
     SharedKey,
+    _core,
     connect,
+    decode,
+    encode,
 )
 from coap_verified.renew import RenewApp
 from coap_verified.stores import MemoryStore
@@ -288,3 +291,22 @@ async def test_encrypted_apps_an_observation_continues_after_a_new_address(use, 
         await server.notify("/lamp")
         assert (await asyncio.wait_for(values.__anext__(), 3)).response.text() == "on"
         await values.aclose()
+
+
+def test_one_stolen_key_cannot_stop_the_uploads_of_other_devices():
+    """The name of the device is in the peer, so that all its sessions share one part of the memory."""
+
+    def upload(peer, id, num, more):
+        block = (27, bytes([num << 4 | (8 if more else 0) | 6]))
+        kind, reply, *_ = endpoint.receive(peer, encode(0, 2, id, b"", [(11, b"x"), block], bytes(1024)), 0)
+        return kind if reply is None else decode(reply)[1]
+
+    for thief in (lambda i: (f"{i} lamp-7", 0), lambda i: ("192.0.2.7", i)):
+        endpoint = _core.UdpEndpoint(1, [], 1 << 20, False)
+        for i in range(1000):
+            upload(thief(i), 1, 0, True)
+        for peer in (("1 lamp-8", 0), ("192.0.2.8", 1)):
+            assert upload(peer, 1, 0, True) == 0x5F
+            for i in range(300):
+                upload(thief(2000 + i), 1, 0, True)
+            assert upload(peer, 2, 1, False) == "request"

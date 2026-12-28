@@ -162,6 +162,8 @@ export async function serveDtls(app: CoapApp, options: DtlsOptions = {}): Promis
     if (step.at !== undefined) timer = setTimeout(() => run('poll', now()), delay(step.at));
     for (const { kind, session, version, detail, proven } of step.events) {
       const id = String(session);
+      // In the engine, the peer is the number of the session, a space, and the name of the device.
+      const peer = `${id} ${sessions.get(id)?.identity ?? ''}`;
       if (kind === 'connected') {
         const [identity, from] = [detail as string, senderOf(session)];
         sessions.set(id, { identity, from });
@@ -169,25 +171,26 @@ export async function serveDtls(app: CoapApp, options: DtlsOptions = {}): Promis
       }
       if (kind === 'moved') {
         sessions.get(id)!.from = senderOf(session);
-        engine.distrust(id);
+        engine.distrust(peer);
       }
       if (kind === 'closed') {
         sessions.delete(id);
-        engine.endPeer(id);
+        engine.endPeer(peer);
       }
       if (kind === 'message') {
         // Without a proof of the new address, the engine asks for one before a large answer.
-        if (proven) engine.trust(id);
-        engine.receive(id, detail as Uint8Array);
+        if (proven) engine.trust(peer);
+        engine.receive(peer, detail as Uint8Array);
       }
     }
   };
+  const numberOf = (peer: string): string => peer.slice(0, peer.indexOf(' '));
   const engine = new Engine(
     app,
-    (session, bytes) => run('send', Number(session), bytes, now()),
+    (peer, bytes) => run('send', Number(numberOf(peer)), bytes, now()),
     options,
-    (session) => sessions.get(session)?.from ?? { address: '', port: 0 },
-    (session) => sessions.get(session)?.identity || undefined,
+    (peer) => sessions.get(numberOf(peer))?.from ?? { address: '', port: 0 },
+    (peer) => sessions.get(numberOf(peer))?.identity || undefined,
   );
   const close = () => {
     if (!engine.close()) return;

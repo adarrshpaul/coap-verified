@@ -9,7 +9,8 @@ import { after, test } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { connect } from '../dist/client.js';
 import { serveDtls } from '../dist/dtls.js';
-import { CoapApp, SecureApp, memoryStore } from '../dist/index.js';
+import * as core from '#wasm';
+import { CoapApp, SecureApp, decode, encode, memoryStore } from '../dist/index.js';
 import { RenewApp } from '../dist/renew.js';
 
 const KEY = new Uint8Array(16).fill(7);
@@ -236,5 +237,25 @@ test('encrypted apps: an observation continues after a new address', async (t) =
     const next = (await Promise.race([values.next(), sleep(3000)]))?.value;
     assert.equal(next && text(next.response), 'on', served.constructor.name);
     await values.return();
+  }
+});
+
+// The name of the device is in the peer, so that all its sessions share one part of the memory.
+test('one stolen key cannot stop the uploads of other devices', () => {
+  let endpoint;
+  const upload = (peer, id, path, num, more) => {
+    const block = [27, Uint8Array.of(num << 4 | (more ? 8 : 0) | 6)];
+    const bytes = encode({ code: '0.02', messageId: id, options: [[11, new TextEncoder().encode(path)], block], payload: new Uint8Array(1024) });
+    const { kind, bytes: reply } = endpoint.receive(peer, bytes, 0);
+    return kind === 'reply' ? decode(reply).code : kind;
+  };
+  for (const thief of [(i) => `${i} lamp-7`, (i) => `${i} 192.0.2.7`]) {
+    endpoint = new core.UdpEndpoint(new Uint8Array(16), new Uint16Array(), 1 << 20, false);
+    for (let i = 0; i < 1000; i++) upload(thief(i), 1, 'x', 0, true);
+    for (const peer of ['1 lamp-8', '1 192.0.2.8']) {
+      assert.equal(upload(peer, 1, 'x', 0, true), '2.31');
+      for (let i = 0; i < 300; i++) upload(thief(2000 + i), 1, 'x', 0, true);
+      assert.equal(upload(peer, 2, 'x', 1, false), 'request');
+    }
   }
 });

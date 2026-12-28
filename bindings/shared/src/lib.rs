@@ -299,3 +299,25 @@ pub(crate) fn message_from(v: &Value) -> Result<Message> {
         payload: needed(v, "payload", bytes)?,
     })
 }
+
+/// Who pays for the memory of a peer of [`Endpoint`](coap_verified::endpoint::Endpoint): the device
+/// with this name, or the network of this address. Then one client with many sessions or ports
+/// cannot take the places of all others.
+pub fn owner(name: &str) -> String {
+    let address = name.split('%').next().and_then(|a| a.parse().ok());
+    address.map_or_else(
+        || name.into(),
+        |a| coap_verified::uri::network(a).to_string(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn addresses_of_one_network_have_one_owner() {
+        let owner = super::owner;
+        assert_eq!(owner("2001:db8::1"), owner("2001:db8::2%en0"));
+        assert_ne!(owner("192.0.2.1"), owner("192.0.2.2"));
+        assert_eq!(owner("lamp 7"), "lamp 7");
+    }
+}
