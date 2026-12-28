@@ -17,12 +17,16 @@
   sender for some seconds before it proved its address. Now a device with a shared key costs no memory before that. Also,
   many devices that connect at the same moment no longer end the handshakes of each other.
 - **Gateway: datagrams with the false address of a plant stopped its sensors**, because they used the rate limit of that address.
-  Now each device with a session has its own limit of `COAP_RATE`.
+  Now each device has its own limit of `COAP_RATE` at the gateway that has its session.
 - **One stolen key with many sessions could stop the uploads of all others**, and push out their remembered commands. All
   sessions of a device, and without DTLS all ports of a network, now share the part of one client, also for slow requests and
-  observations: a quarter of the places. New: `Endpoint::set_owner` and `DtlsServer::set_owner`.
+  observations: the last quarter of the places is for others. New: `Endpoint::set_owner` and `DtlsServer::set_owner`.
 - **Gateway on AWS: one stolen key could open sessions until the task had no memory.** A session needs about 95 KB, so the
-  default of 10,000 sessions did not fit in 512 MB. The module now sets `COAP_MAX_SESSIONS` to 2,000.
+  default of 10,000 sessions did not fit in 512 MB. The AWS and Azure modules now have 1 GB and
+  set `COAP_MAX_SESSIONS` to 2,000. The larger memory costs a little more.
+- **Gateway: strangers could use up the memory without a key.** Pieces of large messages used 1.2 MB in each handshake that
+  never ended. Now all messages of one handshake can have 32 KB, with its certificates.
+- The second hello of a device can come in two pieces, also in a network with small packets, without memory before the cookie.
 - **Proxy: one client could stop the name lookups of all others** with names that have a slow DNS server. In TypeScript and
   Python, a client now has two lookups at a time, and all share an answer for 30 seconds. While two names of clients without an
   address proof are open, the next such client gets 4.01 with an Echo option, also in Rust. New: `uri::network` and `Endpoint::peer`.

@@ -76,8 +76,8 @@ The tokens count up from a random start. Give `Client::new` a random number from
 | A device that you removed finishes a handshake that it started before | **Fixed** | `a_removed_device_cannot_finish_its_handshake` |
 | A flood of first DTLS messages with false addresses stops all new devices | **Fixed** for devices with shared keys: the server remembers nothing before the device returns its cookie, and a cookie ends after two minutes at most | `a_flood_of_first_hellos_does_not_stop_a_new_device`, [`plant.py`](../tests/interop/plant.py) |
 | All devices connect at the same moment, for example after a power cut, and end the handshakes of each other | **Fixed** | `more_devices_than_places_all_connect`, `plant.py` |
-| One computer returns the cookie from 1,000 ports and never ends a handshake | **Fixed**: the network with the most handshakes gives a place to one with fewer | `one_address_cannot_take_all_places_for_handshakes`, `one_client_cannot_take_all_places_for_handshakes` |
-| Datagrams with the false address of a plant use the rate limit of all its sensors | **Fixed**: in the gateway, each device pays for its own datagrams | `strangers_cannot_use_the_rate_of_a_device`, `plant.py` |
+| One network (IPv4 address or IPv6 /64) returns the cookie from 1,000 ports and never ends a handshake | **Fixed**: the network with the most handshakes gives a place to one with fewer | `one_address_cannot_take_all_places_for_handshakes`, `one_client_cannot_take_all_places_for_handshakes` |
+| Datagrams with the false address of a plant use the rate limit of all its sensors | **Fixed**: at the gateway that has the session, each device pays for its own datagrams | `strangers_cannot_use_the_rate_of_a_device`, `plant.py` |
 | DTLS: wrong keys, false certificates, replay | Holds | [`secure.py`](../tests/interop/secure.py), [`dtls.rs`](../gateway/src/dtls.rs), [`dtls_certificates.py`](../tests/interop/dtls_certificates.py) |
 
 Fixed keys stay in use until you change them. EDHOC (`edhoc`) makes new keys for each session. The library does not read lists of withdrawn certificates:
@@ -92,7 +92,8 @@ program must really save what `reserve` returns before it sends.
 | False addresses fill the table, so that a repeated command of a real client runs again | **Fixed**: they get half at most and are forgotten first | `a_flood_from_false_addresses_cannot_cause_a_second_run` |
 | One busy client does the same | **Fixed**: above a quarter of the table, it loses its own oldest requests | `a_busy_client_cannot_cause_a_second_run_for_others` |
 | One stolen key with many sessions takes the places for uploads, large answers, remembered commands, slow requests or observations | **Fixed**: `Endpoint::set_owner` says which peers are one client. The gateway, `serveUdp`, `serveDtls`, `serve_udp` and `serve_dtls` use it | `one_stolen_key_cannot_stop_the_uploads_of_others`, `one_stolen_key_cannot_end_the_large_answers_of_others`, `one_stolen_key_cannot_make_the_server_forget_the_commands_of_others`, `one_stolen_key_cannot_take_all_places_for_requests_and_observations`, `plant.py` |
-| One stolen key opens sessions until the gateway has no memory | **Fixed** in the AWS module: 2,000 sessions for 512 MB. Each needs about 95 KB, so set `COAP_MAX_SESSIONS` for your machine | measured |
+| One stolen key opens sessions until the gateway has no memory | **Fixed** in the AWS and Azure modules: 2,000 sessions with 1 GB. Each needs about 95 KB, so set `COAP_MAX_SESSIONS` for your machine | measured |
+| Strangers without a key send pieces of large messages in handshakes that never end: 1.2 MB of memory for each handshake | **Fixed**: all messages of one handshake can have 32 KB, with its certificates | `a_handshake_cannot_reserve_much_memory`, `plant.py` |
 | Many registrations at the same time pass the limit for observers | **Fixed** | `registrations_at_the_same_time_cannot_pass_the_limit` |
 | Many open EDHOC exchanges lock out all others | **Fixed**: a new exchange ends the oldest one | `waiting_exchanges_are_limited_and_nobody_can_block_them` |
 | A server asks our client for a proof without end | **Fixed**: 4 times at most | `endless_challenges_end` |
