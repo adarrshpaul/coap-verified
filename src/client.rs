@@ -85,12 +85,9 @@ impl Pending {
     /// Request-Tag, and then it mixes the blocks of two requests for one resource (RFC 7959 section 2.5).
     fn stops(&self, other: &Self) -> bool {
         let (own, new) = (&self.request.options, &other.request.options);
+        // Encrypted requests are different, and their address is not visible.
         self.upload.is_some() && other.upload.is_some()
-            || match (encrypted(own), encrypted(new)) {
-                // With a number that is 32 higher, the server refuses this body (RFC 8613 section 7.4).
-                (Some(own), Some(new)) => own.0 == new.0 && new.1 >= own.1 + 32,
-                _ => address(own).eq(address(new)),
-            }
+            || encrypted(own).is_none() && address(own).eq(address(new))
     }
 }
 
@@ -213,11 +210,24 @@ impl Client {
             let bodies: Vec<_> = self.pending.iter().filter(|(_, p)| body(p)).collect();
             let oldest = bodies.first().map(|(id, _)| *id);
             let its_turn = |id: &&u64| oldest == Some(*id) && self.last != **id;
+            // The server refuses an upload after a request with a number that is 32 higher (RFC 8613 section
+            // 7.4). So also the uploads that wait here must arrive before that.
+            let uploads = self.pending.values().filter(|p| p.upload.is_some());
+            let uploads: Vec<_> = uploads
+                .filter_map(|p| encrypted(&p.request.options))
+                .collect();
+            let too_new = |p: &Pending| {
+                encrypted(&p.request.options).is_some_and(|(key, number)| {
+                    uploads
+                        .iter()
+                        .any(|(other, n)| *other == key && number >= n + 32)
+                })
+            };
             let may_go = |id: &&u64| {
                 self.pending.get(*id).is_none_or(|p| {
                     let stopped = || bodies.iter().filter(|(_, b)| b.stops(p)).count();
                     let room = bodies.len() < MAX_BODIES.max(self.nstart);
-                    p.in_parts || room && stopped() < self.nstart
+                    p.in_parts || room && stopped() < self.nstart && !too_new(p)
                 })
             };
             let turn = self.queue.iter().find(its_turn);

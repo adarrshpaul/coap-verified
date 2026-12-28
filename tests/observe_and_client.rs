@@ -667,37 +667,47 @@ fn one_upload_does_not_mix_with_the_next_one() {
 }
 
 /// A server refuses an encrypted request if it already has one with a number that is 32 higher (RFC 8613
-/// section 7.4). So an upload must end before that. Another device has its own numbers.
+/// section 7.4). So only 31 newer ones pass an upload, also while it waits for the upload of another device.
 #[test]
 fn few_encrypted_requests_go_between_the_blocks_of_an_upload() {
-    let mut c = Client::new(1, 10_000).block_size(16);
     let secret = |device, number: u16, len| {
         let [high, low] = number.to_be_bytes();
         let m = Message::new(Type::Confirmable, Code::POST, 0);
         m.option(N::OSCORE, &[8 | 2, high, low, device])
             .payload(&vec![0; len])
     };
-    c.send(secret(1, 250, 3000), 0);
-    for number in 251..=300 {
-        c.send(secret(1, number, 1), 0);
-    }
-    c.send(secret(2, 9000, 1), 0);
-    let mut others = vec![];
-    while let Some(b) = c.transmit() {
-        let m = Message::parse(&b).unwrap();
-        let block = find(&m, N::BLOCK1).first().map(|v| v[v.len() - 1]);
-        if block.is_none() {
-            let v = find(&m, N::OSCORE)[0];
-            others.push((v[3], u16::from_be_bytes([v[1], v[2]])));
-        } else if block.is_some_and(|b| b & 8 == 0) {
-            break;
+    for nstart in [1, 2] {
+        let mut c = Client::new(1, 10_000).block_size(16).nstart(nstart);
+        let uploads = [(1, 250), (2, 9000)];
+        for (device, number) in uploads {
+            c.send(secret(device, number, 3000), 0);
         }
-        let more = block.is_some();
-        let code = if more { Code::CONTINUE } else { Code::CHANGED };
-        give(&mut c, &reply(&m, code), 0);
+        for i in 1..=50 {
+            for (device, number) in uploads {
+                c.send(secret(device, number + i, 1), 0);
+            }
+        }
+        let mut complete = vec![];
+        while let Some(b) = c.transmit() {
+            let m = Message::parse(&b).unwrap();
+            let v = find(&m, N::OSCORE)[0];
+            let block = find(&m, N::BLOCK1).first().map(|v| v[v.len() - 1]);
+            let more = block.is_some_and(|b| b & 8 != 0);
+            if !more {
+                complete.push((v[3], u16::from_be_bytes([v[1], v[2]])));
+            }
+            let code = if more { Code::CONTINUE } else { Code::CHANGED };
+            give(&mut c, &reply(&m, code), 0);
+        }
+        assert_eq!(complete.len(), 2 * 51);
+        // The upload of the first device does not stop the requests of the second one.
+        assert_eq!(complete[..2], [(1, 251), (2, 9001)]);
+        for (device, number) in uploads {
+            let own = complete.iter().filter(|(d, _)| *d == device);
+            let before = own.map(|(_, n)| *n).take_while(|n| *n != number);
+            assert!(before.eq(number + 1..number + 32), "{nstart} {complete:?}");
+        }
     }
-    let allowed = (251..250 + 32).map(|n| (1, n)).chain([(2, 9000)]);
-    assert_eq!(others, allowed.collect::<Vec<_>>());
 }
 
 /// The next block waits for its turn, and until then no old message can change what it is.
