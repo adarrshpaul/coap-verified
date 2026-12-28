@@ -131,6 +131,7 @@ device. We also read all code again. The [changelog](../CHANGELOG.md) has the sm
 | **Strangers could fill the memory of the gateway without a key**, and one stolen key could take most places for uploads. | attack test with a measurement of the memory |
 | **One client of the proxy could stop the name lookups of all others.** | attack test |
 | The gateway lost readings if the web server ended an idle connection at the same moment. | reading, then sensors in the rhythm of the server |
+| Linux dropped most messages of 1,000 sensors that sent at the same moment. A server in TypeScript needed 30 seconds for all of them, and now 6, or 0.1 with [one setting of the system](../README.md#the-gateway). | 1,000 sensors that all send within 5 ms, on Linux |
 | A revoked token (ACE) could work again if the device had more than 1,000 of them in memory. | reading |
 | With Q-Block, a client got 5.03 after 64 uploads in 4 minutes, and all clients together after 256. | reading |
 | Two of our repairs made new faults: a second hello in two pieces got no answer, and all devices behind one address shared a fixed limit. Never released. | test of small packets, and reading our own changes |

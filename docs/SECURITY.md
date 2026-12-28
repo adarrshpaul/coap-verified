@@ -149,7 +149,7 @@ Rust has no hook: check in your handler, or use access tokens (`ace`):
 | Attack | Result | Evidence |
 |---|---|---|
 | A false or changed token, or one for another device | Holds: the token is encrypted with the key of this device | `wrong_tokens` |
-| Use an old or revoked token, or keep an observation after its end | Holds | `an_old_token_ends_everything`, `revoked_tokens` |
+| Use an old or revoked token, or keep an observation after its end | **Fixed**: a revoked token could work again if the device remembered more than 1,000 | `an_old_token_ends_everything`, `revoked_tokens`, `a_token_that_is_on_the_list_for_a_long_time_stays_refused` |
 | Send a recorded login again, to end the login of the real client | Holds: the old login stays until the new one proves the key | `a_repeated_login_does_not_end_the_real_one` |
 | Register a device under the name of another one in the directory (`rd`) | Holds, if your program gives a real owner, for example the key of the device | `section_7_5_the_first_owner_keeps_the_name_until_the_end` |
 

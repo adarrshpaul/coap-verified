@@ -77,9 +77,10 @@
   waits 2 seconds, as gunicorn does, and sensors that send every 2 seconds, these were 16 of 5,400 readings, and now none. The
   gateway uses a connection again only within 1 second.
 - **Many devices at the same moment, for example after a power cut.** Linux dropped all datagrams after the first 220, before
-  our servers could read them. With 1,000 sensors at one moment, a server in TypeScript needed 30 seconds for all of them. Now
-  the gateway, the servers of both packages and the proxies ask for more space, and get twice as much with the usual settings of
-  Linux. With `sysctl -w net.core.rmem_max=4194304`, nothing gets lost.
+  our servers could read them. When 1,000 sensors sent at one moment, a server in TypeScript needed 30 seconds for all of them,
+  and one in Python 14. Now both need 6 seconds: the gateway, the servers of both packages and the proxies ask for more space,
+  and get twice as much with the usual settings of Linux. With `sysctl -w net.core.rmem_max=4194304`, nothing got lost, and all
+  had their answer after 0.1 seconds.
 - `QServer` (Q-Block): a finished transfer kept its place for 4 minutes, so a client got 5.03 after 64 uploads in that time, and
   all clients together after 256. Now it makes place for a new one. A request that your program never answers is forgotten.
 - `FixedServer`: a notification has the block size that the client asked for.
