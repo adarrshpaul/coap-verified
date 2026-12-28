@@ -156,7 +156,8 @@ impl Server {
     pub(crate) fn new_with_engine(mut engine: Engine, now: Instant) -> Server {
         engine.set_client(false);
         // Preserve the seeded sequence while deferring provider draws until needed.
-        let cookie_secret = engine.rng.seeded_bytes();
+        let seeded = engine.rng.seeded_bytes();
+        let cookie_secret = engine.config().cookie_secret().or(seeded);
 
         let extension_data = engine.pop_buffer();
         let defragment_buffer = engine.pop_buffer();

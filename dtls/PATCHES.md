@@ -13,6 +13,7 @@ for WebRTC, use the original.
 | Change | Reason |
 |---|---|
 | Connection IDs for DTLS 1.2 (RFC 9146) and 1.3 (RFC 9147). `Config::with_connection_id`, `own_connection_id`, `peer_connection_id`, `newest_record` | A device behind a router gets a new address, and its session must go on |
+| `Config::with_cookie_secret` | A server for many devices must not remember a device before it returns its cookie, else a flood of false hellos stops all new devices |
 | `CertificateVerifier`, `certificate_verifier`, `certificate_chain` | The original gives the certificate of the other side to the program after the handshake. CoAP needs an authority, and a refusal with an alert |
 | The suite `TLS_ECDHE_ECDSA_WITH_AES_128_CCM_8` | RFC 7252 section 9.1.3.3 requires it |
 | A client without a certificate sends an empty list. A server without a certificate refuses clients that need one | The original stops the program with a panic |

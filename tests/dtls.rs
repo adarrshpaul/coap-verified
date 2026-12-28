@@ -375,3 +375,78 @@ fn a_false_hello_does_not_stop_a_handshake_of_the_same_address() {
         "{events:?}"
     );
 }
+
+/// Devices on a slow network: many strangers say hello before each datagram arrives.
+#[test]
+fn a_flood_of_first_hellos_does_not_stop_a_new_device() {
+    let mut s = server(Limits::default());
+    let strange = client(0).transmit().unwrap();
+    let mut c = client(0);
+    let mut now = 0;
+    let mut connected = false;
+    while !connected && now < 60_000 {
+        c.poll(now);
+        let sent: Vec<_> = core::iter::from_fn(|| c.transmit()).collect();
+        for port in 1000..3000 {
+            s.receive(port, &strange, now);
+        }
+        while s.transmit().is_some() {}
+        for d in sent {
+            s.receive(1, &d, now);
+        }
+        while let Some((_, d)) = s.transmit() {
+            c.receive(&d, now);
+        }
+        while let Some(e) = c.event() {
+            connected |= e == ClientEvent::Connected;
+        }
+        now += 200;
+    }
+    assert!(connected);
+}
+
+/// The power comes back, and all devices of a plant say hello at the same moment.
+#[test]
+fn more_devices_than_places_all_connect() {
+    let limits = Limits {
+        handshakes: 20,
+        ..Limits::default()
+    };
+    let mut s = server(limits);
+    let mut all: Vec<_> = (0..50).map(|_| client(0)).collect();
+    let mut connected = 0;
+    for now in (0..60_000).step_by(200) {
+        // All datagrams of one moment cross each other.
+        let mut sent = Vec::new();
+        for (port, c) in (0..).zip(&mut all) {
+            c.poll(now);
+            sent.extend(core::iter::from_fn(|| c.transmit()).map(|d| (port, d)));
+        }
+        for (port, d) in sent {
+            s.receive(port, &d, now);
+        }
+        s.poll(now);
+        while let Some((port, d)) = s.transmit() {
+            all[port as usize].receive(&d, now);
+        }
+        for c in &mut all {
+            while let Some(e) = c.event() {
+                connected += usize::from(e == ClientEvent::Connected);
+            }
+        }
+    }
+    assert_eq!((connected, s.len()), (50, 50));
+}
+
+/// Else somebody could record the cookies of many addresses and use all of them later.
+#[test]
+fn a_recorded_cookie_soon_has_no_use() {
+    for (wait, good) in [(0, true), (59_000, true), (119_000, false)] {
+        let (mut s, mut c, start) = (server(Limits::default()), client(0), 50_000);
+        s.receive(1, &c.transmit().unwrap(), start);
+        c.receive(&s.transmit().unwrap().1, 0);
+        s.receive(1, &c.transmit().unwrap(), start + wait);
+        let answer = s.transmit().unwrap().1;
+        assert_eq!(answer[13] != 3, good, "after {wait} ms");
+    }
+}

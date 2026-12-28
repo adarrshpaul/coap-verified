@@ -508,3 +508,32 @@ fn the_cookie_of_both_versions_comes_before_large_answers() {
     assert_eq!(answer(&mut s), 0);
     assert_eq!(s.next_deadline(), None);
 }
+
+/// Strangers with hellos of DTLS 1.3, and a device with a shared key.
+#[test]
+fn hellos_with_certificates_do_not_stop_devices_with_keys() {
+    let ca = authority();
+    let own = ca.certificate(&server_params(), &Key::p256(2));
+    let few = Limits {
+        handshakes: 5,
+        ..Limits::default()
+    };
+    let s = DtlsServer::new(few, |_: &[u8]| Some(KEY.to_vec()), 0).unwrap();
+    let mut s = s.with_certificate(&own, None).unwrap();
+    let mut stranger = DtlsClient::with_certificate("coap.example", &ca.roots(), None, 0).unwrap();
+    let strange: Vec<_> = std::iter::from_fn(|| stranger.transmit()).collect();
+    let mut c = DtlsClient::new(b"lamp", KEY, 0).unwrap();
+    for now in 0..5 {
+        for port in 1000..1010 {
+            strange.iter().for_each(|d| s.receive(port, d, now));
+        }
+        while s.transmit().is_some() {}
+        while let Some(d) = c.transmit() {
+            s.receive(1, &d, now);
+        }
+        while let Some((_, d)) = s.transmit() {
+            c.receive(&d, now);
+        }
+    }
+    assert_eq!(c.event(), Some(ClientEvent::Connected));
+}

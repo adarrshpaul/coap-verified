@@ -76,6 +76,9 @@ pub mod endpoint;
 #[cfg(feature = "group")]
 pub mod group;
 #[cfg(feature = "alloc")]
+#[doc(hidden)]
+pub mod hello;
+#[cfg(feature = "alloc")]
 mod json;
 #[cfg(feature = "alloc")]
 pub mod multipart;
