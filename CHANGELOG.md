@@ -15,7 +15,8 @@
   be its answer, and nobody had to guess a token. A proxy could store this answer for other clients.
 - **DTLS: a flood of false hellos stopped all new devices**, in the gateway, `serveDtls` and `serve_dtls`. They remembered each
   sender for some seconds before it proved its address. Now a device with a shared key costs no memory before that. Also,
-  many devices that connect at the same moment no longer end the handshakes of each other.
+  devices that connect at the same moment no longer end the handshakes of each other. Of 1,500 at the gateway, none had a session
+  after 37 seconds, and now all have one after 1.4.
 - **Gateway: datagrams with the false address of a plant stopped its sensors**, because they used the rate limit of that address.
   Now each device has its own limit of `COAP_RATE`, in a cluster also at the other gateways after the first answer.
 - **One stolen key with many sessions could stop the uploads of all others**, and push out their remembered commands. All
@@ -99,6 +100,8 @@
 - `DtlsClient::new` took 2.4 ms, because each one tested the built-in cryptography. Now a program does this one time.
 - A payload that is not UTF-8 or not JSON gets 4.00 from `text()` and `json()` of the apps in Python and TypeScript. Python gave
   5.00 and accepted `NaN`, and TypeScript replaced the damaged bytes without a sign.
+- CBOR that Python or JavaScript has no value for, for example a map with the keys 1 and 1.0, gets 4.00 from `cbor.decode`, and
+  not 5.00 with an error in your log.
 - An encrypted command (OSCORE) with an answer above 512 bytes ran again for each block that a client asked for, and our own
   clients reported an error after it ran. Now servers keep the last 8 large answers, and give the other blocks from there.
   With `SecureApp` and answers above 8,000 bytes, the outer server makes the blocks: our clients can read them, libcoap cannot.

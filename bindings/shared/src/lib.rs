@@ -35,7 +35,7 @@ pub(crate) fn wrong(text: impl Into<String>) -> Error {
     }
 }
 
-fn bad_request(text: impl ToString) -> Error {
+pub fn bad_request(text: impl ToString) -> Error {
     Error {
         text: text.to_string(),
         code: Some("4.00"),
