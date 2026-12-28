@@ -117,6 +117,18 @@
 - The feature `dtls` stopped the program if it ran in the first second after the clock started, for example in Node.
 - `senml` in JSON changed integers outside the range of `i64` to floating-point numbers, in fields that RFC 8428 does not
   define. Now it keeps all integers that CBOR can write.
+- Proxy: after a server started again, its observations never came back while one client still observed.
+- Telemetry: a measurement that is too large for the service gets 4.13. Before, the device got 5.03 and sent it again and again.
+  For Kinesis, the limit is now 1 MB and not 4 MB: a stream takes 1 MiB for one record by default, and by the documentation of
+  AWS, one larger record is an error of the whole call, with the measurements of other devices. If your stream has a higher
+  limit, set `maxBytes` or `max_bytes` of the sink.
+- Directory: each renewal of a registration sent the full lists to all observers of a lookup. Now only a change does. And a
+  registration above the memory limit is refused before the memory is used.
+- TypeScript: a state that is good for more than 24 days made `observe` and `serveProxy` run a timer each millisecond.
+- Python: a handler, `permit` or a telemetry service that raises `asyncio.CancelledError` gave the client no answer, and its
+  request kept its place for 4 minutes. And `PubSubSink` waits 30 seconds for all records of a call, not for each one.
+- An error in `onConnect` ended the Node program. In Python, the error of `on_connect` lost the messages after it.
+- TypeScript and Python: a path with a space or a letter such as "ü" made `/.well-known/core` invalid. Now it is encoded.
 - A payload in GET, DELETE or 2.03 (Valid) is ignored, as RFC 7252 section 5.5 says. Before, your program got it.
   `Endpoint` and `Connection` now answer 4.00 to a GET or DELETE with a payload in several blocks.
 

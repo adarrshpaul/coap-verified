@@ -270,6 +270,30 @@ test('a state that is stale at once does not make the client ask all the time', 
   }
 });
 
+test('a state that is good for months does not keep the client and the proxy busy', async (t) => {
+  const use = closer(t);
+  const app = new CoapApp();
+  const months = new Uint8Array(4).fill(255);
+  app.get('/serial', () => new CoapResponse('7', { options: [[14, months]] }), { obs: true });
+  const server = use(await serveUdp(app, { port: 0 }));
+  const proxy = use(await serveProxy({ port: 0, allowInternal: true }));
+  // Node warns each time a timer is too long, and then runs it at once.
+  const warnings = [];
+  const note = (warning) => warnings.push(warning.name);
+  process.on('warning', note);
+  t.after(() => process.off('warning', note));
+  const direct = use(await connect(`coap://127.0.0.1:${server.port}`));
+  await next(direct.observe('/serial'), '7');
+  await sleep(50);
+  assert.equal(warnings.length, 0, 'the client');
+  direct.close();
+  const through = use(await connect(`coap://127.0.0.1:${proxy.port}`, { proxy: true }));
+  await next(through.observe(`coap://127.0.0.1:${server.port}/serial`), '7');
+  through.close();
+  await sleep(50);
+  assert.equal(warnings.length, 0, 'the proxy');
+});
+
 test('an encrypted observation goes on after the server starts again', async (t) => {
   t.mock.method(Math, 'random', () => -0.49); // waits 0.1 s and not 5 to 15 s
   const use = closer(t);
@@ -455,9 +479,12 @@ test('the directory: registration, observed lookup, end, and two owners', async 
   const core = await viewer.get('/.well-known/core');
   assert.match(Buffer.from(core.payload).toString(), /core\.rd/);
   assert.equal((await viewer.post('/.well-known/rd?ep=x')).code, '4.04', 'closed by default');
-  // Two seconds without a renewal.
-  assert.equal((await device.post('/rd?ep=short&lt=1&base=coap://192.0.2.2', '</s>;rt="light"', { contentFormat: 40 })).code, '2.01');
+  const short = await device.post('/rd?ep=short&lt=3600&base=coap://192.0.2.2', '</s>;rt="light"', { contentFormat: 40 });
+  assert.equal(short.code, '2.01');
   assert.ok((await links.next()).value.response.payload.length > 0);
+  // This changes no link, but its new end counts.
+  const place = short.options.filter(([n]) => n === 8).map(([, v]) => Buffer.from(v).toString()).join('/');
+  assert.equal((await device.post(`/${place}?lt=1`)).code, '2.04');
   assert.equal((await links.next()).value.response.payload.length, 0, 'the end of a registration reaches the observer');
 });
 

@@ -930,3 +930,22 @@ fn observations_with_different_hop_limits_all_end() {
         assert_eq!(net.servers["a"].0.observers().count(), 0, "round {round}");
     }
 }
+
+/// A server that starts again forgets its observers. The proxy is a client of it, so it must observe
+/// again when the state is older than Max-Age (RFC 7641 sections 3.3.1 and 5).
+#[test]
+fn an_observation_goes_on_after_the_server_starts_again() {
+    let mut net = Net::new(settings());
+    let observe = || get("coap://a/x").option(N::OBSERVE, &[]);
+    net.server("a", |_| text("1").option(N::OBSERVE, &[]));
+    net.send(1, observe());
+    let other = net.send(2, observe());
+    net.server("a", |_| text("2").option(N::OBSERVE, &[]));
+    net.wait(60_000);
+    let id = net.send(1, observe());
+    assert_eq!(net.result(id).unwrap().payload, b"2");
+    assert_eq!(net.servers["a"].0.observers().count(), 1);
+    net.change("a", &text("3"));
+    assert_eq!(net.result(id).unwrap().payload, b"3");
+    assert_eq!(net.result(other).unwrap().payload, b"3");
+}

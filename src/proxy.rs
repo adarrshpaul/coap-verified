@@ -175,6 +175,8 @@ struct Upstream<T> {
     observe: bool,
     /// The server accepted that.
     live: bool,
+    /// No notification came in the Max-Age of the last one: the server can have lost the observation.
+    stale: bool,
     /// Others can use the response.
     shared: bool,
     /// The request had the tag of the stored response.
@@ -424,7 +426,7 @@ impl<P: Ord + Clone + core::hash::Hash, T: Ord + Clone> Proxy<P, T> {
             !own && !(shared && *n == N::ETAG)
         });
         let key = Key::new(server, request.method, &options, &request.payload);
-        let live = self.live.contains_key(&key);
+        let live = self.live(&key).is_some();
         if shared && (live || !waiter.observe) {
             if let Some(response) = self.cache.fresh(&key, now) {
                 return self.answer(&key, waiter, &response, now);
@@ -446,6 +448,7 @@ impl<P: Ord + Clone + core::hash::Hash, T: Ord + Clone> Proxy<P, T> {
             waiters: vec![waiter],
             observers: BTreeSet::new(),
             live: false,
+            stale: false,
             shared,
             tagged: false,
             old: false,
@@ -520,10 +523,21 @@ impl<P: Ord + Clone + core::hash::Hash, T: Ord + Clone> Proxy<P, T> {
                 ClientEvent::TimedOut(id) => {
                     self.fail(server, id, &too_late(), now);
                 }
-                // Each client finds this with the Max-Age of the last notification.
-                ClientEvent::Stale(_) => {}
+                // Each client finds this with the Max-Age of the last notification, and asks again.
+                ClientEvent::Stale(id) => {
+                    if let Some(up) = self.upstream.get_mut(&(server.clone(), id.0)) {
+                        up.stale = true;
+                    }
+                }
             }
         }
+    }
+
+    /// The observation at the server that a new client can share.
+    fn live(&self, key: &Key<T>) -> Option<u64> {
+        let number = *self.live.get(key)?;
+        let up = self.upstream.get(&(key.target.clone(), number))?;
+        (!up.stale).then_some(number)
     }
 
     fn take(&mut self, server: &T, number: u64) -> Option<Upstream<T>> {
@@ -595,6 +609,7 @@ impl<P: Ord + Clone + core::hash::Hash, T: Ord + Clone> Proxy<P, T> {
         let waiters = core::mem::take(&mut up.waiters);
         if accepted && response.code.class == 2 {
             up.live = true;
+            up.stale = false;
             let key = up.key.clone();
             // Two requests can observe the same resource, if a change came between them. One is
             // enough, and nobody would end the other.
@@ -677,7 +692,7 @@ impl<P: Ord + Clone + core::hash::Hash, T: Ord + Clone> Proxy<P, T> {
                 .option_uint(N::MAX_AGE, max_age(response) as u32),
             None => response.clone(),
         };
-        let live = self.live.get(key).copied().filter(|_| waiter.observe);
+        let live = self.live(key).filter(|_| waiter.observe);
         if live.is_some() {
             response = response.option(N::OBSERVE, &[]);
         }

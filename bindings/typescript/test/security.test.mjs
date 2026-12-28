@@ -94,7 +94,9 @@ test('a body above the limit is not read to its end', async () => {
 
 test('JSON that is not valid is a fault of the client, and each link attribute comes one time', async () => {
   const app = new CoapApp().post('/a', (r) => r.json(), { rt: 'x', title: 'A' }).get('/a', () => 1, { rt: 'x y', title: 'B', obs: true });
+  // A link has no spaces and only ASCII.
+  app.get('/küche 1/<x>', () => 1);
   const ask = (method, path, payload = '') => app.dispatch({ method, path, query: [], options: [], payload: Buffer.from(payload) });
   assert.equal((await ask(2, ['a'], '{')).code, '4.00');
-  assert.equal((await ask(1, ['.well-known', 'core'])).text(), '</a>;rt="x y";title="A";obs');
+  assert.equal((await ask(1, ['.well-known', 'core'])).text(), '</a>;rt="x y";title="A";obs,</k%C3%BCche%201/%3Cx%3E>');
 });

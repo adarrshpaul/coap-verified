@@ -322,7 +322,7 @@ export class CoapApp {
     const links = new Map<string, Attributes>();
     for (const { pattern, attributes } of this.#routes) {
       if (pattern.some((s) => s.startsWith(':'))) continue;
-      const path = `/${pattern.join('/')}`;
+      const path = `/${pattern.map(encodeURIComponent).join('/')}`;
       const all = links.get(path) ?? {};
       links.set(path, all);
       for (const [k, v] of Object.entries(attributes)) {

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import uuid
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Callable, Dict, Mapping, Optional, Tuple, Union
@@ -14,6 +15,8 @@ from ._values import Handle
 if TYPE_CHECKING:
     from ._app import App
     from .client import Client
+
+log = logging.getLogger("coap_verified")
 
 
 @dataclass(frozen=True)
@@ -213,7 +216,10 @@ class DtlsServer(UdpServer):
                 session = Session(detail or None, self._sender_of(id), "1.3" if event["version"] == 13 else "1.2")
                 self._sessions[id] = session
                 if self._on_connect:
-                    self._on_connect(session)
+                    try:
+                        self._on_connect(session)
+                    except Exception:
+                        log.exception("on_connect failed")
             elif kind == "moved":
                 old = self._sessions[id]
                 self._sessions[id] = Session(old.identity, self._sender_of(id), old.version)

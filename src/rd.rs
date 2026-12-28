@@ -152,14 +152,20 @@ pub struct Directory {
     names: BTreeMap<(String, String), u64>,
     bytes: usize,
     next: u64,
-    /// Grows with each change.
+    /// Grows with each request that changes or renews a registration.
     counter: u64,
+    /// Grows if the lookups change.
+    version: u64,
 }
 
 type Refused = Response;
 
 fn bad(text: &str) -> Refused {
     Response::error(Code::BAD_REQUEST, text)
+}
+
+fn full() -> Refused {
+    Response::error(Code::SERVICE_UNAVAILABLE, "the directory is full")
 }
 
 /// `scheme://authority`, and `true` for a link-local address.
@@ -290,17 +296,29 @@ impl Entry {
     }
 
     /// Makes the texts for the lookups. An error means that this entry is not possible.
-    fn build(mut self, id: u64, sender: &Sender, now: u64) -> Result<Registration, Refused> {
+    fn build(
+        mut self,
+        id: u64,
+        sender: &Sender,
+        now: u64,
+        max_bytes: usize,
+    ) -> Result<Registration, Refused> {
         let (origin, local) = origin(&self.base)?;
         self.link = None;
         if local {
             let link = sender.link.ok_or_else(|| bad("link-local base"))?;
             self.link = Some(link);
         }
-        let mut resources = Vec::new();
+        let (mut resources, mut texts) = (Vec::new(), 0);
         for link in links(&self.payload) {
             let link = link.map_err(|_| bad("invalid links"))?;
-            resources.push(rewrite(&link, origin)?);
+            let text = rewrite(&link, origin)?;
+            // A short link can make a long text.
+            texts += text.len() + 32;
+            if texts > max_bytes {
+                return Err(full());
+            }
+            resources.push(text);
         }
         let mut attributes = Vec::from([
             ("base", Some(self.base.as_str())),
@@ -315,7 +333,6 @@ impl Entry {
         let mut endpoint = String::new();
         write_link(&mut endpoint, &format!("/rd/{id:x}"), &attributes)
             .map_err(|_| bad("invalid parameter"))?;
-        let texts = resources.iter().map(|r| r.len() + 32).sum::<usize>();
         let own = self.owner.len() + self.payload.len() + 3 * endpoint.len();
         Ok(Registration {
             size: 512 + own + texts,
@@ -349,6 +366,7 @@ impl Directory {
             bytes: 0,
             next: seed >> 1,
             counter: seed >> 1,
+            version: 0,
         }
     }
 
@@ -359,9 +377,9 @@ impl Directory {
         "</rd-lookup/ep>;rt=core.rd-lookup-ep;ct=40"
     );
 
-    /// Grows with each change. If it is different, send the new lookups to the observers.
+    /// If it is different, send the new lookups to the observers. A renewal does not change it.
     pub fn version(&self) -> u64 {
-        self.counter
+        self.version
     }
 
     pub fn len(&self) -> usize {
@@ -462,7 +480,7 @@ impl Directory {
                 return Err(Response::error(Code::FORBIDDEN, text));
             }
         }
-        let new = entry.build(id, sender, now)?;
+        let new = entry.build(id, sender, now, self.settings.max_bytes)?;
         self.put(id, new, now)?;
         if id == self.next {
             self.next += 1;
@@ -472,10 +490,6 @@ impl Directory {
 
     /// Replaces `id`, and the registration with the same name.
     fn put(&mut self, id: u64, mut new: Registration, now: u64) -> Result<(), Refused> {
-        let full = || {
-            let text = "the directory is full";
-            Response::error(Code::SERVICE_UNAVAILABLE, text)
-        };
         let name = (new.entry.name.clone(), new.entry.sector.clone());
         let replaced = [Some(id), self.names.get(&name).copied()];
         let replaced = |other: &u64| replaced.contains(&Some(*other));
@@ -502,6 +516,13 @@ impl Directory {
             };
             self.remove(oldest);
         }
+        let renewed = self.registrations.get(&id).is_some_and(|old| {
+            old.expires > now
+                && old.entry.link == new.entry.link
+                && old.endpoint == new.endpoint
+                && old.resources == new.resources
+        });
+        self.version += u64::from(!renewed);
         if let Some(other) = self.names.get(&name).copied() {
             self.remove(other);
         }
@@ -582,7 +603,7 @@ impl Directory {
         let new = |name: &String| query.attributes.iter().any(|(n, _)| n == name);
         entry.attributes.retain(|(n, _)| !new(n));
         entry.attributes.extend(query.attributes.iter().cloned());
-        let new = entry.build(id, sender, now)?;
+        let new = entry.build(id, sender, now, self.settings.max_bytes)?;
         self.put(id, new, now)?;
         Ok(self.with_echo(Response::new(Code::CHANGED)))
     }
@@ -596,6 +617,7 @@ impl Directory {
         let (id, _) = self.own(id, request, sender)?;
         self.remove(id);
         self.counter += 1;
+        self.version += 1;
         Ok(self.with_echo(Response::new(Code::DELETED)))
     }
 

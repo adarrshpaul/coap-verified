@@ -409,11 +409,13 @@ def test_a_missing_secret_does_not_open_the_function():
 
 def test_bad_json_is_a_fault_of_the_client_and_each_link_attribute_comes_one_time():
     app = App()
+    # A link has no spaces and only ASCII.
+    app.get("/küche 1/<x>")(lambda _: "1")
     app.post("/a", rt="x", title="A")(lambda r: r.json())
     app.get("/a", rt="x y", title="B", obs=True)(lambda _: "1")
     ask = lambda method, path, payload=b"": asyncio.run(app._dispatch((method, path, [], [], payload)))  # noqa: E731
     assert ask(2, ["a"], b"{")[0] == 0x80
-    assert ask(1, [".well-known", "core"])[2] == b'</a>;rt="x y";title="A";obs'
+    assert ask(1, [".well-known", "core"])[2] == b'</k%C3%BCche%201/%3Cx%3E>,</a>;rt="x y";title="A";obs'
 
 
 @scenario
@@ -568,9 +570,12 @@ async def test_directory(use):
     await until(links, "")
     assert "core.rd" in (await viewer.get("/.well-known/core")).text()
     assert (await viewer.post("/.well-known/rd?ep=x")).code == "4.04", "closed by default"
-    short = await device.post("/rd?ep=short&lt=1&base=coap://192.0.2.2", '</s>;rt="light"', content_format=40)
+    short = await device.post("/rd?ep=short&lt=3600&base=coap://192.0.2.2", '</s>;rt="light"', content_format=40)
     assert short.code == "2.01"
     assert (await links.__anext__()).response.payload
+    # This changes no link, but its new end counts.
+    place = "/".join(v.decode() for n, v in short.options if n == 8)
+    assert (await device.post(f"/{place}?lt=1")).code == "2.04"
     # The end of a registration reaches the observer.
     await until(links, "")
 
@@ -648,6 +653,13 @@ async def test_proxy(use):
     assert (await a.get("coap://127.0.0.1:9/x")).code == "4.03", "permit says no"
     assert (await a.get("/x")).code == "4.04"
     assert (await a.get("http://127.0.0.1/x")).code == "5.05"
+
+    async def cancelled(*_):
+        raise asyncio.CancelledError
+
+    broken = use(await serve_proxy(port=0, allow_internal=True, permit=cancelled))
+    d = use(await connect(f"coap://127.0.0.1:{broken.port}", proxy=True))
+    assert (await asyncio.wait_for(d.get(f"{origin}/lamp"), 3)).code == "5.00"
     with pytest.raises(ValueError, match="insecure"):
         await serve_proxy("0.0.0.0", 0)
 
@@ -988,14 +1000,19 @@ async def test_a_store_that_fails_gives_an_answer_and_the_device_can_go_on_after
 
     app = App()
     app.get("/t")(lambda _: "x")
+
+    @app.get("/cancelled")
+    async def cancelled(_):
+        raise asyncio.CancelledError
+
     served = SecureApp(app, keys=lambda *_: DeviceKeys("c1", SECRET), store=Store())
     server = use(await served.serve_udp(port=0, verify_addresses=False))
     client = use(await connect(f"coap://127.0.0.1:{server.port}", keys=ClientKeys(SECRET, b"c1", Numbers())))
     await client.get("/t")
-    down.append(1)
-    # More than one device can have open at the same time.
-    for _ in range(80):
-        with pytest.raises(RequestError, match=r"unprotected.*5\.00"):
-            await client.get("/t")
-    down.clear()
+    for path in "/t", "/cancelled":
+        down[:] = [1] if path == "/t" else []
+        # More than one device can have open at the same time.
+        for _ in range(80):
+            with pytest.raises(RequestError, match=r"unprotected.*5\.00"):
+                await client.get(path)
     assert (await client.get("/t")).text() == "x"

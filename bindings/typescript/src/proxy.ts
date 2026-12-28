@@ -2,7 +2,7 @@ import { createSocket, type Socket } from 'node:dgram';
 import { lookup } from 'node:dns/promises';
 import { isIP, isIPv6 } from 'node:net';
 import { CoapRequest, CoapResponse, type RawRequest } from './app.js';
-import { now } from './engine.js';
+import { delay, now } from './engine.js';
 import { toPlain } from './sealed.js';
 import { isLoopback } from './udp.js';
 import { call, Handle, random, toCore } from './values.js';
@@ -191,7 +191,7 @@ export async function serveProxy(options: ProxyOptions = {}): Promise<ProxyServe
       }
     }
     clearTimeout(timer);
-    if (at !== null && at !== undefined) timer = setTimeout(() => run('poll'), Math.max(at - now(), 1));
+    if (at !== null && at !== undefined) timer = setTimeout(() => run('poll'), delay(at));
   };
 
   clients.on('message', (bytes, from) => run('client', `${from.port} ${from.address}`, bytes));

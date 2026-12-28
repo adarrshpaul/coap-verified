@@ -1,6 +1,8 @@
 import asyncio
+import concurrent.futures
 import json
 import threading
+from unittest.mock import patch
 
 from coap_verified import App, decode, encode
 from coap_verified.telemetry import IotCoreSink, KinesisSink, PubSubSink, Telemetry
@@ -43,6 +45,9 @@ def test_failures_and_limits():
         sink = Sink(RuntimeError("down"))
         sink.go.set()
         assert await asyncio.gather(*(Telemetry(sink, wait=0).add(record(i)) for i in range(3))) == [False] * 3
+        # For example if somebody closed the client of the service.
+        sink.result = concurrent.futures.CancelledError()
+        assert not await asyncio.wait_for(Telemetry(sink, wait=0).add(record(1)), 2)
         sink.result, sink.max_bytes = None, 1000
         t = Telemetry(sink, wait=0, max_pending=3000)
         assert not await t.add(record(1, "x" * 1000))
@@ -79,6 +84,42 @@ def test_the_sinks():
             return Future()
 
     assert PubSubSink(Publisher(), "t").send([record(0), record(1)]) == [True, False]
+
+
+def test_one_large_measurement_does_not_make_the_call_for_all_others_fail():
+    class Kinesis:
+        def put_records(self, StreamName, Records):
+            # As the documentation of AWS describes it: one record has no error of its own for its size.
+            if any(len(r["Data"]) + len(r["PartitionKey"]) > 1024 * 1024 for r in Records):
+                raise RuntimeError("InvalidArgumentException")
+            return {"Records": [{"SequenceNumber": "1"} for _ in Records]}
+
+    async def main():
+        t = Telemetry(KinesisSink(Kinesis(), "s"), wait=0.001)
+        assert await asyncio.gather(t.add(record(0)), t.add(record(1, "A" * 1024 * 1024))) == [True, False]
+        # The device must not send it again and again.
+        app = App()
+        app.post("/t")(Telemetry(KinesisSink(Kinesis(), "s"), wait=0, anonymous=True).handler)
+        assert decode(await app.handle(encode(0, 2, 1, b"", [(11, b"t")], bytes(900_000))))[1] == 0x8D
+
+    asyncio.run(main())
+
+
+def test_pubsub_waits_30_seconds_for_all_and_not_for_each():
+    clock = [0.0]
+
+    class Publisher:
+        def publish(self, topic, data, **attributes):
+            class Future:
+                def result(self, timeout):
+                    clock[0] += timeout
+                    raise TimeoutError
+
+            return Future()
+
+    with patch("coap_verified.telemetry.time.monotonic", lambda: clock[0]):
+        assert PubSubSink(Publisher(), "t").send([record(i) for i in range(5)]) == [False] * 5
+    assert clock[0] <= 30
 
 
 def test_the_handler():

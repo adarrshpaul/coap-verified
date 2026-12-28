@@ -2,7 +2,7 @@ import { networkInterfaces } from 'node:os';
 import { isIPv6 } from 'node:net';
 import { CoapApp, CoapResponse, type CoapAppOptions, type Host, type RawRequest, type Sender } from './app.js';
 import { CoapClient, connect } from './client.js';
-import { now } from './engine.js';
+import { delay, now } from './engine.js';
 import { parseCode, uint } from './message.js';
 import { toCoap, toPlain } from './sealed.js';
 import { call, Handle, random, toCore } from './values.js';
@@ -154,7 +154,7 @@ export class ResourceDirectory extends CoapApp {
     clearTimeout(this.#timer);
     const at: number | null = this.hosts.size ? this.#directory.call('deadline', now()) : null;
     if (at === null) return;
-    this.#timer = setTimeout(() => this.#update(), Math.min(Math.max(at - now(), 1), 2 ** 31 - 1));
+    this.#timer = setTimeout(() => this.#update(), delay(at));
     this.#timer.unref();
   }
 }
@@ -261,6 +261,6 @@ export class Registration {
     }
     const at: number | null = this.#closed ? null : this.#device.call('deadline');
     if (at === null) return;
-    this.#timer = setTimeout(() => void this.#run(), Math.min(Math.max(at - now(), 1), 2 ** 31 - 1));
+    this.#timer = setTimeout(() => void this.#run(), delay(at));
   }
 }

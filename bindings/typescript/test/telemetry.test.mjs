@@ -38,6 +38,19 @@ test('Kinesis stores a part of a call', async () => {
   assert.deepEqual([input.StreamName, input.Records[2].PartitionKey, parse(input.Records[2].Data).id], ['s', 'd2', '2']);
 });
 
+test('one large measurement does not make the call for all others fail', async () => {
+  // As the documentation of AWS describes it: one record has no error of its own for its size.
+  const putRecords = async ({ Records }) => {
+    if (Records.some((r) => r.Data.length + r.PartitionKey.length > 1024 * 1024)) throw new Error('InvalidArgumentException');
+    return { Records: Records.map(() => ({ SequenceNumber: '1' })) };
+  };
+  const t = new Telemetry(kinesisSink({ putRecords }, 's'), { waitMs: 1 });
+  assert.deepEqual(await Promise.all([t.add(record(0)), t.add(record(1, 'A'.repeat(1024 * 1024)))]), [true, false]);
+  // The device must not send it again and again.
+  const request = { identity: 'd', path: '/t', payload: new Uint8Array(900_000), option: () => undefined };
+  assert.equal((await t.handler(request)).code, '4.13');
+});
+
 test('one refused Pub/Sub message, a failed Event Hubs call, a queue', async (c) => {
   c.mock.method(console, 'error', () => {});
   const topic = { publishMessage: async ({ data }) => (parse(data).id === '1' ? Promise.reject(new Error('no')) : 'id') };

@@ -214,6 +214,30 @@ fn section_5_3_1_an_update_changes_only_what_it_names() {
     assert_eq!(r.code, Code::BAD_REQUEST);
 }
 
+/// Each device renews its registration again and again. The observers of a lookup got the full list
+/// each time.
+#[test]
+fn a_renewal_is_no_change_of_the_lookups() {
+    let mut d = directory();
+    let register = "/rd?ep=a&lt=100";
+    let place = location(&post(&mut d, register, "</x>", &ALICE, 0));
+    let mut version = d.version();
+    post(&mut d, &place, "", &ALICE, 50_000);
+    post(&mut d, register, "</x>", &ALICE, 60_000);
+    assert_eq!(d.version(), version);
+    // The base, the links, and a registration that was over: the lookups are different.
+    let moved = format!("{place}?base=coap://192.0.2.7");
+    for (uri, links, now) in [
+        (&moved[..], "", 70_000),
+        (register, "</y>", 80_000),
+        (register, "</y>", 900_000),
+    ] {
+        post(&mut d, uri, links, &ALICE, now);
+        assert_ne!(d.version(), version, "{uri} {now}");
+        version = d.version();
+    }
+}
+
 #[test]
 fn section_5_3_2_removal() {
     let mut d = directory();
@@ -406,9 +430,17 @@ fn the_memory_has_limits() {
     // Registrations that ended make space.
     assert_eq!(new(&mut d, "g", &BOB, 10_000), Code::CREATED);
     assert_eq!(d.len(), 5);
-    let large = format!("</{}>", "x".repeat(6_000));
-    let r = post(&mut d, "/rd?ep=g", &large, &BOB, 10_000);
-    assert_eq!(r.code, Code::SERVICE_UNAVAILABLE);
+    // Short links with a long base need much more memory than the message. It stops at the limit, so it
+    // does not see the fault at the end.
+    let base = format!("/rd?ep=g&base=coap://{}", "x".repeat(200));
+    let short = "</>,".repeat(100) + "fault";
+    for (uri, large) in [
+        ("/rd?ep=g", format!("</{}>", "x".repeat(6_000))),
+        (&base[..], short),
+    ] {
+        let r = post(&mut d, uri, &large, &BOB, 10_000);
+        assert_eq!(r.code, Code::SERVICE_UNAVAILABLE);
+    }
     let kept = get(&mut d, "/rd-lookup/res?ep=g", 10_000);
     assert_eq!(
         kept, "<coap://[2001:db8::2]:61616/t>",

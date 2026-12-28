@@ -130,7 +130,10 @@ class ProxyServer:
     async def _forward(self, a: Dict[str, Any]) -> None:
         try:
             found = await self._route(a)
-        except Exception:
+        except (Exception, asyncio.CancelledError):
+            # `permit` can also raise CancelledError. Only `close` cancels this task.
+            if self._closed:
+                raise
             log.exception("CoAP proxy failed")
             found = Response(code="5.00")
         if isinstance(found, str):

@@ -4,11 +4,8 @@ import { isIPv6 } from 'node:net';
 import * as core from '#wasm-dtls';
 import type { CoapApp, Sender } from './app.js';
 import type { Certificates, ClientSocket, SharedKey } from './client.js';
-import { Engine, now } from './engine.js';
+import { delay, Engine, now } from './engine.js';
 import type { UdpOptions, UdpServer } from './udp.js';
-
-/** `setTimeout` runs at once if the time is more than 2^31 - 1. */
-const delay = (at: number) => Math.min(Math.max(at - now(), 1), 2 ** 31 - 1);
 
 class HandshakeError extends Error {
   override readonly name = 'HandshakeError';
@@ -167,7 +164,9 @@ export async function serveDtls(app: CoapApp, options: DtlsOptions = {}): Promis
       if (kind === 'connected') {
         const [identity, from] = [detail as string, senderOf(session)];
         sessions.set(id, { identity, from });
-        options.onConnect?.({ ...(identity && { identity }), from, version: version === 13 ? '1.3' : '1.2' });
+        const device = { ...(identity && { identity }), from, version: version === 13 ? '1.3' : '1.2' } as const;
+        // An error in it, also a later one, must not stop the server.
+        (async () => options.onConnect?.(device))().catch((error) => console.error('onConnect failed', error));
       }
       if (kind === 'moved') {
         sessions.get(id)!.from = senderOf(session);

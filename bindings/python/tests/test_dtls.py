@@ -159,6 +159,21 @@ async def test_shared_key_with_large_bodies_and_observation(use, pki):
 
 
 @scenario
+async def test_an_error_in_on_connect_does_not_stop_the_server(use, pki):
+    seen, errors = [], []
+    asyncio.get_running_loop().set_exception_handler(lambda _, context: errors.append(context))
+
+    def connected(session):
+        seen.append(session)
+        raise RuntimeError("no place for the log")
+
+    server = use(await Lamp().app.serve_dtls(port=0, devices={"lamp-7": KEY}, on_connect=connected))
+    client = use(await connect(f"coaps://127.0.0.1:{server.port}", dtls=SharedKey("lamp-7", KEY)))
+    assert await who(client) == "lamp-7"
+    assert (len(seen), errors) == (1, [])
+
+
+@scenario
 async def test_certificates_of_both_sides(use, pki):
     seen = []
     server = use(await Lamp().app.serve_dtls(

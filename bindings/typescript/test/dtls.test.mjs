@@ -103,6 +103,18 @@ test('a shared key: requests, large bodies, the identity and observation', async
   await values.return();
 });
 
+test('an error in onConnect does not stop the server', async (t) => {
+  const log = t.mock.method(console, 'error', () => {});
+  const use = closer(t);
+  const onConnect = async () => {
+    throw new Error('no place for the log');
+  };
+  const server = use(await serveDtls(lamp().app, { port: 0, devices: { 'lamp-7': KEY }, onConnect }));
+  const client = use(await connect(`coaps://127.0.0.1:${server.port}`, { dtls: { identity: 'lamp-7', key: KEY } }));
+  assert.equal(text(await client.get('/who')), 'lamp-7');
+  assert.equal(log.mock.callCount(), 1);
+});
+
 test('certificates: both sides know the other one', async (t) => {
   const use = closer(t);
   const server = use(await serveDtls(lamp().app, { port: 0, certificate: own, clientCa: ca, devices: { 'lamp-7': KEY } }));
