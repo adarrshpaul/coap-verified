@@ -2,7 +2,7 @@
 //! loses, doubles and reorders datagrams. In half of the runs, it also does what other libraries
 //! do: it cuts the messages of the handshake in different pieces, and puts them in other datagrams,
 //! each time they are sent. After that, the network is good. Then each handshake must end, and all
-//! messages must arrive.
+//! messages must arrive. All the time, somebody sends false records to the sides that are connected.
 //!
 //! `SEEDS=100000 cargo test --release -p coap-verified-dtls --features rcgen --test network`
 #![cfg(feature = "rcgen")]
@@ -123,6 +123,26 @@ fn repack(datagrams: Vec<Vec<u8>>, r: &mut Random, next: &mut u64) -> Vec<Vec<u8
     out
 }
 
+/// A record of somebody who does not know the keys.
+fn false_record(r: &mut Random) -> Vec<u8> {
+    let kind = [20, 21, 22, 22, 22, 23, 25, 26, 0x2c, 0x2e, 0x3f][r.below(11)];
+    let len = [2, 13, 40][r.below(3)];
+    let mut body: Vec<u8> = (0..len).map(|_| r.below(256) as u8).collect();
+    if kind == 22 && len > 12 {
+        // A whole message: kind, length, number, offset, length of this piece.
+        let of_a_handshake = [0, 1, 2, 4, 5, 9, 10, 11, 14, 16, 20, 24][r.below(12)];
+        let size = len as u8 - 12;
+        let head = [of_a_handshake, 0, 0, size, 0, r.below(12) as u8];
+        body[..6].copy_from_slice(&head);
+        body[6..12].copy_from_slice(&[0, 0, 0, 0, 0, size]);
+    }
+    let mut record = vec![kind, 0xfe, 0xfd, 0, [0, 0, 1, 2, 3][r.below(5)]];
+    record.extend([0, 0, 0, 0, r.below(256) as u8, r.below(256) as u8]);
+    record.extend((body.len() as u16).to_be_bytes());
+    record.extend(body);
+    record
+}
+
 struct Network {
     r: Random,
     repacks: bool,
@@ -215,6 +235,12 @@ fn run(kind: &str, seed: u64) -> Result<(), String> {
                 s.dtls.send_application_data(&message).map_err(e)?;
             }
             s.dtls.handle_timeout(now).map_err(e)?;
+            if s.connected && network.r.below(8) == 0 {
+                let record = false_record(&mut network.r);
+                s.dtls
+                    .handle_packet(&record)
+                    .map_err(|e| format!("side {i}: {e} after the false record {record:02x?}"))?;
+            }
         }
         sent += u8::from(numbered);
         while let Some(i) = network.datagrams.iter().position(|(at, ..)| *at <= now) {

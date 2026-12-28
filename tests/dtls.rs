@@ -525,3 +525,51 @@ fn a_second_hello_in_pieces_connects() {
         assert!(connected, "{now}");
     }
 }
+
+#[test]
+fn a_late_copy_of_the_hello_does_not_take_the_messages_of_a_new_session() {
+    let (mut s, mut c) = (server(Limits::default()), client(0));
+    let mut hellos = Vec::new();
+    while s.is_empty() {
+        while let Some(d) = c.transmit() {
+            s.receive(1, &d, 0);
+            hellos.extend((d[13] == 1).then_some(d));
+        }
+        while let Some((_, d)) = s.transmit().filter(|_| s.is_empty()) {
+            c.receive(&d, 0);
+        }
+    }
+    // The last messages of the server get lost, and then copies of the hellos arrive.
+    while s.transmit().is_some() {}
+    hellos.iter().for_each(|d| s.receive(1, d, 10));
+    assert_eq!(s.transmit(), None);
+    let Some(ServerEvent::Connected(id, _)) = s.event() else {
+        panic!("not connected");
+    };
+    let later = c.next_deadline().unwrap();
+    c.poll(later);
+    run(&mut s, &mut c, 1, later);
+    assert_eq!(c.event(), Some(ClientEvent::Connected));
+    assert!(works(&mut s, &mut c, id, 1, later));
+    // A device that restarts with the same random numbers can connect again.
+    s.receive(1, &hellos[0], later + 5000);
+    assert!(s.transmit().is_some());
+}
+
+/// Without the alert, it repeats its hello for a minute (RFC 5246 section 7.4.1.3).
+#[test]
+fn a_device_without_a_common_cipher_gets_an_alert() {
+    let (mut s, mut c) = (server(Limits::default()), client(0));
+    s.receive(1, &c.transmit().unwrap(), 0);
+    c.receive(&s.transmit().unwrap().1, 0);
+    let mut hello = c.transmit().unwrap();
+    // After the version, the random numbers, no session ID and the cookie.
+    let ciphers = 25 + 35 + 1 + 32;
+    let len = usize::from(hello[ciphers + 1]);
+    hello[ciphers + 2..][..len].fill(0xee);
+    s.receive(1, &hello, 0);
+    let (_, alert) = s.transmit().unwrap();
+    assert_eq!((alert[0], &alert[13..]), (21, &[2, 40][..]));
+    c.receive(&alert, 0);
+    assert_eq!(c.event(), Some(ClientEvent::Closed));
+}

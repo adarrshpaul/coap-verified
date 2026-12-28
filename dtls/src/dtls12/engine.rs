@@ -1171,8 +1171,17 @@ impl Engine {
         }
     }
 
-    /// Ask the application about the certificates of the peer. If they are not good, the peer
-    /// gets an alert, and the timers stop. There are no keys yet, so the alert is not encrypted.
+    /// The peer gets an alert, and the timers stop. There are no keys yet, so the alert is not
+    /// encrypted. Do not use it before the peer returned its cookie.
+    pub fn refuse(&mut self, description: u8) -> Result<(), Error> {
+        self.abort();
+        self.create_record(ContentType::Alert, 0, false, |body| {
+            body.push(2); // fatal
+            body.push(description);
+        })
+    }
+
+    /// Ask the application about the certificates of the peer.
     pub fn check_peer(&mut self, certificates: &[Buf]) -> Result<(), Error> {
         let Some(verifier) = self.config.certificate_verifier() else {
             return Ok(());
@@ -1181,11 +1190,7 @@ impl Engine {
         if verifier.verify(&chain) {
             return Ok(());
         }
-        self.abort();
-        self.create_record(ContentType::Alert, 0, false, |body| {
-            body.push(2); // fatal
-            body.push(42); // bad_certificate
-        })?;
+        self.refuse(42)?; // bad_certificate
         Err(Error::CertificateError(crate::CertificateError::Refused))
     }
 
@@ -1253,9 +1258,8 @@ impl Engine {
         self.transcript.clear();
         // Per RFC 6347 §4.2.2, the next ClientHello (with cookie) has message_seq=1.
         // We keep peer_handshake_seq_no at 1 (already incremented after first ClientHello).
-        // Clear queued incoming handshakes so the next ClientHello (with cookie)
-        // isn't rejected as a duplicate of the first ClientHello (without cookie).
-        self.queue_rx.clear();
+        // The queue keeps the pieces of the next ClientHello that came too early.
+        self.purge_handled_queue_rx();
         // Note: Don't clear flight_saved_records here - the HelloVerifyRequest should
         // still be resendable via timeout until we receive the valid ClientHello with cookie.
         // The flight_begin(4) call when processing the cookie-bearing ClientHello will

@@ -446,7 +446,8 @@ pub enum ServerEvent {
 struct Handshake {
     link: Link,
     started: u64,
-    /// From the hello. A device that restarts has a new one.
+    /// From the hello. A device that restarts has a new one. Empty before the first piece of a hello
+    /// in pieces arrives.
     random: Vec<u8>,
     /// The device returned the cookie, so it receives at its address.
     verified: bool,
@@ -455,6 +456,8 @@ struct Handshake {
 
 struct Session<P> {
     link: Link,
+    /// From the hello.
+    random: Vec<u8>,
     address: P,
     /// The address of the handshake.
     proven: P,
@@ -538,6 +541,17 @@ fn connection_id(datagram: &[u8]) -> Option<ConnectionId> {
 /// A record of DTLS 1.3 with its short header, or one of an epoch with keys.
 fn is_encrypted(datagram: &[u8]) -> bool {
     datagram.first().is_some_and(|b| b & 0xe0 == 0x20) || datagram.get(3..5) != Some(&[0, 0])
+}
+
+/// Shows the hellos before this one to a new server, because it counts the messages. The device has
+/// the answers. Here, they show which cookie is correct.
+fn recall(h: &mut Handshake, hello: &Hello, now: Instant) {
+    h.random = hello.random.to_vec();
+    for earlier in hello.before() {
+        let (out, _) = h.link.step(now, |d| d.handle_packet(&earlier));
+        let mut questions = out.datagrams.iter().filter_map(|d| d.get(28..));
+        h.verified |= questions.any(|c| is_same(c, hello.cookie));
+    }
 }
 
 impl<P: Clone + Eq + Hash> DtlsServer<P> {
@@ -652,18 +666,32 @@ impl<P: Clone + Eq + Hash> DtlsServer<P> {
             self.step(id, Some(from), now, |d| d.handle_packet(datagram));
             return;
         }
-        let pending = self.handshakes.contains_key(&from);
-        if is_hello(datagram) || pending {
+        let session = self.by_address.get(&from).copied();
+        if is_hello(datagram) {
+            let hello = Hello::parse(datagram);
+            let open = session.and_then(|id| self.sessions.get(&id));
+            // A late copy of the hello of this session must not start a new handshake. It would take
+            // the last messages of the old one, if the device must repeat them. Some devices restart
+            // with the same random numbers, so this is only for the first seconds.
+            let is_new = |s: &Session<P>| now.saturating_sub(s.last_used) < HANDSHAKE_IS_SLOW;
+            let copy = |(s, h): (&Session<P>, Hello)| is_new(s) && s.random == h.random;
+            if open.zip(hello).is_some_and(copy) {
+                return;
+            }
             // A device that restarts can use its old port. Its old session stays until the new
             // handshake is complete (RFC 6347 section 4.2.8), because a false sender address
             // could otherwise close the sessions of others.
-            self.handshake(from.clone(), datagram, now);
+            self.handshake(from, datagram, now);
+            return;
+        }
+        // Before the cookie, a device sends only its hello.
+        let pending = self.handshakes.get(&from).is_some_and(|h| h.verified);
+        if pending {
+            self.handshake(from, datagram, now);
         }
         // An encrypted record can also belong to the old session.
-        if !is_hello(datagram) && (!pending || is_encrypted(datagram)) {
-            if let Some(id) = self.by_address.get(&from).copied() {
-                self.step(id, None, now, |d| d.handle_packet(datagram));
-            }
+        if let Some(id) = session.filter(|_| !pending || is_encrypted(datagram)) {
+            self.step(id, None, now, |d| d.handle_packet(datagram));
         }
     }
 
@@ -686,7 +714,7 @@ impl<P: Clone + Eq + Hash> DtlsServer<P> {
         hmac.hmac_sha256(&self.secret, &bytes.0).ok()
     }
 
-    fn begin(&self, from: &P, hello: Option<&Hello>, period: u64, now: Instant) -> Handshake {
+    fn begin(&self, from: &P, period: u64, now: Instant) -> Handshake {
         let mut id = ConnectionId::default();
         let random = self.config.crypto_provider().secure_random;
         let id = random.fill(&mut id).is_ok().then_some(id);
@@ -694,19 +722,11 @@ impl<P: Clone + Eq + Hash> DtlsServer<P> {
         if let Some(secret) = self.cookie_secret(from, period) {
             config = config.with_cookie_secret(secret);
         }
-        let mut link = Link::new(config, self.own.as_ref(), false, now);
-        let mut verified = false;
-        for earlier in hello.iter().flat_map(|h| h.before()) {
-            // The device has the answer. It shows here which cookie is correct.
-            let (out, _) = link.step(now, |d| d.handle_packet(&earlier));
-            let questions = out.datagrams.iter().filter_map(|d| d.get(28..));
-            verified |= questions.zip(hello).any(|(c, h)| is_same(c, h.cookie));
-        }
         Handshake {
-            link,
+            link: Link::new(config, self.own.as_ref(), false, now),
             started: self.clock.now,
-            random: hello.map_or_else(Vec::new, |h| h.random.to_vec()),
-            verified,
+            random: Vec::new(),
+            verified: false,
             identity: None,
         }
     }
@@ -763,38 +783,45 @@ impl<P: Clone + Eq + Hash> DtlsServer<P> {
         let at = self.clock.set(now);
         let hello = Hello::parse(datagram);
         let first = is_first_hello(datagram);
-        // The remains of an earlier attempt, or of a false sender, must not block this device.
-        if first && self.handshakes.get(&from).is_some_and(|h| !h.verified) {
-            self.handshakes.remove(&from);
-        }
-        let same = |h: &Handshake| hello.as_ref().is_none_or(|new| new.random == h.random);
-        let goes_on = self.handshakes.get(&from).is_some_and(same);
-        let period = self.clock.now / COOKIE_PERIOD;
-        let going = if goes_on {
-            self.handshakes.remove(&from)
+        let goes_on = |h: &Handshake| match &hello {
+            // The remains of an earlier attempt, or of a false sender, must not block this device.
+            _ if first && !h.verified && hello.as_ref().is_none_or(|new| new.whole) => false,
+            None => true,
+            // The other pieces were faster than this one, or it got lost the first time.
+            Some(_) if h.random.is_empty() => !h.verified,
+            Some(new) => new.random == h.random,
+        };
+        let pending = self.handshakes.get(&from);
+        let (goes_on, ends) = pending.map_or((false, false), |h| (goes_on(h), !h.verified));
+        let going = if goes_on || ends && first {
+            self.handshakes.remove(&from).filter(|_| goes_on)
         } else {
             None
         };
-        let mut h = going.unwrap_or_else(|| {
-            let h = self.begin(&from, hello.as_ref(), period, at);
-            if h.verified || hello.as_ref().is_none_or(|h| h.cookie.is_empty()) {
-                return h;
+        let period = self.clock.now / COOKIE_PERIOD;
+        let mut h = going.unwrap_or_else(|| self.begin(&from, period, at));
+        if let Some(hello) = hello.as_ref().filter(|_| h.random.is_empty()) {
+            recall(&mut h, hello, at);
+            if !h.verified && !hello.cookie.is_empty() {
+                // Perhaps the cookie is from the period before.
+                let mut old = self.begin(&from, period.saturating_sub(1), at);
+                recall(&mut old, hello, at);
+                if old.verified {
+                    h = old;
+                }
             }
-            // Perhaps the cookie is from the period before.
-            let old = self.begin(&from, hello.as_ref(), period.saturating_sub(1), at);
-            if old.verified {
-                old
-            } else {
-                h
-            }
-        });
+        }
         let (out, failed) = self.advance(&mut h, datagram, at);
         // A false sender address must not end the handshake of a device that returned its cookie.
         let other = !goes_on && !h.verified && self.handshakes.contains_key(&from);
         // The question for a cookie of DTLS 1.2 leaves nothing in memory. The one of DTLS 1.3 does,
         // because the device can change more in its second hello than the cookie.
         let asks = |d: &Vec<u8>| d.get(13) == Some(&3);
-        let asked = !h.verified && hello.is_some() && out.datagrams.iter().all(asks);
+        let asked = !out.datagrams.is_empty() && out.datagrams.iter().all(asks);
+        // A hello that got no answer, and not the first piece of one that can become good.
+        let bad =
+            hello.is_some_and(|h| h.whole || !h.cookie.is_empty()) && out.datagrams.is_empty();
+        let asked = !h.verified && (asked || bad);
         let ends = failed || out.connected || other || asked;
         if !ends && !goes_on {
             self.handshakes.remove(&from);
@@ -839,6 +866,7 @@ impl<P: Clone + Eq + Hash> DtlsServer<P> {
         }
         let session = Session {
             link: h.link,
+            random: h.random,
             address: from.clone(),
             proven: from,
             connection_id,

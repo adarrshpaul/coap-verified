@@ -9,8 +9,7 @@
 use alloc::vec::Vec;
 use core::ops::Range;
 
-/// A ClientHello that is complete in one datagram, or the first piece of one with a cookie. On a
-/// network with small packets, only the second hello is too large, because of the cookie.
+/// A ClientHello, or the first piece of one. The first record of a datagram has it.
 /// shortcut: a piece without the whole cookie gets no answer, support it if a network has packets
 /// below 100 bytes.
 #[derive(Debug)]
@@ -21,7 +20,7 @@ pub struct Hello<'a> {
     pub random: &'a [u8],
     /// Of DTLS 1.2. In a hello of DTLS 1.3 it is empty: the cookie is in an extension.
     pub cookie: &'a [u8],
-    /// This datagram has all of it.
+    /// This record has all of it.
     pub whole: bool,
 }
 
@@ -36,21 +35,19 @@ fn number(d: &[u8], at: Range<usize>) -> Option<usize> {
 
 impl<'a> Hello<'a> {
     pub fn parse(d: &'a [u8]) -> Option<Self> {
+        let d = d.get(..MESSAGE + number(d, 11..13)?)?;
         let message = d.get(MESSAGE..BODY)?;
         let len = number(message, 1..4)?;
         let here = number(message, 9..12)?;
         let first = message[6..9] == [0; 3] && here <= len;
-        let sizes = here == d.len() - BODY && number(d, 11..13)? == 12 + here;
-        if d[0] != 22 || d[3..5] != [0, 0] || message[0] != 1 || !first || !sizes {
+        let alone = here == d.len() - BODY;
+        if d[0] != 22 || d[3..5] != [0, 0] || message[0] != 1 || !first || !alone {
             return None;
         }
         // Version (2), random (32), then the session ID and the cookie with their lengths.
         let at = BODY + 35 + number(d, BODY + 34..BODY + 35)?;
         let end = at + 1 + number(d, at..at + 1)?;
         let cookie = d.get(at + 1..end)?;
-        if here < len && cookie.is_empty() {
-            return None;
-        }
         Some(Self {
             datagram: d,
             number: u16::from_be_bytes([message[4], message[5]]),
@@ -164,7 +161,14 @@ mod tests {
         }
         let mut first = hello(0, 0, b"");
         first[16] += 100;
-        assert!(Hello::parse(&first).is_none());
+        let h = Hello::parse(&first).unwrap();
+        assert!(!h.whole && h.random == [5; 32] && h.before().next().is_none());
+        // Other records of the same datagram do not matter.
+        first.extend([22; 30]);
+        assert_eq!(
+            Hello::parse(&first).unwrap().datagram.len(),
+            first.len() - 30
+        );
     }
 
     #[test]

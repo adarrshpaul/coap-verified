@@ -148,6 +148,7 @@ impl Announced {
     }
 }
 
+/// Of a device that returned its cookie.
 struct Handshake {
     /// From the hello. A device that restarts has a new one.
     random: Vec<u8>,
@@ -158,11 +159,6 @@ struct Handshake {
 }
 
 impl Handshake {
-    fn verified(&self, info: Index<Ssl, PeerInfo>) -> bool {
-        // Only a hello with the correct cookie gives the random value. Perhaps it is in pieces.
-        !self.random.is_empty() || self.tls.ssl().ex_data(info).is_some_and(|i| i.verified)
-    }
-
     /// The device and this server agreed on connection IDs.
     fn has_cid(&self, info: Index<Ssl, PeerInfo>) -> bool {
         let info = self.tls.ssl().ex_data(info);
@@ -201,6 +197,8 @@ enum Layer {
 
 struct Session {
     layer: Layer,
+    /// From the hello. Empty if the session came from a different gateway.
+    random: Vec<u8>,
     /// Number and nonce of the last record from OpenSSL.
     written: Option<(u64, u64)>,
     /// The highest number of a correct record, also if it had no message.
@@ -285,8 +283,6 @@ impl Session {
 struct PeerInfo {
     address: Route,
     psk: Option<(String, Vec<u8>)>,
-    /// The peer returned the cookie, so it receives at its address.
-    verified: bool,
     server_cid: Cid,
     /// `Some` if the device sent the extension.
     client_cid: Option<Vec<u8>>,
@@ -364,12 +360,8 @@ impl Dtls {
         });
         let key = cookie_key.clone();
         b.set_cookie_verify_cb(move |ssl, given| {
-            let peer = ssl.ex_data_mut(info);
-            peer.is_some_and(|peer| {
-                let ok = is_cookie(&key, peer.address, given);
-                peer.verified |= ok;
-                ok
-            })
+            let peer = ssl.ex_data(info);
+            peer.is_some_and(|peer| is_cookie(&key, peer.address, given))
         });
 
         // Only devices that ask for it get a connection ID.
@@ -532,10 +524,10 @@ impl Dtls {
         if let Some(id) = self.session_of(peer, datagram) {
             return Payer::Device(id.owner());
         }
-        match self.handshakes.get(peer) {
-            Some(h) if h.verified(self.info) => Payer::Handshake,
-            None if datagram.first() != Some(&22) => Payer::Nobody,
-            _ => Payer::Stranger,
+        if self.handshakes.contains_key(peer) {
+            Payer::Handshake
+        } else {
+            Payer::Nobody
         }
     }
 
@@ -568,20 +560,14 @@ impl Dtls {
         }
     }
 
-    /// Makes place for one more handshake. A young one of a device that returned its cookie stays:
-    /// when a whole plant connects at the same moment, else none of them would ever finish. A device
-    /// without a place repeats its hello.
+    /// Makes place for one more handshake. A young one stays: when a whole plant connects at the same
+    /// moment, else none of them would ever finish. A device without a place repeats its hello.
     /// The network with the most handshakes gives a place to one with fewer.
     fn has_place(&mut self, peer: Route, now: Instant) -> bool {
         if self.handshakes.len() < MAX_HANDSHAKES {
             return true;
         }
-        let info = self.info;
-        let all = self.handshakes.iter();
-        let oldest = all.min_by_key(|(_, h)| (h.verified(info), h.started));
-        if let Some((&false_one, _)) = oldest.filter(|(_, h)| !h.verified(info)) {
-            return self.handshakes.remove(&false_one).is_some();
-        }
+        let oldest = self.handshakes.iter().min_by_key(|(_, h)| h.started);
         let mut used = HashMap::new();
         for r in self.handshakes.keys() {
             *used.entry(network(r.peer.ip())).or_insert(0) += 1;
@@ -602,56 +588,51 @@ impl Dtls {
     fn handshake(&mut self, peer: Route, datagram: &[u8], now: Instant) -> Output {
         let mut out = Output::default();
         let info = self.info;
-        let hello = Hello::parse(datagram);
-        if let Some(h) = &hello {
+        if let Some(h) = Hello::parse(datagram) {
             if !is_cookie(&self.cookie_key, peer, h.cookie) {
                 let question = cookie(&self.cookie_key, peer, 0).map(|c| h.question(&c));
                 out.datagrams.extend(question);
                 return out;
             }
+            // A late copy of the hello of this session must not start a new handshake. It would take
+            // the last messages of the old one, if the device must repeat them. Some devices restart
+            // with the same random numbers, so this is only for the first seconds.
+            let open = self.by_address.get(&peer);
+            let open = open.and_then(|id| self.sessions.get(id));
+            let is_new = |s: &Session| now.duration_since(s.last_used) < HANDSHAKE_IS_SLOW;
+            if open.is_some_and(|s| is_new(s) && s.random == h.random) {
+                return out;
+            }
             let pending = self.handshakes.get(&peer);
-            if pending.is_some_and(|p| p.random != h.random) {
+            if pending.is_none_or(|p| p.random != h.random) {
                 self.handshakes.remove(&peer);
-            }
-        }
-        // The first part of a hello in parts (message 0, fragment offset 0) starts again. Else the
-        // remains of an earlier attempt, or of a false sender, would block this device.
-        let first = datagram.first() == Some(&22)
-            && datagram.get(3..5) == Some(&[0, 0])
-            && datagram.get(13) == Some(&1)
-            && datagram.get(17..22) == Some(&[0; 5]);
-        let pending = self.handshakes.get(&peer);
-        if first && pending.is_some_and(|h| !h.verified(info)) {
-            self.handshakes.remove(&peer);
-        }
-        if !self.handshakes.contains_key(&peer) {
-            if !self.has_place(peer, now) {
-                return out;
-            }
-            let Ok(mut tls) = self.connection(peer) else {
-                out.handshake_failed = true;
-                return out;
-            };
-            // OpenSSL must see the messages before this one, because it counts them.
-            if let Some(h) = &hello {
+                if !self.has_place(peer, now) {
+                    return out;
+                }
+                let Ok(mut tls) = self.connection(peer) else {
+                    out.handshake_failed = true;
+                    return out;
+                };
+                // OpenSSL must see the messages before this one, because it counts them.
                 for earlier in h.before() {
                     tls.get_mut().input.push_back(earlier);
                     let _ = tls.accept();
                 }
                 tls.get_mut().output.clear();
+                self.handshakes.insert(
+                    peer,
+                    Handshake {
+                        random: h.random.to_vec(),
+                        tls,
+                        written: None,
+                        started: now,
+                        announced: Announced::default(),
+                    },
+                );
             }
-            let random = hello.map_or_else(Vec::new, |h| h.random.to_vec());
-            self.handshakes.insert(
-                peer,
-                Handshake {
-                    random,
-                    tls,
-                    written: None,
-                    started: now,
-                    announced: Announced::default(),
-                },
-            );
         }
+        // shortcut: pieces of a hello that arrive before the one with the cookie get lost, and the
+        // device repeats them. Remember them if networks often change the order of packets.
         let Some(h) = self.handshakes.get_mut(&peer) else {
             return out;
         };
@@ -733,6 +714,7 @@ impl Dtls {
         }
         let session = Session {
             layer: Layer::OpenSsl(h.tls),
+            random: h.random,
             written: h.written,
             seen: 0,
             address: peer,
@@ -763,7 +745,6 @@ impl Dtls {
             PeerInfo {
                 address,
                 psk: None,
-                verified: false,
                 server_cid,
                 client_cid: None,
             },
@@ -943,6 +924,7 @@ impl Dtls {
         self.by_address.entry(m.address).or_insert(id);
         let session = Session {
             layer: Layer::Moved(Records::new(m.next, m.seen)),
+            random: Vec::new(),
             written: None,
             seen: m.seen,
             address: m.address,
@@ -1247,10 +1229,6 @@ mod tests {
         }
         assert_eq!(payers[..2], [Payer::Nobody, Payer::Handshake]);
         assert!(payers[2..].iter().all(|p| *p == Payer::Handshake) && payers.len() > 2);
-        // A hello in parts.
-        let mut part = first_hello();
-        part[24] -= 1;
-        assert_eq!(s.payer(&addr(4), &part), Payer::Stranger);
     }
 
     /// A hello in two pieces, as a device sends it on a network with small packets.
@@ -1269,18 +1247,24 @@ mod tests {
     }
 
     #[test]
-    fn a_second_hello_in_pieces_connects() {
+    fn hellos_in_pieces_connect_and_use_memory_only_after_the_cookie() {
         let (mut s, now) = (server(10), Instant::now());
         let mut c = client("a", &KEY, "PSK-AES128-CCM8");
-        for _ in 0..6 {
+        for step in 0..6 {
             let _ = c.connect();
             for d in std::mem::take(&mut c.get_mut().output) {
-                let second = d[13] == 1 && d[18] == 1;
-                let parts = if second { pieces(&d).to_vec() } else { vec![d] };
-                for d in parts {
-                    assert_ne!(s.payer(&addr(1), &d), Payer::Stranger);
-                    let out = s.receive(addr(1), &d, now);
+                let hello = d[13] == 1;
+                let parts = if hello { pieces(&d).to_vec() } else { vec![d] };
+                // Each piece can also arrive too early.
+                for d in parts.iter().rev().chain(&parts) {
+                    let payer = s.payer(&addr(1), d);
+                    let out = s.receive(addr(1), d, now);
+                    let answers = out.datagrams.len();
                     c.get_mut().input.extend(out.datagrams);
+                    if step == 0 {
+                        assert_eq!((payer, s.handshakes.len()), (Payer::Nobody, 0));
+                        assert_eq!(answers, usize::from(d[21] == 0));
+                    }
                 }
             }
         }
@@ -1350,8 +1334,10 @@ mod tests {
         let (mut s, now) = (server(10), Instant::now());
         let mut c = DtlsClient::new(b"a", &KEY, 0).unwrap();
         let mut answers = 0;
+        let mut hellos = Vec::new();
         for _ in 0..3 {
             while let Some(d) = c.transmit() {
+                hellos.extend((d[13] == 1).then(|| d.clone()));
                 for answer in s.receive(addr(1), &d, now).datagrams {
                     answers += 1;
                     // Question for the cookie, hello of the server, end of the handshake.
@@ -1362,6 +1348,9 @@ mod tests {
             }
         }
         assert_eq!((answers, s.len(), c.event()), (3, 1, None));
+        // A late copy of its hello must not start a new handshake, which would take the next message.
+        s.receive(addr(1), &hellos[1], now);
+        assert!(s.handshakes.is_empty());
         let later = c.next_deadline().unwrap();
         c.poll(later);
         let again = c.transmit().unwrap();
@@ -1373,6 +1362,9 @@ mod tests {
         assert!(c.send(b"hi", later));
         let out = s.receive(addr(1), &c.transmit().unwrap(), now);
         assert_eq!(out.messages[0].1, b"hi");
+        // Later, it is a device that restarted with the same random numbers.
+        s.receive(addr(1), &hellos[1], now + HANDSHAKE_IS_SLOW);
+        assert_eq!(s.handshakes.len(), 1);
     }
 
     #[test]

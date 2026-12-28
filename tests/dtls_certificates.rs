@@ -537,3 +537,111 @@ fn hellos_with_certificates_do_not_stop_devices_with_keys() {
     }
     assert_eq!(c.event(), Some(ClientEvent::Connected));
 }
+
+/// xorshift, so that a failure repeats.
+struct Random(u64);
+
+impl Random {
+    fn below(&mut self, n: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0 % n
+    }
+}
+
+/// Gives all plaintext records of a device new numbers, and cuts each hello in pieces of 200 bytes, as
+/// OpenSSL does on a network with small packets.
+fn cut(mut d: Vec<u8>, next: &mut u64) -> Vec<Vec<u8>> {
+    let mut number = || {
+        *next += 1;
+        (*next - 1).to_be_bytes()
+    };
+    if d[0] == 22 && d[13] == 1 {
+        let (head, body) = d.split_at(25);
+        let start = u16::from_be_bytes([d[20], d[21]]);
+        let pieces = body.chunks(200).enumerate().map(|(i, part)| {
+            let mut piece = head.to_vec();
+            piece[5..11].copy_from_slice(&number()[2..]);
+            piece[11..13].copy_from_slice(&(12 + part.len() as u16).to_be_bytes());
+            piece[20..22].copy_from_slice(&(start + 200 * i as u16).to_be_bytes());
+            piece[22..25].copy_from_slice(&(part.len() as u32).to_be_bytes()[1..]);
+            [piece, part.to_vec()].concat()
+        });
+        return pieces.collect();
+    }
+    let mut at = 0;
+    while d.len() > at + 13 && matches!(d[at], 20..=22) && d[at + 3..at + 5] == [0, 0] {
+        d[at + 5..at + 11].copy_from_slice(&number()[2..]);
+        at += 13 + usize::from(u16::from_be_bytes([d[at + 11], d[at + 12]]));
+    }
+    vec![d]
+}
+
+/// The network loses 15 of 100 packets, doubles 5 and changes their order. Returns `false` if the
+/// client used all its attempts. Else, the session must work also after the last late packet.
+fn connects_over_a_bad_network(mut s: DtlsServer<u32>, mut c: DtlsClient, seed: u64) -> bool {
+    let mut r = Random(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+    let mut network: Vec<(u64, bool, Vec<u8>)> = Vec::new();
+    let (mut next, mut now) = (0, 0);
+    let (mut client_is_ready, mut events) = (false, Vec::new());
+    while !client_is_ready || events.is_empty() || !network.is_empty() {
+        let up: Vec<_> = std::iter::from_fn(|| c.transmit()).collect();
+        let up = up.into_iter().flat_map(|d| cut(d, &mut next));
+        let up: Vec<_> = up.map(|d| (true, d)).collect();
+        let down = std::iter::from_fn(|| s.transmit()).map(|(_, d)| (false, d));
+        for (to_server, d) in up.into_iter().chain(down) {
+            let copies = match r.below(100) {
+                0..15 => 0,
+                15..20 => 2,
+                _ => 1,
+            };
+            for _ in 0..copies {
+                network.push((now + r.below(160), to_server, d.clone()));
+            }
+        }
+        let arrives = network.iter().map(|(at, ..)| *at);
+        let timers = [c.next_deadline(), s.next_deadline()].into_iter().flatten();
+        now = arrives.chain(timers).min().unwrap().max(now);
+        c.poll(now);
+        s.poll(now);
+        while let Some(i) = network.iter().position(|(at, ..)| *at <= now) {
+            let (_, to_server, d) = network.swap_remove(i);
+            if to_server {
+                s.receive(1, &d, now);
+            } else {
+                c.receive(&d, now);
+            }
+        }
+        match c.event() {
+            Some(ClientEvent::Connected) => client_is_ready = true,
+            Some(ClientEvent::Closed) => return false,
+            _ => {}
+        }
+        events.extend(std::iter::from_fn(|| s.event()));
+    }
+    assert_eq!(events.len(), 1, "seed {seed}");
+    let (id, _) = session(&events).unwrap();
+    assert!(works(&mut s, &mut c, id, 1, now), "seed {seed}");
+    true
+}
+
+#[test]
+fn hellos_in_pieces_connect_over_a_bad_network() {
+    let ca = authority();
+    let own = ca.certificate(&server_params(), &Key::p256(2));
+    let device = ca.certificate(&device_params("lamp-7"), &Key::p256(3));
+    for with_certificate in [true, false] {
+        let connects = |seed: &u64| {
+            let c = if with_certificate {
+                DtlsClient::with_certificate("coap.example", &ca.roots(), Some(&device), 0)
+            } else {
+                DtlsClient::new(b"lamp", KEY, 0)
+            };
+            connects_over_a_bad_network(server(&own, Some(&ca.roots())), c.unwrap(), *seed)
+        };
+        // About 1 of 200 loses the same message each time.
+        let count = (1..=200).filter(connects).count();
+        assert!(count >= 190, "{count} of 200, {with_certificate}");
+    }
+}
