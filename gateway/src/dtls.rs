@@ -5,6 +5,7 @@ use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{BuildHasher, RandomState};
 use std::io::{self, Read, Write};
+use std::net::SocketAddr;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -63,8 +64,9 @@ pub enum Payer {
     Device(SessionId),
     /// A device that returned its cookie.
     Handshake,
-    /// The connection ID is of a different gateway, which checks the record.
-    Elsewhere,
+    /// The connection ID is of a different gateway, which checks the record. With the address of the
+    /// device, if that gateway answered it.
+    Elsewhere(Option<SocketAddr>),
     /// The sender address can be false, and an answer costs work.
     Stranger,
     /// The answer is small and leaves nothing in memory, or there is none.
@@ -573,7 +575,9 @@ impl Dtls {
         let info = self.info;
         let all = self.handshakes.iter();
         let oldest = all.min_by_key(|(_, h)| (h.verified(info), h.started));
-        let false_one = oldest.filter(|(_, h)| !h.verified(info));
+        if let Some((&false_one, _)) = oldest.filter(|(_, h)| !h.verified(info)) {
+            return self.handshakes.remove(&false_one).is_some();
+        }
         let mut used = HashMap::new();
         for r in self.handshakes.keys() {
             *used.entry(network(r.peer.ip())).or_insert(0) += 1;
@@ -587,8 +591,7 @@ impl Dtls {
             its.min_by_key(|(_, h)| h.started)
         });
         let slow = oldest.filter(|(_, h)| now.duration_since(h.started) >= HANDSHAKE_IS_SLOW);
-        let ends = false_one.or(of_most).or(slow);
-        let ends = ends.map(|(a, _)| *a);
+        let ends = of_most.or(slow).map(|(a, _)| *a);
         ends.is_some_and(|a| self.handshakes.remove(&a).is_some())
     }
 
@@ -950,6 +953,10 @@ impl Dtls {
         Some(id)
     }
 
+    pub fn has(&self, cid: &cid::Cid) -> bool {
+        self.by_cid.contains_key(cid)
+    }
+
     /// The first bytes of the connection IDs that came from other gateways.
     pub fn adopted(&self) -> HashSet<[u8; 3]> {
         let own = |p: &[u8; 3]| p[..] == self.cid_prefix[..];
@@ -991,7 +998,7 @@ mod tests {
     const KEY: [u8; 16] = [7; 16];
 
     fn addr(port: u16) -> Route {
-        std::net::SocketAddr::from(([192, 0, 2, 1], port)).into()
+        SocketAddr::from(([192, 0, 2, 1], port)).into()
     }
 
     fn server(max: usize) -> Dtls {
@@ -1302,7 +1309,7 @@ mod tests {
     #[test]
     fn one_address_cannot_take_all_places_for_handshakes() {
         let (mut s, start) = (server(10), Instant::now());
-        let from = |port| Route::from(std::net::SocketAddr::from(([198, 51, 100, 1], port)));
+        let from = |port| Route::from(SocketAddr::from(([198, 51, 100, 1], port)));
         let mut c = client("a", &KEY, "PSK-AES128-CCM8");
         let (strange, mut port) = (first_hello(), 0);
         for step in 0..6 {

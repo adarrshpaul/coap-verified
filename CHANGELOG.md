@@ -17,7 +17,7 @@
   sender for some seconds before it proved its address. Now a device with a shared key costs no memory before that. Also,
   many devices that connect at the same moment no longer end the handshakes of each other.
 - **Gateway: datagrams with the false address of a plant stopped its sensors**, because they used the rate limit of that address.
-  Now each device has its own limit of `COAP_RATE` at the gateway that has its session.
+  Now each device has its own limit of `COAP_RATE`, in a cluster also at the other gateways after the first answer.
 - **One stolen key with many sessions could stop the uploads of all others**, and push out their remembered commands. All
   sessions of a device, and without DTLS all ports of a network, now share the part of one client, also for slow requests and
   observations: the last quarter of the places is for others. New: `Endpoint::set_owner` and `DtlsServer::set_owner`.
@@ -55,6 +55,8 @@
   new clients had to prove their address again for each request.
 - The gateway remembers 100,000 requests. Before, with more than 40 commands each second, a command that a device repeated
   after some minutes could run again.
+- Gateway: a gateway that stops wrote "moved" in its log for sessions that had no place at the next one. Now it counts them as
+  lost.
 - Gateway: if no function listens at the address, the device gets 5.03 with a time to try again. Before, it got 5.02.
 - An error in `SecureApp` outside your handler, for example a store that does not answer, gave the client no answer, and each such
   request kept its place for 4 minutes. With 64 of them, the device was locked out. Now it gets 5.00 at once, also over WebSocket.

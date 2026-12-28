@@ -737,7 +737,10 @@ impl<P: Clone + Eq + Hash> DtlsServer<P> {
             .handshakes
             .iter()
             .min_by_key(|(_, h)| (h.verified, h.started));
-        let false_one = oldest.filter(|(_, h)| !h.verified);
+        if let Some((false_one, _)) = oldest.filter(|(_, h)| !h.verified) {
+            let false_one = false_one.clone();
+            return self.handshakes.remove(&false_one).is_some();
+        }
         let mut used = HashMap::new();
         for address in self.handshakes.keys() {
             *used.entry((self.owner)(address)).or_insert(0) += 1;
@@ -752,8 +755,7 @@ impl<P: Clone + Eq + Hash> DtlsServer<P> {
         });
         let slow =
             oldest.filter(|(_, h)| self.clock.now.saturating_sub(h.started) >= HANDSHAKE_IS_SLOW);
-        let ends = false_one.or(of_most).or(slow);
-        let ends = ends.map(|(address, _)| address.clone());
+        let ends = of_most.or(slow).map(|(address, _)| address.clone());
         ends.is_some_and(|a| self.handshakes.remove(&a).is_some())
     }
 

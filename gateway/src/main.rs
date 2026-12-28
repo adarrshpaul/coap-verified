@@ -81,7 +81,7 @@ impl RateLimit {
         if self.rate == 0 || payer == Payer::Nobody {
             return true;
         }
-        let device = matches!(payer, Payer::Device(_));
+        let device = matches!(payer, Payer::Device(_) | Payer::Elsewhere(Some(_)));
         let address = ((!device).then(|| network(address)), payer);
         if self.seen.len() >= Self::MAX_ADDRESSES && !self.seen.contains_key(&address) {
             // Many false addresses. To forget all counts is better than to refuse new clients.
@@ -238,12 +238,12 @@ impl Gateway {
     }
 
     fn payer(&self, from: Route, datagram: &[u8]) -> Payer {
-        let elsewhere = |n: &Neighbours| n.cluster.owner(datagram).is_some();
-        match &self.dtls {
-            _ if self.neighbours.as_ref().is_some_and(elsewhere) => Payer::Elsewhere,
-            Some(d) => d.payer(&from, datagram),
-            None => Payer::Nobody,
+        let neighbours = self.neighbours.as_ref().map(|n| &n.cluster);
+        if let Some(n) = neighbours.filter(|n| n.owner(datagram).is_some()) {
+            return Payer::Elsewhere(n.is_real(from.peer).then_some(from.peer));
         }
+        let dtls = self.dtls.as_ref();
+        dtls.map_or(Payer::Nobody, |d| d.payer(&from, datagram))
     }
 
     /// A datagram from the internet.
@@ -268,7 +268,13 @@ impl Gateway {
             Err(_) => return,
         };
         match frame {
-            Some(Frame::ToOwner(route, datagram)) => self.records(route, datagram).await,
+            Some(Frame::ToOwner(route, datagram)) => {
+                // One device cannot get more with many addresses at the other gateways.
+                let payer = self.payer(route, datagram);
+                if self.allow(route, payer) {
+                    self.records(route, datagram).await;
+                }
+            }
             Some(Frame::ToDevice(route, datagram)) => {
                 transmit(self.secure.as_ref(), datagram, route).await;
             }
@@ -301,7 +307,9 @@ impl Gateway {
             // At once, so that the others do not wait for the next second.
             self.announce().await;
         }
-        if let Some(n) = &self.neighbours {
+        // The other gateway counts a session without this answer as lost.
+        let here = self.dtls.as_ref().is_some_and(|d| d.has(&cid));
+        if let Some(n) = self.neighbours.as_ref().filter(|_| here) {
             n.send(&Frame::Taken(cid), from).await;
         }
     }
@@ -396,7 +404,6 @@ impl Gateway {
     }
 
     fn allow(&mut self, from: Route, payer: Payer) -> bool {
-        self.metrics.datagrams.fetch_add(1, Relaxed);
         let ok = self.limit.allow(from.peer.ip(), payer, Instant::now());
         if !ok {
             self.metrics.rate_limited.fetch_add(1, Relaxed);
@@ -643,6 +650,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             // Some systems report an ICMP error of an earlier send as a receive error.
             r = receive(gateway.plain.as_ref(), &mut plain_buf) => if let Ok((len, size, from)) = r {
                 for datagram in plain_buf[..len].chunks(size) {
+                    metrics.datagrams.fetch_add(1, Relaxed);
                     if gateway.allow(from, Payer::Stranger) {
                         gateway.message(Peer::Plain(from), datagram).await;
                     }
@@ -650,6 +658,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             },
             r = receive(gateway.secure.as_ref(), &mut secure_buf) => if let Ok((len, size, from)) = r {
                 for datagram in secure_buf[..len].chunks(size) {
+                    metrics.datagrams.fetch_add(1, Relaxed);
                     let payer = gateway.payer(from, datagram);
                     if gateway.allow(from, payer) {
                         gateway.secure_datagram(from, datagram).await;
@@ -780,6 +789,17 @@ mod tests {
         let burst = (0..5).filter(|i| l.allow(ip(&format!("2001:db8::{i}")), S, t));
         assert_eq!(burst.count(), 3);
         assert!(l.allow(ip("2001:db8:0:1::1"), S, t), "a different network");
+        // The devices of a plant behind one address, when their packets arrive at a different gateway.
+        for port in 1..100 {
+            let known = Payer::Elsewhere(Some(SocketAddr::new(a, port)));
+            assert_eq!((0..5).filter(|_| l.allow(a, known, t)).count(), 3);
+        }
+        assert_eq!(
+            (0..5)
+                .filter(|_| l.allow(a, Payer::Elsewhere(None), t))
+                .count(),
+            3
+        );
         // A socket for both shows IPv4 clients in this form. They are not one network.
         assert_eq!(network(ip("::ffff:1.1.1.1")), a);
         for i in 0..200_000u32 {

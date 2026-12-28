@@ -208,7 +208,7 @@ class DtlsServer(UdpServer):
         for event in step["events"]:
             kind, id, detail = event["kind"], event["session"], event.get("detail")
             known = self._sessions.get(id)
-            peer = (f"{id} {known.identity or ''}" if known else "", 0)
+            peer = (f"{id} {(known and known.identity) or ''}", 0)
             if kind == "connected":
                 session = Session(detail or None, self._sender_of(id), "1.3" if event["version"] == 13 else "1.2")
                 self._sessions[id] = session

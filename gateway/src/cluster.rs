@@ -40,6 +40,9 @@ const SILENT: Duration = Duration::from_secs(5);
 const REMEMBER_TAKEN: Duration = Duration::from_secs(3 * MAX_AGE);
 const NONCE: usize = 12;
 const MAX_PEERS: usize = 1000;
+/// How long a device is known after the last answer to it.
+const REMEMBER_DEVICE: Duration = Duration::from_secs(300);
+const MAX_DEVICES: usize = 100_000;
 /// A gateway that stops leaves DNS first and then ends its exchanges. Until then it needs its peers.
 const KEEP_ADDRESS: Duration = Duration::from_secs(60);
 
@@ -74,6 +77,8 @@ pub struct Cluster {
     /// Sessions that this gateway took, for longer than a copy of the frame is valid. A second start
     /// with the same counters would break the encryption.
     taken: HashMap<cid::Cid, Instant>,
+    /// Devices of other gateways that got an answer through this one, so their address is not false.
+    answered: HashMap<SocketAddr, Instant>,
 }
 
 pub fn put_address(out: &mut Vec<u8>, ip: Option<IpAddr>) {
@@ -124,6 +129,7 @@ impl Cluster {
             peers: HashMap::new(),
             adopted: HashMap::new(),
             taken: HashMap::new(),
+            answered: HashMap::new(),
         })
     }
 
@@ -142,6 +148,11 @@ impl Cluster {
         let id = NodeId::try_from(&cid[..ID_LEN]).ok()?;
         let id = self.adopted.get(&id).map_or(id, |(owner, _)| *owner);
         Some(self.peers.get(&id)?.address)
+    }
+
+    /// The owner of its session answered this device.
+    pub fn is_real(&self, device: SocketAddr) -> bool {
+        self.answered.contains_key(&device)
     }
 
     /// Who gets the sessions of this gateway: the one that joined last. In an update, the older ones
@@ -315,6 +326,13 @@ impl Cluster {
                     self.adopted.extend(ids.map(|id| (id, (owner, now))));
                 }
             }
+            Frame::ToDevice(route, _) => {
+                if self.answered.len() >= MAX_DEVICES {
+                    self.answered.clear();
+                }
+                self.answered.insert(route.peer, now);
+                return Some(frame);
+            }
             other => return Some(other),
         }
         None
@@ -327,6 +345,8 @@ impl Cluster {
             .retain(|_, (_, seen)| now.duration_since(*seen) < SILENT);
         self.taken
             .retain(|_, at| now.duration_since(*at) < REMEMBER_TAKEN);
+        self.answered
+            .retain(|_, at| now.duration_since(*at) < REMEMBER_DEVICE);
     }
 }
 
@@ -487,6 +507,22 @@ mod tests {
         let new = "10.0.0.4:5685".parse().unwrap();
         a.hello([9, 9, 9], new, now + SILENT);
         assert_eq!(a.owner(&datagram), Some(new));
+    }
+
+    #[test]
+    fn an_answer_shows_that_a_device_is_real() {
+        let mut a = Cluster::new(&[1; 32]).unwrap();
+        let (mut list, now) = (Addresses::default(), Instant::now());
+        let owner: SocketAddr = "10.0.0.2:5685".parse().unwrap();
+        list.update(0, Some(vec![owner]), now);
+        let answer = a.pack(&Frame::ToDevice(route(), b"x")).unwrap();
+        let question = a.pack(&Frame::ToOwner(route(), b"x")).unwrap();
+        a.receive(owner, &question, &list, now);
+        assert!(!a.is_real(route().peer));
+        a.receive(owner, &answer, &list, now);
+        assert!(a.is_real(route().peer) && !a.is_real("[2001:db8::1]:8".parse().unwrap()));
+        a.tick(now + REMEMBER_DEVICE);
+        assert!(!a.is_real(route().peer));
     }
 
     #[test]

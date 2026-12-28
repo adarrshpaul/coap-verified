@@ -77,7 +77,7 @@ The tokens count up from a random start. Give `Client::new` a random number from
 | A flood of first DTLS messages with false addresses stops all new devices | **Fixed** for devices with shared keys: the server remembers nothing before the device returns its cookie, and a cookie ends after two minutes at most | `a_flood_of_first_hellos_does_not_stop_a_new_device`, [`plant.py`](../tests/interop/plant.py) |
 | All devices connect at the same moment, for example after a power cut, and end the handshakes of each other | **Fixed** | `more_devices_than_places_all_connect`, `plant.py` |
 | One network (IPv4 address or IPv6 /64) returns the cookie from 1,000 ports and never ends a handshake | **Fixed**: the network with the most handshakes gives a place to one with fewer | `one_address_cannot_take_all_places_for_handshakes`, `one_client_cannot_take_all_places_for_handshakes` |
-| Datagrams with the false address of a plant use the rate limit of all its sensors | **Fixed**: at the gateway that has the session, each device pays for its own datagrams | `strangers_cannot_use_the_rate_of_a_device`, `plant.py` |
+| Datagrams with the false address of a plant use the rate limit of all its sensors | **Fixed**: each device pays for its own datagrams, also at the other gateways of a cluster after the first answer | `strangers_cannot_use_the_rate_of_a_device`, `plant.py` |
 | DTLS: wrong keys, false certificates, replay | Holds | [`secure.py`](../tests/interop/secure.py), [`dtls.rs`](../gateway/src/dtls.rs), [`dtls_certificates.py`](../tests/interop/dtls_certificates.py) |
 
 Fixed keys stay in use until you change them. EDHOC (`edhoc`) makes new keys for each session. The library does not read lists of withdrawn certificates:
