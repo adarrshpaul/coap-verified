@@ -161,6 +161,9 @@ with running(*OURS, "serve", f"127.0.0.1:{port}", *own("server384")):
     for version in "-dtls1_2", "-dtls1_3":
         text = s_client(port, version)
         check(f"OpenSSL accepts a server with P-384 ({version})", answered(text), text)
+        # Then the hello with the cookie comes in two datagrams.
+        text = s_client(port, version, "-mtu", 256)
+        check(f"OpenSSL connects in a network with small packets ({version})", answered(text), text)
 
 port = free_port()
 libcoap_server = tool("coap-server"), "-A", "127.0.0.1", "-p", port

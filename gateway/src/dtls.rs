@@ -115,17 +115,50 @@ fn is_cookie(secret: &PKeyRef<Private>, peer: Route, given: &[u8]) -> bool {
     })
 }
 
+/// The size of each handshake message of a device, by its number. OpenSSL reserves the memory when
+/// the first piece arrives, for 10 messages of 100 KB each, and needs no key for that.
+#[derive(Default)]
+struct Announced(HashMap<u16, usize>);
+
+impl Announced {
+    /// All messages of a device together, with its certificates.
+    const MAX: usize = 32 * 1024;
+
+    fn permits(&mut self, record: &[u8]) -> bool {
+        if record.first() != Some(&22) || record.get(3..5) != Some(&[0, 0]) {
+            return true;
+        }
+        let number = |b: &[u8]| b.iter().fold(0, |n, b| n << 8 | usize::from(*b));
+        let mut rest = record.get(13..).unwrap_or_default();
+        while let Some((head, body)) = rest.split_at_checked(12) {
+            // An empty message needs memory too.
+            let size = 100 + number(&head[1..4]);
+            let id = u16::from_be_bytes([head[4], head[5]]);
+            let others = self.0.iter().filter(|(i, _)| **i != id);
+            if others.map(|(_, size)| size).sum::<usize>() + size > Self::MAX {
+                return false;
+            }
+            let known = self.0.entry(id).or_default();
+            *known = size.max(*known);
+            rest = body.get(number(&head[9..12])..).unwrap_or_default();
+        }
+        true
+    }
+}
+
 struct Handshake {
     /// From the hello. A device that restarts has a new one.
     random: Vec<u8>,
     tls: SslStream<Pipe>,
     written: Option<(u64, u64)>,
     started: Instant,
+    announced: Announced,
 }
 
 impl Handshake {
     fn verified(&self, info: Index<Ssl, PeerInfo>) -> bool {
-        self.tls.ssl().ex_data(info).is_some_and(|i| i.verified)
+        // Only a hello with the correct cookie gives the random value. Perhaps it is in pieces.
+        !self.random.is_empty() || self.tls.ssl().ex_data(info).is_some_and(|i| i.verified)
     }
 
     /// The device and this server agreed on connection IDs.
@@ -608,6 +641,7 @@ impl Dtls {
                     tls,
                     written: None,
                     started: now,
+                    announced: Announced::default(),
                 },
             );
         }
@@ -617,6 +651,9 @@ impl Dtls {
         // The keys for a record with an ID come from the records before it.
         let mut result = Ok(());
         for record in cid::records(datagram, cid::LEN) {
+            if !h.announced.permits(record) {
+                continue;
+            }
             let record = match (record[0] == cid::TLS12_CID, h.has_cid(info)) {
                 (true, _) => h.link(info).and_then(|l| l.incoming(record)),
                 (false, true) if record[3..5] != [0, 0] => None,
@@ -1201,6 +1238,64 @@ mod tests {
         let mut part = first_hello();
         part[24] -= 1;
         assert_eq!(s.payer(&addr(4), &part), Payer::Stranger);
+    }
+
+    /// A hello in two pieces, as a device sends it on a network with small packets.
+    fn pieces(d: &[u8]) -> [Vec<u8>; 2] {
+        let half = (d.len() - 25) / 2 + 20;
+        [(0, half), (half, d.len() - 25)].map(|(from, to)| {
+            let mut piece = d[..25].to_vec();
+            // The client uses the next numbers itself.
+            piece[10] = 40 + u8::from(from > 0);
+            piece[12] = (12 + to - from) as u8;
+            piece[21] = from as u8;
+            piece[24] = (to - from) as u8;
+            piece.extend(&d[25 + from..25 + to]);
+            piece
+        })
+    }
+
+    #[test]
+    fn a_second_hello_in_pieces_connects() {
+        let (mut s, now) = (server(10), Instant::now());
+        let mut c = client("a", &KEY, "PSK-AES128-CCM8");
+        for _ in 0..6 {
+            let _ = c.connect();
+            for d in std::mem::take(&mut c.get_mut().output) {
+                let second = d[13] == 1 && d[18] == 1;
+                let parts = if second { pieces(&d).to_vec() } else { vec![d] };
+                for d in parts {
+                    assert_ne!(s.payer(&addr(1), &d), Payer::Stranger);
+                    let out = s.receive(addr(1), &d, now);
+                    c.get_mut().input.extend(out.datagrams);
+                }
+            }
+        }
+        assert_eq!(s.len(), 1);
+    }
+
+    /// Pieces of large messages that never become complete.
+    #[test]
+    fn a_handshake_cannot_reserve_much_memory() {
+        let piece = |id: u8, size: u32| {
+            let size = size.to_be_bytes();
+            let head = [22, 0xfe, 0xfd, 0, 0, 0, 0, 0, 0, 0, id, 0, 13];
+            let message = [11, size[1], size[2], size[3], 0, id, 0, 0, 0, 0, 0, 1, 7];
+            [&head[..], &message].concat()
+        };
+        let mut a = Announced::default();
+        assert!(!a.permits(&piece(2, 100_000)));
+        // A chain of certificates, in pieces and repeated, and the messages after it.
+        for (id, size) in [(2, 20_000), (2, 20_000), (3, 300), (4, 600), (2, 20_000)] {
+            assert!(a.permits(&piece(id, size)));
+        }
+        assert!(!a.permits(&piece(5, 20_000)));
+        let two = [&piece(5, 1)[..], &piece(6, 20_000)[13..]].concat();
+        assert!(!a.permits(&two));
+        assert!((7..=255).filter(|id| a.permits(&piece(*id, 0))).count() < 120);
+        for len in 0..two.len() {
+            a.permits(&two[..len]);
+        }
     }
 
     /// One computer returns the cookie from many ports, and never ends a handshake.

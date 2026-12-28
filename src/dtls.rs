@@ -506,6 +506,11 @@ fn is_hello(datagram: &[u8]) -> bool {
         && datagram.get(13) == Some(&1)
 }
 
+/// Takes the same time for each wrong cookie.
+fn is_same(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0, |all, (a, b)| all | (a ^ b)) == 0
+}
+
 /// A server sends any handshake message except the request for a cookie only after a correct
 /// cookie. The request is a HelloVerifyRequest, or for DTLS 1.3 a ServerHello with a fixed
 /// "random" value (RFC 8446 section 4.1.3).
@@ -690,15 +695,18 @@ impl<P: Clone + Eq + Hash> DtlsServer<P> {
             config = config.with_cookie_secret(secret);
         }
         let mut link = Link::new(config, self.own.as_ref(), false, now);
+        let mut verified = false;
         for earlier in hello.iter().flat_map(|h| h.before()) {
-            // Only its state is of interest. The device has the answer.
-            let _ = link.step(now, |d| d.handle_packet(&earlier));
+            // The device has the answer. It shows here which cookie is correct.
+            let (out, _) = link.step(now, |d| d.handle_packet(&earlier));
+            let questions = out.datagrams.iter().filter_map(|d| d.get(28..));
+            verified |= questions.zip(hello).any(|(c, h)| is_same(c, h.cookie));
         }
         Handshake {
             link,
             started: self.clock.now,
             random: hello.map_or_else(Vec::new, |h| h.random.to_vec()),
-            verified: false,
+            verified,
             identity: None,
         }
     }
@@ -765,17 +773,20 @@ impl<P: Clone + Eq + Hash> DtlsServer<P> {
         } else {
             None
         };
-        let mut h = going.unwrap_or_else(|| self.begin(&from, hello.as_ref(), period, at));
-        let (mut out, mut failed) = self.advance(&mut h, datagram, at);
-        if !goes_on && !h.verified && hello.as_ref().is_some_and(|h| !h.cookie.is_empty()) {
-            // Perhaps the cookie is from the period before.
-            let earlier = period.saturating_sub(1);
-            let mut old = self.begin(&from, hello.as_ref(), earlier, at);
-            let answer = self.advance(&mut old, datagram, at);
-            if old.verified {
-                (h, (out, failed)) = (old, answer);
+        let mut h = going.unwrap_or_else(|| {
+            let h = self.begin(&from, hello.as_ref(), period, at);
+            if h.verified || hello.as_ref().is_none_or(|h| h.cookie.is_empty()) {
+                return h;
             }
-        }
+            // Perhaps the cookie is from the period before.
+            let old = self.begin(&from, hello.as_ref(), period.saturating_sub(1), at);
+            if old.verified {
+                old
+            } else {
+                h
+            }
+        });
+        let (out, failed) = self.advance(&mut h, datagram, at);
         // A false sender address must not end the handshake of a device that returned its cookie.
         let other = !goes_on && !h.verified && self.handshakes.contains_key(&from);
         // The question for a cookie of DTLS 1.2 leaves nothing in memory. The one of DTLS 1.3 does,

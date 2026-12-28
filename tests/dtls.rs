@@ -488,3 +488,40 @@ fn one_client_cannot_take_all_places_for_handshakes() {
     }
     assert!(connected);
 }
+
+/// A hello in two pieces, as a device sends it on a network with small packets.
+fn pieces(d: &[u8]) -> [Vec<u8>; 2] {
+    let half = (d.len() - 25) / 2 + 20;
+    [(0, half), (half, d.len() - 25)].map(|(from, to)| {
+        let mut piece = d[..25].to_vec();
+        // The client uses the next numbers itself.
+        piece[10] = 40 + u8::from(from > 0);
+        piece[12] = (12 + to - from) as u8;
+        piece[21] = from as u8;
+        piece[24] = (to - from) as u8;
+        piece.extend(&d[25 + from..25 + to]);
+        piece
+    })
+}
+
+#[test]
+fn a_second_hello_in_pieces_connects() {
+    // At 60 seconds a new period starts, and the cookie from the one before is good too.
+    for now in [0, 59_990] {
+        let (mut s, mut c) = (server(Limits::default()), client(now));
+        let mut connected = false;
+        for step in 0..12 {
+            let now = now + 20 * step;
+            while let Some(d) = c.transmit() {
+                let second = d[13] == 1 && d[18] == 1;
+                let parts = if second { pieces(&d).to_vec() } else { vec![d] };
+                parts.iter().for_each(|d| s.receive(1, d, now));
+            }
+            while let Some((_, d)) = s.transmit() {
+                c.receive(&d, now);
+            }
+            connected |= std::iter::from_fn(|| c.event()).any(|e| e == ClientEvent::Connected);
+        }
+        assert!(connected, "{now}");
+    }
+}

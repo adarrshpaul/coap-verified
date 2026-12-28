@@ -7,6 +7,7 @@ the attacker sends with this address too. The checks:
 - power cut: 1,500 sensors connect at the same moment, and each reading arrives;
 - hellos from strangers do not stop new sensors, also if each datagram needs 150 ms;
 - datagrams with the address of the plant do not stop the sensors that have a session;
+- strangers that never end their handshakes cannot use the memory of the gateway;
 - somebody with the key of one sensor cannot stop the uploads of the others.
 
 python plant.py        needs `cargo build -p coap-gateway`, and uvicorn
@@ -60,13 +61,14 @@ def check(name, ok, detail=""):
         raise SystemExit(1)
 
 
-def hello(parts=False):
+def hello(parts=False, cookie=b""):
     """The first message of a handshake. `parts`: it says that more of it follows."""
-    body = b"\xfe\xfd" + os.urandom(32) + b"\0\0\0\2\xc0\xa8\1\0"
+    body = b"\xfe\xfd" + os.urandom(32) + bytes([0, len(cookie)]) + cookie + b"\0\2\xc0\xa8\1\0"
     size = struct.pack(">I", len(body))[1:]
     whole = struct.pack(">I", len(body) + parts)[1:]
-    message = b"\1" + whole + bytes(5) + size + body
-    return b"\x16\xfe\xfd" + bytes(8) + struct.pack(">H", len(message)) + message
+    number = bool(cookie)
+    message = b"\1" + whole + bytes([0, number, 0, 0, 0]) + size + body
+    return b"\x16\xfe\xfd" + bytes(7) + bytes([number]) + struct.pack(">H", len(message)) + message
 
 
 class Strangers:
@@ -113,13 +115,48 @@ async def main():
     }
     programs = [subprocess.Popen([sys.executable, __file__, str(http)])]
     try:
-        programs.append(subprocess.Popen([ROOT / "target/debug/coap-gateway"], env=environment, stderr=subprocess.DEVNULL))
+        gateway = os.environ.get("GATEWAY", ROOT / "target/debug/coap-gateway")
+        programs.append(subprocess.Popen([gateway], env=environment, stderr=subprocess.DEVNULL))
         wait_for(udp, programs[1])
+        # Many networks can send together, so the limit of one network does not count here.
+        udp2 = free_port()
+        environment |= {"COAPS_LISTEN": f"127.0.0.1:{udp2}", "COAP_ADMIN_LISTEN": f"127.0.0.1:{free_port()}", "COAP_RATE": "0"}
+        programs.append(subprocess.Popen([gateway], env=environment, stderr=subprocess.DEVNULL))
+        wait_for(udp2, programs[2])
+        greedy(udp2, programs[2].pid)
         await attack(udp)
     finally:
         for p in programs:
             p.send_signal(signal.SIGKILL)
             p.wait()
+
+
+def greedy(port, pid):
+    """100 handshakes with a correct cookie. Each sends pieces of 10 messages of 100 KB."""
+
+    def memory():
+        return int(subprocess.check_output(["ps", "-o", "rss=", "-p", str(pid)])) / 1024
+
+    before, sockets = memory(), []
+    for _ in range(100):
+        s = socket.socket(type=socket.SOCK_DGRAM)
+        s.settimeout(5)
+        s.connect(("127.0.0.1", port))
+        sockets.append(s)
+        s.send(hello())
+        question = s.recv(2000)
+        s.send(hello(cookie=question[28 : 28 + question[27]]))
+        s.recv(2000)
+        for n in range(250):
+            place = struct.pack(">I", n % 25 * 4000)[1:]
+            message = b"\x0b\1\x86\xa0\0" + bytes([2 + n // 25]) + place + b"\0\0\1x"
+            s.send(b"\x16\xfe\xfd" + bytes(6) + struct.pack(">HH", 2 + n, len(message)) + message)
+        time.sleep(0.005)
+    time.sleep(0.5)
+    used = memory() - before
+    for s in sockets:
+        s.close()
+    check("strangers cannot use the memory", used < 40, f"{used:.0f} MB for 100 handshakes")
 
 
 async def attack(port):

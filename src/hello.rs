@@ -9,7 +9,10 @@
 use alloc::vec::Vec;
 use core::ops::Range;
 
-/// A ClientHello that is complete in one datagram.
+/// A ClientHello that is complete in one datagram, or the first piece of one with a cookie. On a
+/// network with small packets, only the second hello is too large, because of the cookie.
+/// shortcut: a piece without the whole cookie gets no answer, support it if a network has packets
+/// below 100 bytes.
 #[derive(Debug)]
 pub struct Hello<'a> {
     datagram: &'a [u8],
@@ -18,6 +21,8 @@ pub struct Hello<'a> {
     pub random: &'a [u8],
     /// Of DTLS 1.2. In a hello of DTLS 1.3 it is empty: the cookie is in an extension.
     pub cookie: &'a [u8],
+    /// This datagram has all of it.
+    pub whole: bool,
 }
 
 /// Where the handshake message starts, and where its body starts.
@@ -33,19 +38,25 @@ impl<'a> Hello<'a> {
     pub fn parse(d: &'a [u8]) -> Option<Self> {
         let message = d.get(MESSAGE..BODY)?;
         let len = number(message, 1..4)?;
-        let whole = message[1..4] == message[9..12] && message[6..9] == [0; 3];
-        let sizes = len == d.len() - BODY && number(d, 11..13)? == 12 + len;
-        if d[0] != 22 || d[3..5] != [0, 0] || message[0] != 1 || !whole || !sizes {
+        let here = number(message, 9..12)?;
+        let first = message[6..9] == [0; 3] && here <= len;
+        let sizes = here == d.len() - BODY && number(d, 11..13)? == 12 + here;
+        if d[0] != 22 || d[3..5] != [0, 0] || message[0] != 1 || !first || !sizes {
             return None;
         }
         // Version (2), random (32), then the session ID and the cookie with their lengths.
         let at = BODY + 35 + number(d, BODY + 34..BODY + 35)?;
         let end = at + 1 + number(d, at..at + 1)?;
+        let cookie = d.get(at + 1..end)?;
+        if here < len && cookie.is_empty() {
+            return None;
+        }
         Some(Self {
             datagram: d,
             number: u16::from_be_bytes([message[4], message[5]]),
             random: d.get(BODY + 2..BODY + 34)?,
-            cookie: d.get(at + 1..end)?,
+            cookie,
+            whole: here == len,
         })
     }
 
@@ -73,6 +84,21 @@ impl<'a> Hello<'a> {
         let cookie = BODY + 36 + usize::from(d[BODY + 34]);
         d.drain(cookie..cookie + self.cookie.len());
         d[cookie - 1] = 0;
+        if !self.whole {
+            // The ciphers of this piece, because a server with a certificate chooses by them if it
+            // uses its shared keys. Then no compression. Nobody reads the rest without a cookie.
+            let mut ciphers = d.split_off(cookie);
+            let all = ciphers.first_chunk().map_or(0, |n| u16::from_be_bytes(*n));
+            ciphers.drain(..ciphers.len().min(2));
+            ciphers.truncate(usize::from(all) & !1);
+            ciphers.truncate(ciphers.len() & !1);
+            if ciphers.is_empty() {
+                ciphers.extend([0xc0, 0xa8]);
+            }
+            d.extend((ciphers.len() as u16).to_be_bytes());
+            d.extend(ciphers);
+            d.extend([1, 0]);
+        }
         let len = (d.len() - BODY) as u32;
         d[11..13].copy_from_slice(&(12 + len as u16).to_be_bytes());
         d[14..17].copy_from_slice(&len.to_be_bytes()[1..]);
@@ -118,6 +144,30 @@ mod tests {
     }
 
     #[test]
+    fn the_first_piece_is_enough_if_it_has_the_cookie() {
+        let mut second = hello(1, 1, &[9; 32]);
+        second[16] += 100;
+        let h = Hello::parse(&second).unwrap();
+        assert!(!h.whole && h.before().eq([hello(0, 0, b"")]));
+        // The piece ends in the second cipher, or before the first one.
+        let mut long = second.clone();
+        let ciphers = long.len() - 6;
+        long[ciphers + 1] = 8;
+        let first = Hello::parse(&long).unwrap().before().next().unwrap();
+        assert!(first.ends_with(&[0, 4, 0xc0, 0xa8, 1, 0, 1, 0]));
+        for less in 1..=6 {
+            let mut short = second[..second.len() - less].to_vec();
+            short[12] -= less as u8;
+            short[24] -= less as u8;
+            let first = Hello::parse(&short).unwrap().before().next().unwrap();
+            assert!(first.ends_with(&[0, 2, 0xc0, 0xa8, 1, 0]));
+        }
+        let mut first = hello(0, 0, b"");
+        first[16] += 100;
+        assert!(Hello::parse(&first).is_none());
+    }
+
+    #[test]
     fn damaged_hellos_do_no_harm() {
         let good = hello(3, 3, &[9; 32]);
         for at in 0..good.len() {
@@ -126,7 +176,7 @@ mod tests {
                 let mut bad = good.clone();
                 bad[at] = value;
                 if let Some(h) = Hello::parse(&bad) {
-                    assert!(h.before().all(|d| d.len() <= bad.len()));
+                    assert!(h.before().all(|d| d.len() < bad.len() + 6));
                     assert!(h.question(&[1; 32]).len() <= 60);
                 }
             }
