@@ -15,8 +15,6 @@ use crate::timer::{HandshakeTimers, Timeout, deadline};
 use crate::window::ReplayWindow;
 use crate::{Config, Error, InternalError, Output, SeededRng};
 
-const MAX_DEFRAGMENT_PACKETS: usize = 50;
-
 /// How far past the awaited handshake message a queued fragment may be. The
 /// longest flight has five messages, which puts a peer at most four ahead. The
 /// rest is margin.
@@ -277,25 +275,6 @@ impl Engine {
 
     /// Insert a parsed datagram into the receive queue.
     fn insert_incoming(&mut self, incoming: Incoming) -> Result<bool, Error> {
-        // Dispatch to specialized handlers
-        if incoming.first().first_handshake().is_some() {
-            self.insert_incoming_handshake(incoming)
-        } else {
-            self.insert_incoming_non_handshake(incoming).map(|_| false)
-        }
-    }
-
-    fn insert_incoming_handshake(&mut self, incoming: Incoming) -> Result<bool, Error> {
-        let first_record = incoming.first();
-        let handshake = first_record
-            .first_handshake()
-            .expect("caller ensures handshake");
-
-        let key_current = (
-            handshake.header.message_seq,
-            handshake.header.fragment_offset,
-        );
-
         let maybe_dupe_seq = incoming
             .records()
             .iter()
@@ -317,11 +296,36 @@ impl Engine {
             return Err(error);
         }
 
-        // Drop old duplicates we've already processed - don't let them block newer messages.
-        if handshake.header.message_seq < self.peer_handshake_seq_no {
-            self.recycle_incoming(incoming);
+        // Old messages must not block new ones, and they can be in the same datagram.
+        let Some(incoming) = self.discard_known_handshakes(incoming) else {
             return Ok(false);
+        };
+
+        // Reject new handshakes after initial handshake is complete (renegotiation not supported).
+        let mut records = incoming.records().iter();
+        if self.release_app_data && records.any(|r| r.first_handshake().is_some()) {
+            self.recycle_incoming(incoming);
+            return Err(Error::RenegotiationAttempt);
         }
+
+        // Dispatch to specialized handlers
+        if incoming.first().first_handshake().is_some() {
+            self.insert_incoming_handshake(incoming)
+        } else {
+            self.insert_incoming_non_handshake(incoming).map(|_| false)
+        }
+    }
+
+    fn insert_incoming_handshake(&mut self, incoming: Incoming) -> Result<bool, Error> {
+        let first_record = incoming.first();
+        let handshake = first_record
+            .first_handshake()
+            .expect("caller ensures handshake");
+
+        let key_current = (
+            handshake.header.message_seq,
+            handshake.header.fragment_offset,
+        );
 
         if self.peer_encryption_enabled && first_record.record().sequence.epoch == 0 {
             // Keep old plaintext handshake records available long enough to
@@ -329,12 +333,6 @@ impl Engine {
             // new messages after peer encryption is enabled.
             self.recycle_incoming(incoming);
             return Ok(false);
-        }
-
-        // Reject new handshakes after initial handshake is complete (renegotiation not supported).
-        if self.release_app_data && handshake.header.message_seq >= self.peer_handshake_seq_no {
-            self.recycle_incoming(incoming);
-            return Err(Error::RenegotiationAttempt);
         }
 
         // No flight reaches this far past the message we wait for. Queued, the
@@ -350,6 +348,7 @@ impl Engine {
             && handshake.header.msg_type == MessageType::ClientHello
             && handshake.header.message_seq == self.peer_handshake_seq_no;
 
+        self.purge_handled_queue_rx();
         let search_result = self.queue_rx.binary_search_by(|item| {
             let key_other = item
                 .first()
@@ -360,37 +359,72 @@ impl Engine {
             key_other.cmp(&key_current)
         });
 
-        match search_result {
-            Err(index) => {
-                let sorts_before_last = index < self.queue_rx.len();
-                if !self.make_room(sorts_before_last) {
-                    self.recycle_incoming(incoming);
-                    return Ok(false);
-                }
-                // Insert in order of handshake key
-                self.queue_rx.insert(index, incoming);
-            }
-            Ok(_) => {
-                // Exact duplicate handshake fragment
-                self.recycle_incoming(incoming);
-            }
+        // With the same key, the new piece is longer, or more messages follow it.
+        let (Ok(index) | Err(index)) = search_result;
+        let sorts_before_last = index < self.queue_rx.len();
+        if !self.make_room(sorts_before_last) {
+            self.recycle_incoming(incoming);
+            return Ok(false);
         }
+        // Insert in order of handshake key
+        self.queue_rx.insert(index, incoming);
 
         Ok(is_client_hello)
+    }
+
+    /// Remove the handshakes that are processed or in the queue already, or return `None` if
+    /// nothing else is left.
+    fn discard_known_handshakes(&mut self, mut incoming: Incoming) -> Option<Incoming> {
+        for mut record in mem::take(incoming.records_mut()) {
+            let had_handshakes = !record.handshakes().is_empty();
+            record.retain_handshakes(|h| {
+                h.header.message_seq >= self.peer_handshake_seq_no && !self.is_queued(&h.header)
+            });
+            if had_handshakes && record.handshakes().is_empty() {
+                self.push_buffer(record.into_buffer());
+            } else {
+                incoming.records_mut().push(record);
+            }
+        }
+        (!incoming.records().is_empty()).then_some(incoming)
+    }
+
+    /// Whether the queue has each byte of this piece already.
+    fn is_queued(&self, new: &Header) -> bool {
+        let mut found = false;
+        let mut from = new.fragment_offset;
+        let records = self.queue_rx.iter().flat_map(|i| i.records().iter());
+        for h in records.flat_map(|r| r.handshakes().iter()) {
+            let old = &h.header;
+            if (old.message_seq, old.msg_type, old.length)
+                == (new.message_seq, new.msg_type, new.length)
+                && old.fragment_offset <= from
+                && !h.is_handled()
+            {
+                found = true;
+                from = from.max(old.fragment_offset + old.fragment_length);
+            }
+        }
+        found && from >= new.fragment_offset + new.fragment_length
     }
 
     /// Whether the queue has room for another entry.
     ///
     /// Until the peer's keys are installed nothing queued is authenticated, so
     /// a full queue may give up its last entry for a fragment the handshake
-    /// reaches sooner. Otherwise the caller drops the datagram, like one lost
-    /// in transit.
+    /// reaches sooner. Later, it may give up application data only: a peer that
+    /// sends much of it early must not stop its own handshake. Otherwise the
+    /// caller drops the datagram, like one lost in transit.
     fn make_room(&mut self, may_evict_last: bool) -> bool {
         if self.queue_rx.len() < self.config.max_queue_rx() {
             return true;
         }
 
-        if self.peer_encryption_enabled || !may_evict_last {
+        let last_is_data = self.queue_rx.back().is_some_and(|last| {
+            let mut records = last.records().iter();
+            records.all(|r| r.record().content_type == ContentType::ApplicationData)
+        });
+        if !may_evict_last || (self.peer_encryption_enabled && !last_is_data) {
             debug!(
                 "Receive queue full (max {}): {:?}",
                 self.config.max_queue_rx(),
@@ -434,9 +468,13 @@ impl Engine {
             }
         }
 
+        // The entries that start with a handshake come first, in an order of their own.
         let search_result = self
             .queue_rx
-            .binary_search_by_key(&seq_current, |item| item.first().record().sequence);
+            .binary_search_by_key(&(true, seq_current), |item| {
+                let first = item.first();
+                (first.first_handshake().is_none(), first.record().sequence)
+            });
 
         match search_result {
             // Record order alone cannot justify evicting a queued entry.
@@ -672,58 +710,36 @@ impl Engine {
     }
 
     pub fn has_complete_handshake(&mut self, wanted: MessageType) -> bool {
-        self.has_complete_handshake_with_seq(wanted, self.peer_handshake_seq_no)
+        Self::pieces(&self.queue_rx, wanted, self.peer_handshake_seq_no).is_some()
     }
 
-    fn has_complete_handshake_with_seq(&mut self, wanted: MessageType, expected_seq: u16) -> bool {
-        let mut skip_handled = self
-            .queue_rx
-            .iter()
-            .flat_map(|i| i.records().iter())
-            .skip_while(|r| r.is_handled())
-            // Cap to MAX_DEFRAGMENT_PACKETS to avoid misbehaving peers
-            .take(MAX_DEFRAGMENT_PACKETS)
-            .flat_map(|r| r.handshakes().iter())
-            .skip_while(|h| h.is_handled())
-            .peekable();
-
-        let maybe_first_handshake = skip_handled.peek();
-
-        let Some(first) = maybe_first_handshake else {
-            return false;
-        };
-
-        if first.header.message_seq != expected_seq {
-            return false;
-        }
-
-        if first.header.msg_type != wanted {
-            return false;
-        }
-
-        let wanted_seq = first.header.message_seq;
-        let wanted_length = first.header.length;
-        let mut last_fragment_end = 0;
-
-        for h in skip_handled {
-            // A different seq means we're looking at a different handshake
-            if wanted_seq != h.header.message_seq {
-                continue;
-            }
-
-            // Check fragment contiguity
-            if h.header.fragment_offset != last_fragment_end {
-                return false;
-            }
-            last_fragment_end = h.header.fragment_offset + h.header.fragment_length;
-
-            // Found the last fragment to complete the wanted handshake.
-            if last_fragment_end == wanted_length {
-                return true;
-            }
-        }
-
-        false
+    /// The pieces of the next message in the order of their offsets, if they are complete.
+    ///
+    /// A peer that repeats a flight can cut the messages in other pieces (RFC 6347 section 4.2.3)
+    /// and put them in other datagrams. So the pieces can overlap, and the queue can have them in
+    /// any order.
+    fn pieces(queue: &QueueRx, wanted: MessageType, seq: u16) -> Option<Vec<(&Handshake, &[u8])>> {
+        let records = queue.iter().flat_map(|i| i.records().iter());
+        let mut pieces: Vec<_> = records
+            .flat_map(|r| r.handshakes().iter().map(move |h| (h, r.buffer())))
+            .filter(|(h, _)| {
+                h.header.message_seq == seq && h.header.msg_type == wanted && !h.is_handled()
+            })
+            .collect();
+        pieces.sort_by_key(|(h, _)| (h.header.length, h.header.fragment_offset));
+        let complete = pieces
+            .chunk_by(|(a, _), (b, _)| a.header.length == b.header.length)
+            .find(|same_length| {
+                let mut end = 0;
+                for (h, _) in *same_length {
+                    if h.header.fragment_offset > end {
+                        return false;
+                    }
+                    end = end.max(h.header.fragment_offset + h.header.fragment_length);
+                }
+                end == same_length[0].0.header.length
+            });
+        complete.map(<[_]>::to_vec)
     }
 
     pub fn next_handshake(
@@ -731,23 +747,15 @@ impl Engine {
         wanted: MessageType,
         defragment_buffer: &mut Buf,
     ) -> Result<Option<Handshake>, InternalError> {
-        if !self.has_complete_handshake(wanted) {
+        let Some(pieces) = Self::pieces(&self.queue_rx, wanted, self.peer_handshake_seq_no) else {
             return Ok(None);
-        }
-
-        let iter = self
-            .queue_rx
-            .iter()
-            .flat_map(|i| i.records().iter())
-            .skip_while(|r| r.is_handled())
-            .flat_map(|r| r.handshakes().iter().map(move |h| (h, r.buffer())))
-            .skip_while(|(h, _)| h.is_handled());
+        };
 
         // This sets the handled flag on the handshake.
         // Passing Some(&mut self.transcript) to have defragment write to transcript
         // before creating the handshake, avoiding borrow conflicts.
         let handshake = Handshake::defragment(
-            iter,
+            pieces.into_iter(),
             defragment_buffer,
             self.cipher_suite,
             Some(&mut self.transcript),
@@ -755,6 +763,14 @@ impl Engine {
 
         // Move the expected seq_no along
         self.peer_handshake_seq_no = handshake.header.message_seq + 1;
+
+        // Other copies of this message must not stay in the queue.
+        let records = self.queue_rx.iter().flat_map(|i| i.records().iter());
+        for h in records.flat_map(|r| r.handshakes().iter()) {
+            if h.header.message_seq < self.peer_handshake_seq_no {
+                h.set_handled();
+            }
+        }
 
         Ok(Some(handshake))
     }
@@ -764,11 +780,7 @@ impl Engine {
             .queue_rx
             .iter()
             .flat_map(|i| i.records().iter())
-            .find(|r| !r.is_handled())?;
-
-        if record.record().content_type != ctype {
-            return None;
-        }
+            .find(|r| !r.is_handled() && r.record().content_type == ctype)?;
 
         record.set_handled();
 

@@ -1503,24 +1503,13 @@ mod tests {
     #[test]
     #[cfg(all(feature = "rcgen", any(feature = "aws-lc-rs", feature = "rust-crypto")))]
     fn auto_retains_hello_when_assembly_is_incomplete() {
-        // The coverage check sees both bytes, but defragmentation stops at the
-        // different message type, leaving both fragments queued for later.
+        // The second piece is of a different message.
         let fragments = [
             (MessageType::ClientHello, 0, 1),
             (MessageType::ServerHello, 1, 1),
         ];
         let packet = client_hello_fragments(2, &fragments);
-        assert_auto_retains_unconsumed_hello(packet, false);
-    }
-
-    #[test]
-    #[cfg(all(feature = "rcgen", any(feature = "aws-lc-rs", feature = "rust-crypto")))]
-    fn auto_retains_hello_when_fragment_capacity_is_exceeded() {
-        let fragments: Vec<_> = (0..51)
-            .map(|offset| (MessageType::ClientHello, offset, 1))
-            .collect();
-        let packet = client_hello_fragments(51, &fragments);
-        assert_auto_retains_unconsumed_hello(packet, true);
+        assert_auto_retains_unconsumed_hello(packet);
     }
 
     #[cfg(all(feature = "rcgen", any(feature = "aws-lc-rs", feature = "rust-crypto")))]
@@ -1548,9 +1537,8 @@ mod tests {
     }
 
     #[cfg(all(feature = "rcgen", any(feature = "aws-lc-rs", feature = "rust-crypto")))]
-    fn assert_auto_retains_unconsumed_hello(packet: Vec<u8>, capacity_error: bool) {
+    fn assert_auto_retains_unconsumed_hello(packet: Vec<u8>) {
         use crate::certificate::generate_self_signed_certificate;
-        use crate::error::TransientError;
 
         let now = Instant::now();
         let certificate = generate_self_signed_certificate().expect("certificate");
@@ -1565,22 +1553,11 @@ mod tests {
         while !matches!(server.poll_output(&mut output), Output::Timeout(_)) {}
         assert!(server.engine.transcript.is_empty());
 
-        // Reattempting assembly proves that the candidate was not consumed.
-        let error = server
+        let hello = server
             .engine
-            .next_client_hello_for_auto_sense(&mut server.defragment_buffer)
-            .expect_err("unconsumed fragments still fail assembly");
-        if capacity_error {
-            assert!(matches!(
-                error,
-                InternalError::Transient(TransientError::TooManyRecords)
-            ));
-        } else {
-            assert!(matches!(
-                error,
-                InternalError::Transient(TransientError::ParseIncomplete)
-            ));
-        }
+            .next_client_hello_for_auto_sense(&mut server.defragment_buffer);
+        assert!(matches!(hello, Ok(None)));
+        assert_eq!(server.engine.pending_records().count(), 1);
 
         let (_, _, _, retained, _) = server.into_parts();
         assert_eq!(

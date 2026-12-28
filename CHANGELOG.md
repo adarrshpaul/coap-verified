@@ -49,6 +49,13 @@
 - **A sensor that starts again no longer loses readings.** Some libraries for small devices begin with the same message ID
   each time. The server then took the next reading for a copy of the first one, for 4 minutes: it answered 2.04 and did not
   call your handler. Now a copy must also have the same bytes. `FixedServer` and `Client` had the same fault.
+- **DTLS over a network that loses packets.** With certificates, about 1 of 9 handshakes never ended if the other side
+  repeated its messages in other pieces, as OpenSSL does. With a shared key, a session could be open but give no more messages
+  after the 30th. A device that sent data at once could stop its own handshake. In DTLS 1.3, a few copies of a hello used all
+  retries of the server.
+- Gateway: if our last packet of the handshake got lost, a device with a Connection ID waited 30 seconds. It gets the packet
+  again now.
+- DTLS 1.3: a message that asks for more Connection IDs, or gives a new one, was an error.
 - A server with more than 265 messages each second to all its clients used a message ID again too early, and a client could
   ignore a notification. Now each client has its own numbers.
 - `Endpoint` always remembers the newest proof of an address. Before, one computer with 10,000 ports could fill the list, and all
