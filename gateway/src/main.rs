@@ -43,7 +43,7 @@ use tokio::sync::mpsc;
 
 use cluster::{Addresses, Cluster, Frame};
 use config::{fail, parse_devices, parse_revoked, DeviceSource, Devices, Settings};
-use dtls::{Dtls, SessionId};
+use dtls::{Dtls, Payer, SessionId};
 use handover::Moving;
 use metrics::Metrics;
 use net::{Route, UdpSocket};
@@ -58,20 +58,31 @@ enum Peer {
     Secure(SessionId),
 }
 
-/// Limits datagrams for each [`network`]: one second of burst, then `rate` each second.
+/// All sessions of a device, or all addresses of a [`network`], are one client. They share its part
+/// of the memory.
+fn owner(peer: &Peer) -> Peer {
+    match peer {
+        Peer::Plain(from) => Peer::Plain(SocketAddr::new(network(from.peer.ip()), 0).into()),
+        Peer::Secure(id) => Peer::Secure(id.owner()),
+    }
+}
+
+/// Limits datagrams for each payer in each [`network`]: one second of burst, then `rate` each second.
+/// A device pays for itself, so false datagrams with the address of a plant cannot stop its sensors.
 struct RateLimit {
     rate: u32,
-    seen: HashMap<IpAddr, (Instant, u32)>,
+    seen: HashMap<(Option<IpAddr>, Payer), (Instant, u32)>,
 }
 
 impl RateLimit {
     const MAX_ADDRESSES: usize = 100_000;
 
-    fn allow(&mut self, address: IpAddr, now: Instant) -> bool {
-        if self.rate == 0 {
+    fn allow(&mut self, address: IpAddr, payer: Payer, now: Instant) -> bool {
+        if self.rate == 0 || payer == Payer::Nobody {
             return true;
         }
-        let address = network(address);
+        let device = matches!(payer, Payer::Device(_));
+        let address = ((!device).then(|| network(address)), payer);
         if self.seen.len() >= Self::MAX_ADDRESSES && !self.seen.contains_key(&address) {
             // Many false addresses. To forget all counts is better than to refuse new clients.
             self.seen.clear();
@@ -84,6 +95,10 @@ impl RateLimit {
         *count <= self.rate
     }
 }
+
+/// Remembered requests. A device can repeat a command for 4 minutes (RFC 7252 section 4.8.2).
+/// shortcut: 400 commands each second. With more, the oldest ones are forgotten earlier, so add gateways.
+const MAX_EXCHANGES: usize = 100_000;
 
 /// Time to repeat the last response one time if it was lost (RFC 7252 ACK_TIMEOUT * 1.5).
 const LINGER: Duration = Duration::from_secs(3);
@@ -219,6 +234,15 @@ impl Gateway {
         match (to.via, &self.neighbours) {
             (Some(gateway), Some(n)) => n.send(&Frame::ToDevice(to, record), gateway).await,
             _ => transmit(self.secure.as_ref(), record, to).await,
+        }
+    }
+
+    fn payer(&self, from: Route, datagram: &[u8]) -> Payer {
+        let elsewhere = |n: &Neighbours| n.cluster.owner(datagram).is_some();
+        match &self.dtls {
+            _ if self.neighbours.as_ref().is_some_and(elsewhere) => Payer::Elsewhere,
+            Some(d) => d.payer(&from, datagram),
+            None => Payer::Nobody,
         }
     }
 
@@ -371,9 +395,9 @@ impl Gateway {
         );
     }
 
-    fn allow(&mut self, from: Route) -> bool {
+    fn allow(&mut self, from: Route, payer: Payer) -> bool {
         self.metrics.datagrams.fetch_add(1, Relaxed);
-        let ok = self.limit.allow(from.peer.ip(), Instant::now());
+        let ok = self.limit.allow(from.peer.ip(), payer, Instant::now());
         if !ok {
             self.metrics.rate_limited.fetch_add(1, Relaxed);
         }
@@ -576,17 +600,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
         max_body: settings.max_body,
         verify_addresses: settings.verify_addresses,
+        max_exchanges: MAX_EXCHANGES,
+        max_exchange_bytes: 32 * 1024 * 1024,
         ..Config::default()
     };
     let mut secret = [0; 16];
     openssl::rand::rand_bytes(&mut secret)?;
     let (done, mut results) = mpsc::unbounded_channel();
+    let mut endpoint = Endpoint::new(endpoint_config, u128::from_be_bytes(secret));
+    endpoint.set_owner(owner);
     let mut gateway = Gateway {
         plain,
         secure,
         dtls,
         neighbours,
-        endpoint: Endpoint::new(endpoint_config, u128::from_be_bytes(secret)),
+        endpoint,
         limit: RateLimit {
             rate: settings.rate,
             seen: HashMap::new(),
@@ -615,14 +643,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             // Some systems report an ICMP error of an earlier send as a receive error.
             r = receive(gateway.plain.as_ref(), &mut plain_buf) => if let Ok((len, size, from)) = r {
                 for datagram in plain_buf[..len].chunks(size) {
-                    if gateway.allow(from) {
+                    if gateway.allow(from, Payer::Stranger) {
                         gateway.message(Peer::Plain(from), datagram).await;
                     }
                 }
             },
             r = receive(gateway.secure.as_ref(), &mut secure_buf) => if let Ok((len, size, from)) = r {
                 for datagram in secure_buf[..len].chunks(size) {
-                    if gateway.allow(from) {
+                    let payer = gateway.payer(from, datagram);
+                    if gateway.allow(from, payer) {
                         gateway.secure_datagram(from, datagram).await;
                     }
                 }
@@ -731,25 +760,30 @@ mod tests {
 
     #[test]
     fn rate_limit() {
+        const S: Payer = Payer::Stranger;
         let mut l = RateLimit {
             rate: 3,
             seen: HashMap::new(),
         };
         let (a, b) = (IpAddr::from([1, 1, 1, 1]), IpAddr::from([2, 2, 2, 2]));
         let t = Instant::now();
-        let burst: Vec<bool> = (0..5).map(|_| l.allow(a, t)).collect();
+        let burst: Vec<bool> = (0..5).map(|_| l.allow(a, S, t)).collect();
         assert_eq!(burst, [true, true, true, false, false]);
-        assert!(l.allow(b, t), "clients do not share a limit");
-        assert!(l.allow(a, t + Duration::from_secs(1)));
+        assert!(l.allow(b, S, t), "clients do not share a limit");
+        assert!(
+            l.allow(a, Payer::Handshake, t),
+            "false datagrams do not count here"
+        );
+        assert!(l.allow(a, S, t + Duration::from_secs(1)));
         let ip = |s: &str| s.parse::<IpAddr>().unwrap();
         // One IPv6 client with a new address for each datagram.
-        let burst = (0..5).filter(|i| l.allow(ip(&format!("2001:db8::{i}")), t));
+        let burst = (0..5).filter(|i| l.allow(ip(&format!("2001:db8::{i}")), S, t));
         assert_eq!(burst.count(), 3);
-        assert!(l.allow(ip("2001:db8:0:1::1"), t), "a different network");
+        assert!(l.allow(ip("2001:db8:0:1::1"), S, t), "a different network");
         // A socket for both shows IPv4 clients in this form. They are not one network.
         assert_eq!(network(ip("::ffff:1.1.1.1")), a);
         for i in 0..200_000u32 {
-            l.allow(IpAddr::from(i.to_be_bytes()), t);
+            l.allow(IpAddr::from(i.to_be_bytes()), S, t);
         }
         assert!(l.seen.len() <= RateLimit::MAX_ADDRESSES);
     }

@@ -42,6 +42,9 @@ impl From<reqwest::Error> for Failure {
     fn from(e: reqwest::Error) -> Self {
         if e.is_timeout() {
             Self::Timeout
+        } else if e.is_connect() {
+            // It got nothing, so it did not run.
+            Self::Busy
         } else {
             // The URL can contain a secret. Keep it out of the log.
             Self::bad(e.without_url())
@@ -178,6 +181,11 @@ mod tests {
             assert_eq!(response.code, Code::GATEWAY_TIMEOUT);
             assert!(time < ms(2000), "{time:?}");
         }
+
+        // Nobody listens. The device can send its data again.
+        let mut nobody = drip(WHOLE, ms(1), 7);
+        nobody.routes[0].url = "http://127.0.0.1:1/".parse().unwrap();
+        assert_eq!(ask(&nobody).await.0.code, Code::SERVICE_UNAVAILABLE);
 
         // The function stops in the middle.
         let (response, _) = ask(&drip(WHOLE, ms(1), 4)).await;

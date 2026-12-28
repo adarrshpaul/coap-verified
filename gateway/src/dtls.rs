@@ -3,6 +3,7 @@
 
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::{BuildHasher, RandomState};
 use std::io::{self, Read, Write};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
@@ -41,7 +42,34 @@ const CIPHERS: &str = "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256
     PSK-AES128-GCM-SHA256:PSK-AES128-CCM:PSK-AES128-CCM8:@SECLEVEL=0";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct SessionId(u64);
+pub struct SessionId {
+    number: u64,
+    /// The same for all sessions of one device. A hash of its name with a secret of this process.
+    device: u64,
+}
+
+impl SessionId {
+    /// The same value for all sessions of one device.
+    pub fn owner(self) -> Self {
+        Self { number: 0, ..self }
+    }
+}
+
+/// Who pays for a datagram in the rate limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Payer {
+    /// It looks like a record of this device. Its key decides later, but a stranger must guess the address
+    /// and the port, or a connection ID.
+    Device(SessionId),
+    /// A device that returned its cookie.
+    Handshake,
+    /// The connection ID is of a different gateway, which checks the record.
+    Elsewhere,
+    /// The sender address can be false, and an answer costs work.
+    Stranger,
+    /// The answer is small and leaves nothing in memory, or there is none.
+    Nobody,
+}
 
 /// The memory "socket" of one peer.
 #[derive(Default)]
@@ -322,6 +350,7 @@ pub struct Dtls {
     max_sessions: usize,
     idle_timeout: Duration,
     next_id: u64,
+    names: RandomState,
 }
 
 impl Dtls {
@@ -439,6 +468,7 @@ impl Dtls {
             max_sessions,
             idle_timeout,
             next_id: 0,
+            names: RandomState::new(),
         })
     }
 
@@ -502,6 +532,42 @@ impl Dtls {
         }
     }
 
+    fn new_id(&mut self, name: &str) -> SessionId {
+        self.next_id += 1;
+        SessionId {
+            number: self.next_id,
+            device: self.names.hash_one(name),
+        }
+    }
+
+    /// A session that this datagram can belong to. A device with a connection ID must use it (RFC 9146
+    /// section 3).
+    fn session_of(&self, peer: &Route, datagram: &[u8]) -> Option<SessionId> {
+        if datagram.first() == Some(&cid::TLS12_CID) {
+            return cid::of(datagram).and_then(|c| self.by_cid.get(&c).copied());
+        }
+        let id = self.by_address.get(peer).copied();
+        id.filter(|id| self.sessions.get(id).is_some_and(|s| s.link.is_none()))
+    }
+
+    pub fn payer(&self, peer: &Route, datagram: &[u8]) -> Payer {
+        if let Some(h) = Hello::parse(datagram) {
+            return if self.has_cookie(*peer, &h) {
+                Payer::Handshake
+            } else {
+                Payer::Nobody
+            };
+        }
+        if let Some(id) = self.session_of(peer, datagram) {
+            return Payer::Device(id.owner());
+        }
+        match self.handshakes.get(peer) {
+            Some(h) if h.verified(self.info) => Payer::Handshake,
+            None if datagram.first() != Some(&22) => Payer::Nobody,
+            _ => Payer::Stranger,
+        }
+    }
+
     pub fn receive(&mut self, peer: Route, datagram: &[u8], now: Instant) -> Output {
         // Record header: type, version (2), epoch (2), sequence (6), length (2).
         let (Some(&kind), Some(epoch)) = (datagram.first(), datagram.get(3..5)) else {
@@ -515,17 +581,13 @@ impl Dtls {
         let pending = self.handshakes.contains_key(&peer);
         if kind == cid::TLS12_CID {
             // The ID shows the session, and the address does not matter.
-            let known = cid::of(datagram).and_then(|c| self.by_cid.get(&c).copied());
-            return match known {
+            return match self.session_of(&peer, datagram) {
                 Some(id) => self.read(id, peer, datagram, now),
                 None if pending => self.handshake(peer, datagram, now),
                 None => Output::default(),
             };
         }
-        // A device with a connection ID must use it (RFC 9146 section 3).
-        let established = self.by_address.get(&peer).copied();
-        let established =
-            established.filter(|id| self.sessions.get(id).is_some_and(|s| s.link.is_none()));
+        let established = self.session_of(&peer, datagram);
         if hello || pending && (handshake_part || established.is_none()) {
             self.handshake(peer, datagram, now)
         } else if let Some(id) = established {
@@ -681,8 +743,7 @@ impl Dtls {
             out.handshake_failed = true;
             return out;
         }
-        let id = SessionId(self.next_id);
-        self.next_id += 1;
+        let id = self.new_id(&identity);
         if let Some((cid, _)) = &link {
             self.by_cid.insert(*cid, id);
         }
@@ -893,8 +954,7 @@ impl Dtls {
             }
             None => None,
         };
-        let id = SessionId(self.next_id);
-        self.next_id += 1;
+        let id = self.new_id(&m.identity);
         self.by_cid.insert(m.cid, id);
         self.by_address.entry(m.address).or_insert(id);
         let session = Session {
@@ -1168,6 +1228,39 @@ mod tests {
             s.tick(now);
         }
         assert_eq!((waiting.len(), s.len()), (0, usize::from(ALL)));
+    }
+
+    /// The payer of each kind of datagram. All but the last one can have a false sender address.
+    #[test]
+    fn strangers_cannot_use_the_rate_of_a_device() {
+        let (mut s, now) = (server(10), Instant::now());
+        let (mut a, id) = open(&mut s, 1, now);
+        let (mut b, other) = open(&mut s, 2, now);
+        assert!(
+            id != other && id.owner() == other.owner(),
+            "the same device"
+        );
+        for (port, c) in [(1, &mut a), (2, &mut b)] {
+            let d = encrypt(c, b"x");
+            assert_eq!(s.payer(&addr(port), &d), Payer::Device(id.owner()));
+            assert_eq!(s.payer(&addr(3), &d), Payer::Nobody);
+        }
+        let mut new = client("b", &[9; 16], "PSK-AES128-CCM8");
+        let mut payers = Vec::new();
+        for _ in 0..3 {
+            let _ = new.connect();
+            for d in std::mem::take(&mut new.get_mut().output) {
+                payers.push(s.payer(&addr(3), &d));
+                let out = s.receive(addr(3), &d, now);
+                new.get_mut().input.extend(out.datagrams);
+            }
+        }
+        assert_eq!(payers[..2], [Payer::Nobody, Payer::Handshake]);
+        assert!(payers[2..].iter().all(|p| *p == Payer::Handshake) && payers.len() > 2);
+        // A hello in parts.
+        let mut part = first_hello();
+        part[24] -= 1;
+        assert_eq!(s.payer(&addr(4), &part), Payer::Stranger);
     }
 
     #[test]
