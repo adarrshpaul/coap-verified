@@ -60,6 +60,15 @@
 - **A sensor that starts again no longer loses readings.** Some libraries for small devices begin with the same message ID
   each time. The server then took the next reading for a copy of the first one, for 4 minutes: it answered 2.04 and did not
   call your handler. Now a copy must also have the same bytes. `FixedServer` and `Client` had the same fault.
+- **An alarm no longer waits for a large file.** Our clients sent nothing else until a download or an upload was complete: with
+  50 ms for each answer, a reading waited 10 seconds for a file of 200 KB. In a proxy, the file of one client also stopped the
+  requests of all others to that server. Now other requests go between two blocks. Two uploads, and two requests for the
+  same address, still go one after the other. With a server that first acknowledges and answers later, they did not.
+- **Large files through the proxy.** The proxy did not prove its address to the server, so a server of this library sent it
+  blocks of 64 bytes: 200 KB with 50 ms for each answer ended with 5.04 after 50 seconds, and now needs 11. For the same
+  reason, a client without the Echo option could not observe through the proxy.
+- After a 4.29 for one `Proxy-Uri`, `Client` sent nothing to the other addresses of that proxy until the time was over.
+- An encrypted upload above 65,535 bytes fails, because AES-CCM takes no more. Now the error says so.
 - **DTLS over a network that loses packets.** With certificates, about 1 of 9 handshakes never ended if the other side
   repeated its messages in other pieces, as OpenSSL does. With a shared key, a session could be open but give no more messages
   after the 30th. A device that sent data at once could stop its own handshake. In DTLS 1.3, a few copies of a hello used all

@@ -233,6 +233,11 @@ fn limits() {
         client().protect_request(&proxy).unwrap_err(),
         OscoreError::ProxyUri
     );
+    let large = Message::new(Type::Confirmable, Code::PUT, 1).payload(&[0; 1 << 16]);
+    assert_eq!(
+        client().protect_request(&large).unwrap_err(),
+        OscoreError::EncryptionFailed
+    );
     assert!(!format!("{:?}", client()).contains("key"));
 }
 

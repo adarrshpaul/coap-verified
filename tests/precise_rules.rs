@@ -396,6 +396,13 @@ fn the_client_repeats_only_when_that_helps_and_is_safe() {
             assert_eq!(find(&out[0], N::OBSERVE).len(), usize::from(observe));
         }
     }
+    // An encrypted request that is sent again is a replay.
+    let mut c = new_client();
+    let secret = con(Code::FETCH, 0, "x").option(N::OBSERVE, &[]);
+    c.send(secret.option(N::OSCORE, &[1, 5]), 0);
+    let m = one(&mut c);
+    give(&mut c, echo(&m, Code::CONTENT), 0);
+    assert!(sent(&mut c).is_empty() && c.event().is_some());
     // An error with Echo that is not 4.01 is a result.
     let mut c = new_client();
     c.send(con(Code::GET, 0, "x"), 0);

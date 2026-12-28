@@ -137,6 +137,8 @@ faults.
 | **After each update of a gateway, devices got no answer for 5 seconds.** Of 1,000 sensors, about 480 had to repeat a message after each update, and now about 15. | a simulation of what AWS does in an update, with 1,000 sensors that send all the time |
 | **In an update with many devices, many sessions got lost:** 2,195 of 4,000 with a tenth of a processor, and all above the limit of one gateway. Now none. | the same simulation, and a slow processor |
 | **1,000 devices that downloaded the same file of 1 MB stopped the gateway.** The function ran for each block and returned the whole file: 1.7 GB of memory, and after 40 seconds nobody had the file. Now the function runs one time for each download, and all have the file after a minute. | a simulated firmware update |
+| **An alarm waited until a large file was complete**, if the same client or the same proxy had a download or upload open: 10 seconds for 200 KB with 50 ms for each answer. | the program for a test plant on AWS, which measures how long each reading waits |
+| **A file of 200 KB through the proxy failed each time** with 50 ms for each answer. The proxy did not prove its address, so it got blocks of 64 bytes. | the same measurement with a proxy |
 | A revoked token (ACE) could work again if the device had more than 1,000 of them in memory. | reading |
 | With Q-Block, a client got 5.03 after 64 uploads in 4 minutes, and all clients together after 256. | reading |
 | Two of our repairs made new faults: a second hello in two pieces got no answer, and all devices behind one address shared a fixed limit. Never released. | test of small packets, and reading our own changes |

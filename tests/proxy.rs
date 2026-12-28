@@ -61,6 +61,16 @@ impl Net {
         self.servers.insert(name.into(), server);
     }
 
+    /// It checks addresses, as the servers in the packages do.
+    fn careful_server(&mut self, name: &str, handler: impl FnMut(&Request) -> Response + 'static) {
+        self.server(name, handler);
+        let config = Config {
+            max_observers: 10,
+            ..Config::default()
+        };
+        self.servers.get_mut(name).unwrap().0 = Endpoint::new(config, 9);
+    }
+
     fn send(&mut self, who: u8, message: Message) -> RequestId {
         let client = || Client::new(u64::from(who) << 32 | 5, 100_000);
         let id = self
@@ -409,6 +419,32 @@ fn bodies_of_many_blocks_in_both_directions() {
     assert_eq!(net.asked["a"], 1);
 }
 
+/// A server gives small blocks to an address that it does not know (RFC 9175 section 2.4). With 50 ms for
+/// each block of 64 bytes, a file of 200 KB took longer than the 50 seconds that the proxy waits.
+#[test]
+fn a_proxy_proves_its_address_to_the_server() {
+    let new = || {
+        let mut net = Net::new(settings());
+        net.careful_server("a", |_| text(&"y".repeat(3000)).option(N::OBSERVE, &[]));
+        net
+    };
+    // The first small block, and three of 1,024 bytes. A command runs one time.
+    for (code, calls) in [(Code::GET, 4), (Code::POST, 1)] {
+        let mut net = new();
+        let r = net.ask(1, request(code, "coap://a/x"));
+        assert_eq!((r.code, r.payload.len()), (Code::CONTENT, 3000));
+        assert_eq!(net.asked["a"], calls);
+    }
+    // Also to observe, for a client that does not know the option.
+    let mut net = new();
+    net.careful_server("a", |_| text("0").option(N::OBSERVE, &[]));
+    let observe = get("coap://a/x").option(N::OBSERVE, &[]);
+    net.proxy
+        .receive_client(1, &observe.to_vec().unwrap(), net.now);
+    net.run();
+    assert_eq!(net.servers["a"].0.observers().count(), 1);
+}
+
 #[test]
 fn a_server_that_does_not_answer() {
     let mut net = Net::new(settings());
@@ -666,6 +702,54 @@ fn the_question_of_the_server_goes_to_the_client() {
     });
     let r = net.ask(1, get("coap://a/x"));
     assert_eq!((r.code, r.payload.len()), (Code::CONTENT, 3000));
+    // This client does not answer, and the proxy does not answer for it.
+    let asked = net.asked["a"];
+    let request = get("coap://a/y").to_vec().unwrap();
+    net.proxy.receive_client(9, &request, net.now);
+    net.run();
+    assert_eq!(net.asked["a"], asked + 1);
+}
+
+/// With a value that the server did not ask for, an old request would look new.
+#[test]
+fn a_proxy_does_not_say_that_a_request_is_new() {
+    // The value from one client does not go into the request of another one.
+    let mut net = Net::new(settings());
+    net.server("a", |r| {
+        assert_eq!(r.option(N::ECHO), None);
+        text("0")
+            .option(N::OSCORE, &[])
+            .option(N::ECHO, b"for later")
+    });
+    for client in 1..=2 {
+        let secret = request(Code::FETCH, "coap://a/").option(N::OSCORE, &[1, client]);
+        net.ask(client, secret.option(N::OBSERVE, &[]));
+    }
+    // Between two blocks of an upload, the server did not run the request yet.
+    let mut proxy = Proxy::<u8, String>::new(settings(), 7);
+    let upload = request(Code::PUT, "coap://a/x").payload(&[1; 1500]);
+    proxy.receive_client(1, &upload.to_vec().unwrap(), 0);
+    let Some(Action::Request(id, upload, Some(_))) = proxy.action() else {
+        panic!("a request");
+    };
+    proxy.forward(id, &upload, "a".into(), 0);
+    let mut next = || match proxy.action() {
+        Some(Action::ToServer(_, bytes)) => {
+            let m = Message::parse(&bytes).unwrap();
+            let mut more = Message::new(Type::Acknowledgement, Code::CONTINUE, m.message_id.0);
+            more.token = m.token.clone();
+            more = more
+                .option(N::BLOCK1, &[0x0e])
+                .option(N::ECHO, b"for later");
+            proxy.receive_server("a".into(), &more.to_vec().unwrap(), 0);
+            m
+        }
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(next().payload.len(), 1024);
+    let second = next();
+    assert_eq!(second.payload.len(), 1500 - 1024);
+    assert!(second.options.iter().all(|(n, _)| *n != N::ECHO));
 }
 
 #[test]
@@ -726,9 +810,15 @@ fn too_many_servers() {
 
 #[test]
 fn a_busy_server_gets_no_more_requests_for_some_time() {
-    // RFC 8516, in the client.
+    // RFC 8516, in the client. A client of a proxy can have the address in one option.
+    for address in [N::URI_PATH, N::PROXY_URI] {
+        busy_server(address);
+    }
+}
+
+fn busy_server(address: u16) {
     let mut client = Client::new(1, 1000);
-    let get = |path: &[u8]| Message::new(Type::Confirmable, Code::GET, 0).option(N::URI_PATH, path);
+    let get = |name: &[u8]| Message::new(Type::Confirmable, Code::GET, 0).option(address, name);
     client.send(get(b"a"), 0);
     let m = Message::parse(&client.transmit().unwrap()).unwrap();
     let mut slow = Message::new(
@@ -937,10 +1027,10 @@ fn observations_with_different_hop_limits_all_end() {
 fn an_observation_goes_on_after_the_server_starts_again() {
     let mut net = Net::new(settings());
     let observe = || get("coap://a/x").option(N::OBSERVE, &[]);
-    net.server("a", |_| text("1").option(N::OBSERVE, &[]));
+    net.careful_server("a", |_| text("1").option(N::OBSERVE, &[]));
     net.send(1, observe());
     let other = net.send(2, observe());
-    net.server("a", |_| text("2").option(N::OBSERVE, &[]));
+    net.careful_server("a", |_| text("2").option(N::OBSERVE, &[]));
     net.wait(60_000);
     let id = net.send(1, observe());
     assert_eq!(net.result(id).unwrap().payload, b"2");
