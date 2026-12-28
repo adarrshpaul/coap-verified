@@ -13,6 +13,13 @@
 ### Security
 - **Forged answers.** While a request of our client waited for the one before it, a datagram with a false sender address could
   be its answer, and nobody had to guess a token. A proxy could store this answer for other clients.
+- **DTLS: a flood of false hellos stopped all new devices**, in the gateway, `serveDtls` and `serve_dtls`. They remembered each
+  sender for some seconds before it proved its address. Now a device with a shared key costs no memory before that. Also,
+  many devices that connect at the same moment no longer end the handshakes of each other.
+- **Gateway: datagrams with the false address of a plant stopped its sensors**, because they used the rate limit of that address.
+  Now each device with a session has its own limit of `COAP_RATE`.
+- **One stolen key with many sessions could stop the uploads of all others**, and push out their remembered commands. All
+  sessions of a device, and without DTLS all ports of a network, now share the part of one client. New: `Endpoint::set_owner`.
 - **Proxy: one client could stop the name lookups of all others** with names that have a slow DNS server. In TypeScript and
   Python, a client now has two lookups at a time, and all share an answer for 30 seconds. While two names of clients without an
   address proof are open, the next such client gets 4.01 with an Echo option, also in Rust. New: `uri::network` and `Endpoint::peer`.
@@ -32,6 +39,9 @@
   feature `algorithms`. Now they are erased.
 
 ### Fixed
+- The gateway remembers 100,000 requests. Before, with more than 40 commands each second, a command that a device repeated
+  after some minutes could run again.
+- Gateway: if no function listens at the address, the device gets 5.03 with a time to try again. Before, it got 5.02.
 - An error in `SecureApp` outside your handler, for example a store that does not answer, gave the client no answer, and each such
   request kept its place for 4 minutes. With 64 of them, the device was locked out. Now it gets 5.00 at once, also over WebSocket.
 - `Endpoint` with a full table forgets GET and FETCH before commands. Before, 10,000 reads made a repeated POST run again.

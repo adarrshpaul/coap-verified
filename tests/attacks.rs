@@ -933,13 +933,13 @@ fn one_stolen_key_cannot_stop_the_uploads_of_others() {
             Event::Request(..) => Code::CHANGED,
             Event::None => Code::EMPTY,
         };
-        let start = |i: u16, code: &mut dyn FnMut((u8, u16), &[u8]) -> Code| {
+        let start = |i: u16| {
             let mut m = Message::parse(&part(0, true, i)).unwrap();
             m.options.insert(0, (N::URI_PATH, i.to_be_bytes().to_vec()));
-            code((0, i % sessions), &m.to_vec().unwrap());
+            ((0, i % sessions), m.to_vec().unwrap())
         };
-        for i in 0..1000 {
-            start(i, &mut code);
+        for (thief, first) in (0..1000).map(start) {
+            code(thief, &first);
         }
         for num in 0..64 {
             let want = if num == 63 {
@@ -952,8 +952,9 @@ fn one_stolen_key_cannot_stop_the_uploads_of_others() {
                 want,
                 "{num}"
             );
-            for i in 0..50 {
-                start(1000 + num as u16 * 50 + i, &mut code);
+            let more = 1000 + num as u16 * 50;
+            for (thief, first) in (more..more + 50).map(start) {
+                code(thief, &first);
             }
         }
     }

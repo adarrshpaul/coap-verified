@@ -194,6 +194,9 @@ jobs:
           python tests/interop/cid_library.py /tmp/cid_client
           python tests/interop/cluster.py /tmp/cid_client balance
           python tests/interop/cluster.py /tmp/cid_client update
+      - name: A plant with 1,500 sensors, and somebody who attacks it
+        if: ${{ !cancelled() && steps.packages.outcome == 'success' }}
+        run: ulimit -n 8192 && python tests/interop/plant.py
       - name: aiocoap over a network that loses 15% of the packets
         if: ${{ !cancelled() && steps.packages.outcome == 'success' }}
         run: |

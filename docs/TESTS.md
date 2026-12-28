@@ -28,10 +28,11 @@
 | Random and damaged messages, compared field by field with the `coap-lite` parser | [`codec_properties`](../tests/codec_properties.rs) |
 | Server side of 28 scenarios from the ETSI CoAP#4 list, our own reading | [`etsi_scenarios`](../tests/etsi_scenarios.rs) |
 | Simulated networks with 25% loss, duplicates and reordering: a request never runs two times | [`network_scenarios`](../tests/network_scenarios.rs) |
-| 33 attacks with well-formed messages | [`attacks`](../tests/attacks.rs) |
+| 37 attacks with well-formed messages | [`attacks`](../tests/attacks.rs) |
 | Our parser and libcoap with the same random bytes; random sequences for the server and the client | [`fuzz`](../fuzz) |
 | Proofs for all inputs of a limited size | [`proofs.rs`](../src/proofs.rs) |
 | The heap during 8 attacks | [`memory_limits`](../tests/memory_limits.rs) |
+| A plant with 1,500 sensors behind one address, after a power cut and under attack: false hellos, false datagrams, a stolen key | [`plant.py`](../tests/interop/plant.py) |
 | aiocoap clients over a network that loses 15% of the packets | [`chaos.py`](../tests/interop/chaos.py) |
 | A simple server as the reference, random networks with small limits, simulated months with crashes | [`model`](../tests/model.rs), [`scenarios`](../tests/scenarios.rs), [`simulation`](../tests/simulation.rs) |
 | Both of our servers send the same bytes in random conversations | [`fixed`](../tests/fixed.rs) |

@@ -89,7 +89,7 @@ fn each_test_that_the_documents_name_exists() {
                 && name
                     .bytes()
                     .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
-            let other = ["serve_udp", "memory_limits", "no_std"].contains(&name);
+            let other = ["serve_udp", "serve_dtls", "memory_limits", "no_std"].contains(&name);
             if like_a_test && !other {
                 let found = code.contains(&format!("fn {name}("))
                     || code.contains(&format!("pub {name}: "));
