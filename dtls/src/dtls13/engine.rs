@@ -12,6 +12,7 @@ use crate::buffer::{Buf, BufferPool, TmpBuf};
 use crate::crypto::Aad;
 use crate::crypto::Cipher;
 use crate::crypto::HmacProvider;
+use crate::crypto::LateKey;
 use crate::crypto::Nonce;
 use crate::crypto::SigningKey;
 use crate::crypto::SupportedDtls13CipherSuite;
@@ -220,11 +221,7 @@ impl Engine {
 
         let timers = HandshakeTimers::new(&config, &mut rng);
 
-        let signing_key = config
-            .crypto_provider()
-            .key_provider
-            .load_private_key(&certificate.private_key)
-            .expect("Failed to load private key");
+        let signing_key = LateKey::boxed(&config, &certificate.private_key);
 
         let aead_encryption_threshold =
             jittered_aead_threshold(config.aead_encryption_limit(), &mut rng);

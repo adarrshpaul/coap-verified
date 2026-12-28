@@ -14,6 +14,7 @@ pub mod rust_crypto;
 pub(crate) mod ccm_cipher;
 
 mod dtls_aead;
+mod late_key;
 pub mod prf_hkdf;
 mod provider;
 mod validation;
@@ -25,6 +26,7 @@ pub use dtls_aead::{Aad, Nonce};
 
 // Re-export internal AEAD constants/types for crate-internal use
 pub(crate) use dtls_aead::Iv;
+pub(crate) use late_key::LateKey;
 
 // Re-export buffer types for provider trait implementations
 pub use crate::buffer::{Buf, TmpBuf};

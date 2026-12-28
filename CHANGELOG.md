@@ -15,7 +15,8 @@
   be its answer, and nobody had to guess a token. A proxy could store this answer for other clients.
 - **DTLS: a flood of false hellos stopped all new devices**, in the gateway, `serveDtls` and `serve_dtls`. They remembered each
   sender for some seconds before it proved its address. Now a device costs no memory before that, unless its hello comes in
-  pieces, and such a hello gives its place to a new one.
+  pieces, and such a hello gives its place to a new one. A server with a certificate also loads its private key only after that,
+  so a false hello needs 12 µs and not 104 (Apple M5).
 - **Devices that connected at the same moment ended the handshakes of each other**, for example after a power cut. With 1,500
   behind one address, the last ones needed 18 to 35 seconds at the gateway, and now 4. Without the limit for one address
   (`COAP_RATE=0`), as if each had its own, none had a session after 37 seconds, and now all after 1.5.
