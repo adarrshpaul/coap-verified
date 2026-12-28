@@ -328,6 +328,14 @@ impl Engine {
         }
     }
 
+    /// The state after a ClientHello and a HelloRetryRequest. Each of them was one message, and the
+    /// HelloRetryRequest was one record.
+    pub fn expect_second_hello(&mut self) {
+        self.peer_handshake_seq_no = 1;
+        self.next_handshake_seq_no = 1;
+        self.sequence_epoch_0.sequence_number = 1;
+    }
+
     pub fn config(&self) -> &Config {
         &self.config
     }
@@ -1487,6 +1495,16 @@ impl Engine {
             body.push(42); // bad_certificate
         })?;
         Err(Error::CertificateError(crate::CertificateError::Refused))
+    }
+
+    /// The peer gets an alert, and the timers stop. There are no keys yet, so the alert is not
+    /// encrypted.
+    pub fn refuse(&mut self, description: u8) -> Result<(), Error> {
+        self.abort();
+        self.create_plaintext_record(ContentType::Alert, false, |body| {
+            body.push(2); // fatal
+            body.push(description);
+        })
     }
 
     /// Abort the connection: flush all queued output, retransmission state, and

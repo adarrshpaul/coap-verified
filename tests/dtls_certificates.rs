@@ -534,33 +534,117 @@ fn the_cookie_of_both_versions_comes_before_large_answers() {
     assert_eq!(s.next_deadline(), None);
 }
 
-/// Strangers with hellos of DTLS 1.3, and a device with a shared key.
+/// Else somebody could record the cookies of many addresses and use all of them later. After the
+/// alert, a device can start again (RFC 9147 section 5.1).
 #[test]
-fn hellos_with_certificates_do_not_stop_devices_with_keys() {
+fn a_cookie_of_dtls_13_is_for_one_address_and_a_short_time() {
     let ca = authority();
     let own = ca.certificate(&server_params(), &Key::p256(2));
+    for (wait, port, good) in [
+        (0, 1, true),
+        (59_000, 1, true),
+        (119_000, 1, false),
+        (0, 2, false),
+    ] {
+        let mut s = server(&own, None);
+        let mut c = DtlsClient::with_certificate("coap.example", &ca.roots(), None, 0).unwrap();
+        s.receive(1, &c.transmit().unwrap(), 50_000);
+        c.receive(&s.transmit().unwrap().1, 0);
+        while let Some(d) = c.transmit() {
+            s.receive(port, &d, 50_000 + wait);
+        }
+        while let Some((_, d)) = s.transmit() {
+            c.receive(&d, 0);
+        }
+        let expected = if good {
+            ClientEvent::Connected
+        } else {
+            ClientEvent::Closed
+        };
+        assert_eq!(c.event(), Some(expected), "port {port} after {wait} ms");
+    }
+}
+
+/// The smallest hello with the largest question, whole and in pieces.
+#[test]
+fn a_false_address_gets_at_most_three_times_the_bytes() {
+    let ca = authority();
+    let own = ca.certificate(&server_params(), &Key::p256(2));
+    // One cipher suite with a long hash, no compression, DTLS 1.3, and a group without its key.
+    let body = [
+        &[0xfe, 0xfd][..],
+        &[7; 32],
+        &[0, 0, 0, 2, 0x13, 0x02, 1, 0, 0, 15],
+        &[0, 43, 0, 3, 2, 0xfe, 0xfc, 0, 10, 0, 4, 0, 2, 0, 29],
+    ]
+    .concat();
+    let piece = |number: u8, from: usize, to: usize| {
+        let (all, here) = (body.len() as u8, (to - from) as u8);
+        let head = [22, 0xfe, 0xfd, 0, 0, 0, 0, 0, 0, 0, number, 0, 12 + here];
+        let message = [1, 0, 0, all, 0, 0, 0, 0, from as u8, 0, 0, here];
+        [&head[..], &message, &body[from..to]].concat()
+    };
+    let all = body.len();
+    let whole = vec![(0, 0, 0, all)];
+    // The server repeats its question for a copy of any piece, but waits longer each time.
+    let with_copies = |from, to| {
+        let copies = (2..6).map(|number| (750 << number, number, from, to));
+        let pieces = [(0, 0, 0, 36), (0, 1, 36, all)].into_iter();
+        pieces.chain(copies).collect()
+    };
+    let small = [(0, 36), (0, 1), (36, 37)].map(|(from, to)| with_copies(from, to));
+    for sends in [whole].into_iter().chain(small) {
+        let (mut s, mut received, mut sent) = (server(&own, None), 0, 0);
+        for (now, number, from, to) in sends {
+            let d = piece(number, from, to);
+            received += d.len();
+            s.receive(9, &d, now);
+            s.poll(now);
+            let answers = std::iter::from_fn(|| s.transmit());
+            sent += answers.map(|(_, d)| d.len()).sum::<usize>();
+            assert!(sent <= 3 * received, "{sent} for {received}");
+        }
+        assert!(sent > 0);
+    }
+}
+
+/// Strangers with hellos of DTLS 1.3, or only with the first piece of one. The device has a shared key
+/// or a certificate.
+#[test]
+fn a_flood_of_hellos_with_certificates_stops_nobody() {
+    let ca = authority();
+    let own = ca.certificate(&server_params(), &Key::p256(2));
+    let device = ca.certificate(&device_params("lamp-7"), &Key::p256(3));
     let few = Limits {
         handshakes: 5,
         ..Limits::default()
     };
-    let s = DtlsServer::new(few, |_: &[u8]| Some(KEY.to_vec()), 0).unwrap();
-    let mut s = s.with_certificate(&own, None).unwrap();
-    let mut stranger = DtlsClient::with_certificate("coap.example", &ca.roots(), None, 0).unwrap();
-    let strange: Vec<_> = std::iter::from_fn(|| stranger.transmit()).collect();
-    let mut c = DtlsClient::new(b"lamp", KEY, 0).unwrap();
-    for now in 0..5 {
-        for port in 1000..1010 {
-            strange.iter().for_each(|d| s.receive(port, d, now));
+    let client = |own| DtlsClient::with_certificate("coap.example", &ca.roots(), own, 0).unwrap();
+    let mut stranger = client(None);
+    let whole = stranger.transmit().unwrap();
+    let piece = cut(whole.clone(), &mut 0).swap_remove(0);
+    for (mut c, version) in [
+        (DtlsClient::new(b"lamp", KEY, 0).unwrap(), 12),
+        (client(Some(&device)), 13),
+    ] {
+        let s = DtlsServer::new(few.clone(), |_: &[u8]| Some(KEY.to_vec()), 0).unwrap();
+        let mut s = s.with_certificate(&own, Some(&ca.roots())).unwrap();
+        for now in 0..5 {
+            for port in (1000..1020).step_by(2) {
+                s.receive(port, &whole, now);
+                s.receive(port + 1, &piece, now);
+            }
+            while s.transmit().is_some() {}
+            while let Some(d) = c.transmit() {
+                s.receive(1, &d, now);
+            }
+            while let Some((_, d)) = s.transmit() {
+                c.receive(&d, now);
+            }
         }
-        while s.transmit().is_some() {}
-        while let Some(d) = c.transmit() {
-            s.receive(1, &d, now);
-        }
-        while let Some((_, d)) = s.transmit() {
-            c.receive(&d, now);
-        }
+        assert_eq!(c.event(), Some(ClientEvent::Connected), "DTLS {version}");
+        assert_eq!(c.version(), Some(version));
     }
-    assert_eq!(c.event(), Some(ClientEvent::Connected));
 }
 
 /// xorshift, so that a failure repeats.

@@ -14,10 +14,11 @@
 - **Forged answers.** While a request of our client waited for the one before it, a datagram with a false sender address could
   be its answer, and nobody had to guess a token. A proxy could store this answer for other clients.
 - **DTLS: a flood of false hellos stopped all new devices**, in the gateway, `serveDtls` and `serve_dtls`. They remembered each
-  sender for some seconds before it proved its address. Now a device with a shared key costs no memory before that. Also,
-  devices that connect at the same moment no longer end the handshakes of each other. With 1,500 behind one address, the last ones
-  needed 18 to 35 seconds at the gateway, and now 4. Without the limit for one address (`COAP_RATE=0`), as if each had its own,
-  none had a session after 37 seconds, and now all after 1.5.
+  sender for some seconds before it proved its address. Now a device costs no memory before that, unless its hello comes in
+  pieces, and such a hello gives its place to a new one.
+- **Devices that connected at the same moment ended the handshakes of each other**, for example after a power cut. With 1,500
+  behind one address, the last ones needed 18 to 35 seconds at the gateway, and now 4. Without the limit for one address
+  (`COAP_RATE=0`), as if each had its own, none had a session after 37 seconds, and now all after 1.5.
 - **Gateway: datagrams with the false address of a plant stopped its sensors**, because they used the rate limit of that address.
   Now each device has its own limit of `COAP_RATE`, in a cluster also at the other gateways after the first answer.
 - **One stolen key with many sessions could stop the uploads of all others**, and push out their remembered commands. All
@@ -62,6 +63,7 @@
 - **libcoap with a shared key could not connect to a server that also has a certificate**, if its OpenSSL has DTLS 1.3. Our
   DTLS 1.3 has no shared keys, so such a device gets DTLS 1.2 now.
 - DTLS 1.2: a device that has no cipher or no extended master secret for this server gets an alert. Before, it got no answer.
+- DTLS 1.3: a device with a wrong or old cookie gets an alert. Before, it got no answer.
 - DTLS 1.3: an ACK lists the records in increasing order, as RFC 9147 section 7 says.
 - Gateway: if our last packet of the handshake got lost, a device with a Connection ID waited 30 seconds. It gets the packet
   again now.

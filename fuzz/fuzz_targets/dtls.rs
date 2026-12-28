@@ -1,12 +1,43 @@
 //! Somebody without a key controls the network between a device and a DTLS server: loss, copies,
-//! damaged and invented datagrams, false addresses. The random numbers of the handshake are not
-//! part of the input, so the same input can take a different path.
+//! damaged and invented datagrams, false addresses. The device has a shared key (DTLS 1.2) or a
+//! certificate (DTLS 1.3). The random numbers of the handshake are not part of the input, so the
+//! same input can take a different path.
 #![no_main]
-use coap_verified::dtls::{ClientEvent, DtlsClient, DtlsServer, Limits, ServerEvent};
+use coap_verified::dtls::{
+    Certificate, ClientEvent, DtlsClient, DtlsServer, Limits, Roots, ServerEvent,
+};
 use libfuzzer_sys::fuzz_target;
+use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair};
+use std::sync::LazyLock;
 
 const KEY: &[u8] = b"0123456789abcdef";
 const DEVICE: u8 = 1;
+
+struct Certificates {
+    server: Certificate,
+    device: Certificate,
+    roots: Roots,
+}
+
+static CERTIFICATES: LazyLock<Certificates> = LazyLock::new(|| {
+    let mut root = CertificateParams::new([]).unwrap();
+    root.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let key = KeyPair::generate().unwrap();
+    let roots = [root.self_signed(&key).unwrap().der().to_vec()];
+    let issuer = Issuer::new(root, key);
+    let new = |name: &str| {
+        let mut p = CertificateParams::new([name.to_string()]).unwrap();
+        p.distinguished_name.push(DnType::CommonName, name);
+        let key = KeyPair::generate().unwrap();
+        let der = p.signed_by(&key, &issuer).unwrap().der().to_vec();
+        Certificate::from_der(vec![der], &key.serialize_der()).unwrap()
+    };
+    Certificates {
+        server: new("server"),
+        device: new("lamp"),
+        roots: Roots::from_der(&roots).unwrap(),
+    }
+});
 
 struct Input<'a>(&'a [u8]);
 
@@ -101,8 +132,13 @@ impl World {
             match event {
                 ClientEvent::Connected => self.connected = true,
                 ClientEvent::Message(_) => panic!("the server sent nothing"),
-                // A handshake can fail, because its first messages have no protection.
-                ClientEvent::Closed => assert!(!self.connected, "a forged end of the session"),
+                // A handshake can fail, because its first messages have no protection. In DTLS 1.3, the
+                // device is connected before it knows that its last messages arrived.
+                ClientEvent::Closed => {
+                    let no_answer = self.device.failure() == Some("timeout: handshake");
+                    assert!(!self.connected || no_answer, "a forged end of the session");
+                    self.connected = false;
+                }
             }
         }
     }
@@ -116,9 +152,22 @@ fuzz_target!(|data: &[u8]| {
         ..Limits::default()
     };
     let key = |id: &[u8]| (id == b"lamp").then(|| KEY.to_vec());
+    let Certificates {
+        server,
+        device,
+        roots,
+    } = &*CERTIFICATES;
+    let with_certificate = input.byte() % 2 == 1;
+    let device = |now| match with_certificate {
+        true => DtlsClient::with_certificate("server", roots, Some(device), now).unwrap(),
+        false => DtlsClient::new(b"lamp", KEY, now).unwrap(),
+    };
+    let server = DtlsServer::new(limits, key, 0)
+        .unwrap()
+        .with_certificate(server, Some(roots));
     let mut w = World {
-        server: DtlsServer::new(limits, key, 0).unwrap(),
-        device: DtlsClient::new(b"lamp", KEY, 0).unwrap(),
+        server: server.unwrap(),
+        device: device(0),
         now: 0,
         old: vec![],
         connected: false,
@@ -153,7 +202,7 @@ fuzz_target!(|data: &[u8]| {
     w.now += 120_000;
     w.server.poll(w.now);
     w.again = true;
-    w.device = DtlsClient::new(b"lamp", KEY, w.now).unwrap();
+    w.device = device(w.now);
     w.connected = false;
     for _ in 0..8 {
         w.step(&mut quiet);

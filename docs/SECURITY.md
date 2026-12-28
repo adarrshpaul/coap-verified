@@ -47,6 +47,7 @@ This page is not a certificate. **No independent expert has reviewed this librar
 |---|---|---|
 | A request of 12 bytes sends 1,047 bytes to a victim | **Fixed**: 136 bytes at most, the number from RFC 9175 section 2.4 | `no_answer_to_an_unverified_address_is_above_the_limit`; the `endpoint` fuzzer checks each message |
 | An observation sends data to a victim | **Fixed**: it needs a proof of the address | `a_false_address_cannot_observe` |
+| A first DTLS message sends a larger answer to a victim | Holds: with DTLS 1.2 the answer is smaller, and with DTLS 1.3 it has at most three times the bytes that came, as RFC 9147 says | `a_false_address_gets_a_small_answer_and_no_session`, `a_false_address_gets_at_most_three_times_the_bytes` |
 
 Limits: a token or options from your handler that are long come on top of the 136 bytes. A slow handler answers with a
 message that is repeated up to 4 times if nobody confirms it. The stateless functions (`server::accept`, Lambda, Workers) have no UDP address, so this does not apply.
@@ -74,7 +75,7 @@ The tokens count up from a random start. Give `Client::new` a random number from
 | An attacker moves a DTLS session to a different address | Holds: only a new and correct record moves it, and large answers wait for a proof of the address | [`cid.py`](../tests/interop/cid.py) |
 | One device ends the DTLS sessions of others, or takes the address of a different device | **Fixed** | `one_device_cannot_end_the_sessions_of_others`, `a_device_cannot_take_the_address_of_another_device` |
 | A device that you removed finishes a handshake that it started before | **Fixed** | `a_removed_device_cannot_finish_its_handshake` |
-| A flood of first DTLS messages with false addresses stops all new devices | **Fixed** for devices with shared keys: the server remembers nothing before the device returns its cookie, and a cookie ends after two minutes at most | `a_flood_of_first_hellos_does_not_stop_a_new_device`, [`plant.py`](../tests/interop/plant.py) |
+| A flood of first DTLS messages with false addresses stops all new devices | **Fixed**: the server remembers nothing before the device returns its cookie, and a cookie ends after two minutes at most. Only a hello in pieces for a server with certificates uses a place, until a new one needs it | `a_flood_of_first_hellos_does_not_stop_a_new_device`, `a_flood_of_hellos_with_certificates_stops_nobody`, [`plant.py`](../tests/interop/plant.py) |
 | All devices connect at the same moment, for example after a power cut, and end the handshakes of each other | **Fixed** | `more_devices_than_places_all_connect`, `plant.py` |
 | One network (IPv4 address or IPv6 /64) returns the cookie from 1,000 ports and never ends a handshake | **Fixed**: the network with the most handshakes gives a place to one with fewer | `one_address_cannot_take_all_places_for_handshakes`, `one_client_cannot_take_all_places_for_handshakes` |
 | Datagrams with the false address of a plant use the rate limit of all its sensors | **Fixed**: each device pays for its own datagrams, also at the other gateways of a cluster after the first answer | `strangers_cannot_use_the_rate_of_a_device`, `plant.py` |

@@ -12,6 +12,7 @@ cargo-fuzz = true
 [dependencies]
 coap-verified = { path = "..", features = ["group", "dtls"] }
 libfuzzer-sys = "0.4"
+rcgen = { version = "0.14.7", default-features = false, features = ["crypto", "ring"] }
 
 [build-dependencies]
 cc = "1"

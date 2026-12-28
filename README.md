@@ -266,10 +266,10 @@ the test for each, and what is still open. In short:
   three languages have it, for clients and servers. In Rust, save the result of `oscore::Context::reserve` before you send: a sequence number that is used twice breaks the encryption.
 - `request.identity` is empty if the app has no token, because anyone could then send a false name.
 - Give the gateway and the function the same `COAP_TOKEN`. Without it, anyone can call the function.
-- With DTLS, a false sender address gets one answer that is smaller than its request. Without DTLS it gets at most
-  about 136 bytes, until the client proves its address with an Echo option (RFC 9175). Clients without this option, such
-  as aiocoap, still work, but with small blocks and without Observe. To change that, see `verify_addresses`
-  (`COAP_VERIFY_ADDRESSES` in the gateway).
+- With DTLS 1.2, a false sender address gets answers that are smaller than its requests, and with DTLS 1.3 at most three
+  times as many bytes as it sent (RFC 9147). Without DTLS it gets at most about 136 bytes, until the client proves its
+  address with an Echo option (RFC 9175). Clients without this option, such as aiocoap, still work, but with small blocks
+  and without Observe. To change that, see `verify_addresses` (`COAP_VERIFY_ADDRESSES` in the gateway).
 - `serveUdp` and `serve_udp` need `insecure` to listen on the network, or an app that encrypts: `SecureApp`, `RenewApp` or
   `TokenApp`. `serveProxy` and `serve_proxy` always need it.
 - Use `authorize` to decide which device may use which resource:
