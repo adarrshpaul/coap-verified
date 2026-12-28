@@ -128,7 +128,7 @@ faults.
 | **A sensor that starts again lost readings.** It used an old message ID, so the server took the new reading for a copy, and said 2.04. | simulated sensors that start again for each reading |
 | **Handshakes with certificates did not end if the network lost packets.** Of 80 clients of OpenSSL 4 with DTLS 1.3, 29 connected to our Python server, and now 79. | OpenSSL and libcoap over a network that loses 15% |
 | libcoap with a shared key could not connect to a server that also has a certificate. | the same test |
-| **1,500 sensors that connected to the gateway at the same moment ended the handshakes of each other.** None had a session after 37 seconds, and now all after 1.4. | simulated power cut |
+| **1,500 sensors that connected to the gateway at the same moment ended the handshakes of each other.** Behind one address, the last ones needed 18 to 35 seconds, and now 4. With `COAP_RATE=0`, as if each had its own address, none had a session after 37 seconds, and now all after 1.5. | simulated power cut |
 | **False hellos stopped all new devices, and datagrams with the false address of a plant stopped its sensors.** | attack test |
 | **Strangers could fill the memory of the gateway without a key**, and one stolen key could take most places for uploads. | attack test with a measurement of the memory |
 | **One client of the proxy could stop the name lookups of all others.** | attack test |

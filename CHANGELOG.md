@@ -15,8 +15,9 @@
   be its answer, and nobody had to guess a token. A proxy could store this answer for other clients.
 - **DTLS: a flood of false hellos stopped all new devices**, in the gateway, `serveDtls` and `serve_dtls`. They remembered each
   sender for some seconds before it proved its address. Now a device with a shared key costs no memory before that. Also,
-  devices that connect at the same moment no longer end the handshakes of each other. Of 1,500 at the gateway, none had a session
-  after 37 seconds, and now all have one after 1.4.
+  devices that connect at the same moment no longer end the handshakes of each other. With 1,500 behind one address, the last ones
+  needed 18 to 35 seconds at the gateway, and now 4. Without the limit for one address (`COAP_RATE=0`), as if each had its own,
+  none had a session after 37 seconds, and now all after 1.5.
 - **Gateway: datagrams with the false address of a plant stopped its sensors**, because they used the rate limit of that address.
   Now each device has its own limit of `COAP_RATE`, in a cluster also at the other gateways after the first answer.
 - **One stolen key with many sessions could stop the uploads of all others**, and push out their remembered commands. All

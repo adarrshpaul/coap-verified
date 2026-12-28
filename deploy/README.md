@@ -117,6 +117,9 @@ extra_routes = [
   sessions that moved. Each device with a DTLS session has its own `COAP_RATE`. New devices behind one address, or
   in one IPv6 network (/64), share one. In a cluster, the packets of a device that go to another gateway share one more until the
   first answer.
+- **Hundreds of devices at the same moment**, for example after a power cut, need [a larger `net.core.rmem_max`](../README.md#the-gateway).
+  The Google Cloud module sets it. A container on AWS Fargate or Azure Container Instances usually cannot, so use more gateways
+  there. We did not measure this in a cloud.
 - **Memory:** each session needs about 95 KB. All other limits together need about 420 MB. The AWS and Azure
   modules permit 2,000 sessions with 1 GB. For more, raise the memory and `COAP_MAX_SESSIONS` together.
 - **Many devices:** the secret stores of AWS and Google Cloud have a limit of 64 KiB, about 1,000 devices with keys. For more, run
