@@ -256,7 +256,7 @@ resource "aws_ecs_task_definition" "gateway" {
   requires_compatibilities = ["FARGATE"]
   network_mode             = "awsvpc"
   cpu                      = 256
-  memory                   = 512
+  memory                   = 1024
   execution_role_arn       = aws_iam_role.execution.arn
   runtime_platform {
     cpu_architecture        = "ARM64"
@@ -275,7 +275,7 @@ resource "aws_ecs_task_definition" "gateway" {
     ]
     environment = [
       { name = "COAPS_LISTEN", value = "0.0.0.0:5684" },
-      # A session needs about 95 KB, and a full memory of requests 150 MB. With more memory above, permit more.
+      # Each one needs about 95 KB. All other limits together need about 420 MB.
       { name = "COAP_MAX_SESSIONS", value = "2000" },
       { name = "COAP_ADMIN_LISTEN", value = "0.0.0.0:9090" },
       { name = "COAP_CLUSTER_LISTEN", value = "0.0.0.0:5685" },

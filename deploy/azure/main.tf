@@ -58,13 +58,14 @@ resource "azurerm_container_group" "gateway" {
     name   = "gateway"
     image  = var.image
     cpu    = 0.5
-    memory = 0.5
+    memory = 1
     ports {
       port     = 5684
       protocol = "UDP"
     }
     environment_variables = {
       COAPS_LISTEN      = "0.0.0.0:5684"
+      COAP_MAX_SESSIONS = "2000"         # Each one needs about 95 KB. All other limits together need about 420 MB.
       COAP_ADMIN_LISTEN = "0.0.0.0:9090" # Not in exposed_port, so it is not public.
     }
     secure_environment_variables = {
