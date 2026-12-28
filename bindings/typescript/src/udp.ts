@@ -40,6 +40,24 @@ function senderOf(peer: string): Sender {
 export const isLoopback = (host: string): boolean =>
   host === 'localhost' || host === '::1' || (isIPv4(host) && host.startsWith('127.'));
 
+/** @internal Opens the port of a server. */
+export async function listen(socket: Socket, port: number, host: string): Promise<void> {
+  await new Promise<void>((resolve, reject) => {
+    socket.once('error', reject);
+    socket.bind(port, host, () => {
+      socket.off('error', reject);
+      socket.on('error', (error) => console.error('UDP socket error', error));
+      resolve();
+    });
+  });
+  try {
+    // Linux has space for about 220 small datagrams, too few if all devices of a plant come back at the same moment.
+    socket.setRecvBufferSize(4 << 20);
+  } catch {
+    // This system permits less.
+  }
+}
+
 /** Starts a CoAP server on UDP, with deduplication, retransmission and block-wise transfer. */
 export async function serveUdp(app: CoapApp, options: UdpOptions = {}): Promise<UdpServer> {
   const { port = 5683, host = '127.0.0.1' } = options;
@@ -58,14 +76,7 @@ export async function serveUdp(app: CoapApp, options: UdpOptions = {}): Promise<
     senderOf,
   );
   socket.on('message', (bytes, from) => engine.receive(`${from.port} ${from.address}`, bytes));
-  await new Promise<void>((resolve, reject) => {
-    socket.once('error', reject);
-    socket.bind(port, host, () => {
-      socket.off('error', reject);
-      socket.on('error', (error) => console.error('UDP socket error', error));
-      resolve();
-    });
-  });
+  await listen(socket, port, host);
   return {
     port: socket.address().port,
     notify: (path) => engine.notify(path),

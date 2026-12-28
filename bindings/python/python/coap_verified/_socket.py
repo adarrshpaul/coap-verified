@@ -1,7 +1,16 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import socket
 from typing import Any
+
+
+def more_space(transport: Any) -> None:
+    """Linux has space for about 220 small datagrams, too few if all devices of a plant come back at the
+    same moment. The system can permit less than this."""
+    with contextlib.suppress(Exception):
+        transport.get_extra_info("socket").setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 << 20)
 
 
 def close_socket(transport: Any) -> None:

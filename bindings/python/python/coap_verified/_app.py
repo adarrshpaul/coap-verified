@@ -31,7 +31,7 @@ from typing import (
 from urllib.parse import quote
 
 from . import _core
-from ._socket import close_socket
+from ._socket import close_socket, more_space
 from ._values import ContentError
 
 if TYPE_CHECKING:
@@ -592,6 +592,7 @@ class UdpServer(asyncio.DatagramProtocol):
 
     def connection_made(self, transport: Any) -> None:
         self._transport = transport
+        more_space(transport)
 
     def datagram_received(self, data: bytes, addr: Any) -> None:
         if not self._closed:

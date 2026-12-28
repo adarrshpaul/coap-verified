@@ -14,7 +14,7 @@ from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence, Set
 from weakref import WeakValueDictionary
 
 from ._app import Request, Response, _address, _is_loopback, _now, _peer
-from ._socket import close_socket
+from ._socket import close_socket, more_space
 from ._values import Handle, call, plain_of, raw_request, settings
 
 log = logging.getLogger("coap_verified")
@@ -32,6 +32,9 @@ _MAX_NAMES = 1000
 class _Socket(asyncio.DatagramProtocol):
     def __init__(self, receive: Callable[[str, bytes], None]) -> None:
         self._receive = receive
+
+    def connection_made(self, transport: Any) -> None:
+        more_space(transport)
 
     def datagram_received(self, data: bytes, addr: Any) -> None:
         host, port = _peer(addr)

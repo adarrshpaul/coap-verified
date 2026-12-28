@@ -196,6 +196,10 @@ when you call `notify`, encrypted with OSCORE: [`worker-devices.mjs`](examples/t
 
 `coap-gateway --help` lists all settings. There is a [Dockerfile](gateway/Dockerfile).
 
+**Can hundreds of devices send at the same moment, for example after a power cut?** Then run
+`sysctl -w net.core.rmem_max=4194304` on the Linux computer of the gateway, or of your own UDP server. With the usual
+value, Linux drops all datagrams after the first 440, and the devices must send them again.
+
 ## Rust
 
 ```rust

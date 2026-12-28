@@ -116,6 +116,25 @@ repaired since the fourth round are in the [changelog](../CHANGELOG.md).
 | Many GETs made the server forget a command, which then ran again if it was repeated. Our comparison of servers showed this, and we had only written it down. | reading our own list of open faults |
 | The gateway counted each IPv6 address, so one client with a /64 network had no real limit. We knew this one, it was in SECURITY.md. | reading |
 
+## Sixth round: a factory with a bad network
+
+We asked what a real plant does to the library: sensors that start again for each reading, a power cut for all of them, a
+network that loses, repeats and reorders packets, web servers that close connections, and somebody who has the key of one
+device. We also read all code again. The [changelog](../CHANGELOG.md) has the smaller faults.
+
+| Fault | Found by |
+|---|---|
+| **A sensor that starts again lost readings.** It used an old message ID, so the server took the new reading for a copy, and said 2.04. | simulated sensors that start again for each reading |
+| **Handshakes with certificates did not end if the network lost packets.** Of 80 clients of OpenSSL 4 with DTLS 1.3, 29 connected to our Python server, and now 79. | OpenSSL and libcoap over a network that loses 15% |
+| libcoap with a shared key could not connect to a server that also has a certificate. | the same test |
+| **False hellos stopped all new devices, and datagrams with the false address of a plant stopped its sensors.** | attack test |
+| **Strangers could fill the memory of the gateway without a key**, and one stolen key could take most places for uploads. | attack test with a measurement of the memory |
+| **One client of the proxy could stop the name lookups of all others.** | attack test |
+| The gateway lost readings if the web server ended an idle connection at the same moment. | reading, then sensors in the rhythm of the server |
+| A revoked token (ACE) could work again if the device had more than 1,000 of them in memory. | reading |
+| With Q-Block, a client got 5.03 after 64 uploads in 4 minutes, and all clients together after 256. | reading |
+| Two of our repairs made new faults: a second hello in two pieces got no answer, and all devices behind one address shared a fixed limit. Never released. | test of small packets, and reading our own changes |
+
 ## What the proofs cover
 
 Kani checks all possible inputs of a limited size, not examples ([`src/proofs.rs`](../src/proofs.rs)):

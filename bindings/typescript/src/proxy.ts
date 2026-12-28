@@ -4,7 +4,7 @@ import { isIP, isIPv6 } from 'node:net';
 import { CoapRequest, CoapResponse, type RawRequest } from './app.js';
 import { delay, now } from './engine.js';
 import { toPlain } from './sealed.js';
-import { isLoopback } from './udp.js';
+import { isLoopback, listen } from './udp.js';
 import { call, Handle, random, toCore } from './values.js';
 
 export interface ProxyOptions {
@@ -78,14 +78,7 @@ const split = (peer: string): [number, string] => {
 
 async function open(type: 'udp4' | 'udp6', port: number, host: string): Promise<Socket> {
   const socket = createSocket(type);
-  await new Promise<void>((resolve, reject) => {
-    socket.once('error', reject);
-    socket.bind(port, host, () => {
-      socket.off('error', reject);
-      socket.on('error', (error) => console.error('UDP socket error', error));
-      resolve();
-    });
-  });
+  await listen(socket, port, host);
   return socket;
 }
 

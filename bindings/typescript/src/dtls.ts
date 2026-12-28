@@ -5,7 +5,7 @@ import * as core from '#wasm-dtls';
 import type { CoapApp, Sender } from './app.js';
 import type { Certificates, ClientSocket, SharedKey } from './client.js';
 import { delay, Engine, now } from './engine.js';
-import type { UdpOptions, UdpServer } from './udp.js';
+import { listen, type UdpOptions, type UdpServer } from './udp.js';
 
 class HandshakeError extends Error {
   override readonly name = 'HandshakeError';
@@ -203,14 +203,7 @@ export async function serveDtls(app: CoapApp, options: DtlsOptions = {}): Promis
   try {
     for (const [name, key] of Object.entries(devices)) run('add', name, key);
     socket.on('message', (bytes, from) => run('receive', `${from.port} ${from.address}`, bytes, now()));
-    await new Promise<void>((resolve, reject) => {
-      socket.once('error', reject);
-      socket.bind(port, host, () => {
-        socket.off('error', reject);
-        socket.on('error', (error) => console.error('UDP socket error', error));
-        resolve();
-      });
-    });
+    await listen(socket, port, host);
   } catch (error) {
     close();
     throw error;
