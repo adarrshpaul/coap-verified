@@ -1,5 +1,11 @@
 # Changes
 
+## Not yet released
+
+### Fixed
+- SenML in JSON: `-0` in a field that the library does not know keeps its sign. Before, it was read as 0, so a record changed
+  when it was written a second time.
+
 ## 0.3.0 (2026-12-29)
 
 ### Added

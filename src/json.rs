@@ -109,7 +109,12 @@ impl Reader<'_> {
         let (number, rest) = self.text.split_at(end);
         self.text = rest;
         // Integers that CBOR can also write. Larger ones become a floating-point number.
-        let exact = number.parse::<i128>().ok().filter(|_| integer);
+        // `-0` keeps its sign as a floating-point number: the integer 0 has none.
+        let minus_zero = |n: &i128| *n == 0 && number.starts_with('-');
+        let exact = number
+            .parse::<i128>()
+            .ok()
+            .filter(|n| integer && !minus_zero(n));
         if let Some(n) = exact.filter(|n| (-(1 << 64)..1 << 64).contains(n)) {
             return Some(Value::Int(n));
         }

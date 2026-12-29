@@ -239,6 +239,15 @@ fn senml_keeps_large_integers() {
     }
 }
 
+/// `-0` was read as 0, so a record changed when it was written a second time. Found by the `formats` fuzzer.
+/// The library keeps fields that it does not know as they are. A `v` of `-0` becomes 0 with the base value.
+#[test]
+fn senml_keeps_a_minus_zero_in_a_field_that_it_does_not_know() {
+    let text = br#"[{"n":"a","v":1,"x":[-0,0]}]"#;
+    let records = senml::parse(text, Format::Json).unwrap();
+    assert_eq!(senml::write(&records, Format::Json).unwrap(), text);
+}
+
 #[test]
 fn senml_that_is_wrong() {
     use SenmlError::*;
