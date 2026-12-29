@@ -72,8 +72,8 @@ It is **not** formally verified as a whole. The proofs cover parsing of short me
 replay window; [the evidence page](docs/EVIDENCE.md#what-the-proofs-cover) says exactly which inputs. No independent
 expert has reviewed the code, and we know of nobody who uses it in production. Only AWS and Cloudflare Workers have seen a
 [real run](docs/CLOUD.md#results), both short, and Workers without direct UDP. Azure and Google Cloud have not.
-For Rust and Python, build from source: they aren't on crates.io or PyPI yet. `npm install coap-verified` gives you
-version 0.2, which has no DTLS.
+Install it with `npm install coap-verified` or `pip install coap-verified`. The Rust crate isn't on crates.io yet: use this
+repository as a git dependency.
 
 **We found and repaired many faults in our own code this way.** [The list](docs/EVIDENCE.md#what-the-judges-found)
 says what was wrong and what found it. Some were serious: a recorded "unlock" worked again after a power loss, and a flood

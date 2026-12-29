@@ -85,8 +85,8 @@ gateway must run on a server: use AWS or Google Cloud with `function_url`, see [
 
    - Google Cloud: `gcloud auth login` and `gcloud auth application-default login`. OpenTofu uses the `project` of step 5,
      not the one of `gcloud config`.
-3. **Gateway image:** if `ghcr.io/adarrshpaul/coap-gateway:0.3.0` does not exist, the person needs their own. Without
-   Docker: fork this repository, turn on Actions in the fork, push the tag `gateway-v0.3.0`, and make the package
+3. **Gateway image:** use `public.ecr.aws/z1r5e1u1/coap-gateway:0.3.0`. It is public, for Arm and Intel. If the person wants
+   their own, without Docker: fork this repository, turn on Actions in the fork, push the tag `gateway-v0.3.0`, and make the package
    `coap-gateway` public. AWS needs an Arm image; this way makes one for Arm and one for Intel. Ask before each of these
    steps. Do not use the image of somebody they do not know.
 4. **Function:**
@@ -100,7 +100,7 @@ gateway must run on a server: use AWS or Google Cloud with `function_url`, see [
    ```hcl
    region  = "eu-west-1"
    # project = "..."             # only for Google Cloud
-   image   = "ghcr.io/THEM/coap-gateway:0.3.0"
+   image   = "public.ecr.aws/z1r5e1u1/coap-gateway:0.3.0"
    devices = ["check-only"]
    oscore  = true
    ```
