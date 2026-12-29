@@ -108,8 +108,8 @@ removed. "Real programs" means that the finished programs ran, on one computer.
 ## Test it in your account
 
 We have no Azure or Google Cloud account for this project. If you have one, your result helps a lot. It costs money
-while it runs, so remove it after the test. You need `tofu`, Node.js, Rust, `coap-client`, and a registry for the gateway
-image: there is no public image yet, so you build it first.
+while it runs, so remove it after the test. You need `tofu`, Node.js, Rust and `coap-client`. The gateway
+image is public.
 
 1. Follow [`deploy/README.md`](../deploy/README.md) with a test account and `-var 'devices=["check-only"]' -var oscore=true`. Without the
    last one, the database is not tested.

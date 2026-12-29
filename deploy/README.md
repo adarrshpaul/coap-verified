@@ -32,9 +32,9 @@ Edit [`function/app.mjs`](function/app.mjs). The same file runs on each cloud.
 
 ## 2. Get the gateway image
 
-There is no public image yet. A tag such as `gateway-v0.3.0` makes the release workflow build one for Intel and Arm on
-GitHub's registry. Make that package public, or build [`gateway/Dockerfile`](../gateway/Dockerfile) yourself and push
-it to a registry that your cloud can read. The AWS module needs an Arm image.
+The public image is `public.ecr.aws/z1r5e1u1/coap-gateway:0.3.0`, for Intel and Arm. The release workflow tests both with
+libcoap before it uploads them. You can also build [`gateway/Dockerfile`](../gateway/Dockerfile) yourself and push it to a
+registry that your cloud can read. The AWS module needs an Arm image.
 
 ## 3. Apply
 
@@ -43,7 +43,7 @@ cd deploy/aws && tofu init
 ```
 
 ```bash
-tofu apply -var region=eu-west-1 -var image=ghcr.io/YOU/coap-gateway:0.3.0 -var 'devices=["sensor-1"]'
+tofu apply -var region=eu-west-1 -var image=public.ecr.aws/z1r5e1u1/coap-gateway:0.3.0 -var 'devices=["sensor-1"]'
 ```
 
 Google Cloud also needs `-var project=...`, and Azure needs `-var subscription_id=...`. Then show the device keys and test:

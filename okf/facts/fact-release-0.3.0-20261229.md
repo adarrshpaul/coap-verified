@@ -25,3 +25,14 @@ The steps are in `docs/RELEASE.md`. The user asked for this order: image on AWS,
   nothing. Ubuntu 24.04 has 4.3.4, so the first run of the image test failed on the Arm machine. The image was correct. The
   test now uses keys of letters. The deploy guide, `try.sh` and `check.py` name the version.
 - The image has OpenSSL 4.1.0 from the crate `openssl-src`. The other checks on GitHub use the OpenSSL of Ubuntu.
+- **Published on 2026-12-29 from d12ee88:** the image `public.ecr.aws/z1r5e1u1/coap-gateway:0.3.0` (also on `ghcr.io/adarrshpaul`),
+  npm `coap-verified` 0.3.0 and PyPI `coap-verified` 0.3.0. The tags are `gateway-v0.3.0` and `v0.3.0`. crates.io is still open.
+- The public files have the same hashes as the files from the release run. Both packages were installed on a Mac from the
+  registries. Each talked to a server of the other, with UDP and with DTLS. The image has not run on AWS itself yet.
+- The first upload of the Intel image was refused ("denied") while the Arm job made the same new entry on GitHub's registry. The
+  second try passed. This can only occur for a new image name.
+- GitHub had no free macOS machine for 15 minutes, two times. The run then stops. `gh run rerun <id> --failed` repairs it.
+- The DTLS test `dtls13_old_epoch_record_accepted_after_key_update` failed in about 1 of 20 runs. The test was wrong, not the
+  library: with the low limit of the test, a fifth receive key could push out the first one. Of 600 runs, all 32 failures had
+  receive key 7 and all 568 passes had 6. Repaired: 1,200 of 1,200 runs pass.
+- AWS user `adarrsh-mac` is in the group `developer` with `PowerUserAccess`. It cannot make roles. The root user made the stack.

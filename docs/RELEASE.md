@@ -58,7 +58,8 @@ The rules of the registries can change. Read their page about trusted publishing
 2. In `CHANGELOG.md`, rename "Not released" to the version and its date.
 3. Merge, wait for the checks on `main`, and run `release-packages.yml` by hand one time. This also tests the wheel for macOS.
 4. Push the tag `v` with the version, and approve the environment. A registry that already has this version is skipped,
-   so this also works for the first version, and again after a run that stopped in the middle.
+   so this also works for the first version, and again after a run that stopped in the middle. If GitHub has no free
+   macOS machine, the run stops after 15 minutes: start its failed jobs again.
 
 A version cannot be replaced after it is published, only withdrawn (`cargo yank`, `npm deprecate`).
 
