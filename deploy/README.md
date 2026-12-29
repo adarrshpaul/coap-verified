@@ -13,10 +13,58 @@ device ──DTLS/UDP──▶ coap-gateway ──HTTPS──▶ your function
 [Which cloud to choose, and what is missing](../docs/CLOUD.md). For serverless UDP we recommend Cloudflare, which needs no
 gateway but has no DTLS.
 
+## AWS in one command
+
+```bash
+aws login
+```
+
+```bash
+sh deploy/aws/setup.sh
+```
+
+The script needs OpenTofu 1.9, the AWS CLI 2 and Node.js 20, and no Rust or Docker. It asks three questions (region, device
+names, number of gateways), writes them to `deploy/aws/terraform.tfvars`, builds `function/app.mjs` with the published npm
+package, and shows the plan. It makes nothing until you type `yes`. Your AWS login must be able to create IAM roles:
+`PowerUserAccess` cannot, and the script then stops before it makes anything.
+
+| After that | Command |
+|---|---|
+| Change your code or a setting, then update | `sh deploy/aws/setup.sh` |
+| Test with about 60 requests (needs libcoap 4.3.5 or later) | `sh deploy/aws/setup.sh check` |
+| Remove all of it | `sh deploy/aws/setup.sh destroy` |
+
+With 2 gateways it costs about $50 a month, with 1 about $38, plus traffic. These are AWS list prices for `us-east-1` on
+29 December 2026: a load balancer, the containers, their public addresses and 3 secrets. Each costs money also without devices.
+
+## The gateway image
+
+`public.ecr.aws/z1r5e1u1/coap-gateway:0.3.0`, for Intel and Arm, readable without a login. The same image is on
+`ghcr.io/adarrshpaul/coap-gateway:0.3.0`. Run it on any server with Docker:
+
+```bash
+docker run -d --restart unless-stopped -p 5684:5684/udp -e COAPS_LISTEN=0.0.0.0:5684 -e COAP_TARGET=https://YOUR-FUNCTION/ -e COAP_TOKEN -e COAP_DEVICES public.ecr.aws/z1r5e1u1/coap-gateway:0.3.0
+```
+
+| Setting | Meaning |
+|---|---|
+| `COAPS_LISTEN` | Where devices connect, with DTLS. Open this UDP port |
+| `COAP_DEVICES` | Each device and its key: `{"sensor-1":"<32 hex digits>"}` |
+| `COAP_TARGET` | Address of your function |
+| `COAP_TOKEN` | Secret that the gateway sends to the function |
+| Port 9090 | `/healthz`, `/readyz` and `/metrics`. Do not open it to the internet |
+
+`docker run --rm public.ecr.aws/z1r5e1u1/coap-gateway:0.3.0 --help` shows all settings, for example X.509 certificates,
+routes to several functions and clusters of gateways.
+
 ## Start with one cloud
 
 One cloud for the gateway and the function is less to operate, to pay for and to secure. Add a second cloud when
 you need one of its services. A route does that. You do not need a private network between the clouds.
+
+## The steps by hand
+
+The script does these steps for AWS. Use them for Google Cloud and Azure.
 
 ## 1. Write your function
 
@@ -32,8 +80,7 @@ Edit [`function/app.mjs`](function/app.mjs). The same file runs on each cloud.
 
 ## 2. Get the gateway image
 
-The public image is `public.ecr.aws/z1r5e1u1/coap-gateway:0.3.0`, for Intel and Arm. The release workflow tests both with
-libcoap before it uploads them. You can also build [`gateway/Dockerfile`](../gateway/Dockerfile) yourself and push it to a
+The modules use the public image above. The release workflow tests it with libcoap before it uploads it. You can also build [`gateway/Dockerfile`](../gateway/Dockerfile) yourself and push it to a
 registry that your cloud can read. The AWS module needs an Arm image.
 
 ## 3. Apply
@@ -43,7 +90,7 @@ cd deploy/aws && tofu init
 ```
 
 ```bash
-tofu apply -var region=eu-west-1 -var image=public.ecr.aws/z1r5e1u1/coap-gateway:0.3.0 -var 'devices=["sensor-1"]'
+tofu apply -var region=eu-west-1 -var 'devices=["sensor-1"]'
 ```
 
 Google Cloud also needs `-var project=...`, and Azure needs `-var subscription_id=...`. Then show the device keys and test:

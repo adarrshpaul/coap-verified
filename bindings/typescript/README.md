@@ -11,7 +11,7 @@ const app = new CoapApp({ token: (env) => env.COAP_TOKEN })
 
 export default { fetch: app.fetch };   // Cloudflare Workers
 // export const handler = app.lambda;  // AWS Lambda (use token: process.env.COAP_TOKEN)
-// createServer(app.node).listen(8080) // Cloud Run
+// createServer(app.node).listen(8080) // Cloud Run (use token: process.env.COAP_TOKEN)
 // await serveUdp(app)                 // UDP, from 'coap-verified/udp'
 // export default { connect: serveUdpFlow(app, { insecure: true }) }  // Workers with UDP (beta), 'coap-verified/workers-udp'
 ```

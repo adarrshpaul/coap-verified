@@ -3,9 +3,10 @@
 One CoAP app for UDP, AWS Lambda, Cloud Run and Azure Functions. The protocol rules run in Rust.
 
 ```python
+import os
 from coap_verified import App
 
-app = App()
+app = App(token=os.environ["COAP_TOKEN"])  # HTTP callers must send it. UDP does not use it
 
 @app.get("/sensors/{id}")
 def read(req):

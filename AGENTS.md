@@ -89,6 +89,8 @@ gateway must run on a server: use AWS or Google Cloud with `function_url`, see [
    their own, without Docker: fork this repository, turn on Actions in the fork, push the tag `gateway-v0.3.0`, and make the package
    `coap-gateway` public. AWS needs an Arm image; this way makes one for Arm and one for Intel. Ask before each of these
    steps. Do not use the image of somebody they do not know.
+On AWS, `sh deploy/aws/setup.sh` does steps 4 to 7 and asks before it makes anything. Run it for the person, or let them run it.
+
 4. **Function:**
 
    ```bash

@@ -1,5 +1,8 @@
 # coap-verified
 
+[![crates.io](https://img.shields.io/crates/v/coap-verified?label=crates.io)](https://crates.io/crates/coap-verified)
+[![npm](https://img.shields.io/npm/v/coap-verified?label=npm)](https://www.npmjs.com/package/coap-verified)
+[![PyPI](https://img.shields.io/pypi/v/coap-verified?label=PyPI)](https://pypi.org/project/coap-verified/)
 [![CI](https://github.com/adarrshpaul/coap-verified/actions/workflows/ci.yml/badge.svg)](https://github.com/adarrshpaul/coap-verified/actions/workflows/ci.yml)
 [![Nightly search](https://github.com/adarrshpaul/coap-verified/actions/workflows/nightly.yml/badge.svg)](https://github.com/adarrshpaul/coap-verified/actions/workflows/nightly.yml)
 [![Mutation testing](https://github.com/adarrshpaul/coap-verified/actions/workflows/mutation.yml/badge.svg)](https://github.com/adarrshpaul/coap-verified/actions/workflows/mutation.yml)
@@ -7,6 +10,17 @@
 CoAP is the small UDP cousin of HTTP that sensors, locks and meters speak. This is a Rust implementation with packages
 for TypeScript and Python. A TypeScript handler runs unchanged on a server, AWS Lambda, Google Cloud Run, Azure Functions
 and Cloudflare Workers. For microcontrollers, there is a Rust server that needs no heap.
+
+## Install
+
+| You write | Install | Package |
+|---|---|---|
+| Rust | `cargo add coap-verified` | [crates.io](https://crates.io/crates/coap-verified), [documentation](https://docs.rs/coap-verified) |
+| TypeScript or JavaScript | `npm install coap-verified` | [npm](https://www.npmjs.com/package/coap-verified) |
+| Python | `pip install coap-verified` | [PyPI](https://pypi.org/project/coap-verified/) |
+
+Lambda, Cloud Run and Azure Functions don't accept UDP, so there is also a ready gateway image to put in front of them, for Intel
+and Arm: `public.ecr.aws/z1r5e1u1/coap-gateway:0.3.0`. [How to use it all in the cloud](#use-it-in-the-cloud).
 
 [![The website: the bytes of a recorded message on the left, and what the checker says about it on the right](docs/images/demo.png)](https://coap-verified.pages.dev)
 
@@ -17,22 +31,99 @@ paste, and links each claim to its test, proof or commit. The same attack in you
 cargo run -p coap-demo --example replay -- 7
 ```
 
-## Try it
+## Try it in one minute
 
-You need [Rust](https://rustup.rs) 1.88 or later. Start a server:
+A lamp and a client, both on your computer. You need no cloud, no Rust and no other CoAP program. Save two files, start the
+first in one terminal and the second in another. The client prints `off`, then `on`.
+
+**Node.js 20 or later:** `npm install coap-verified`, then `node server.mjs` and `node client.mjs`.
+
+```js
+// server.mjs
+import { CoapApp } from 'coap-verified';
+import { serveUdp } from 'coap-verified/udp';
+
+let light = 'off';
+const app = new CoapApp()
+  .get('/light', () => light)
+  .put('/light', (request) => {
+    light = request.text();
+  });
+await serveUdp(app); // on this computer only, port 5683
+console.log('The lamp listens. Stop it with Ctrl+C.');
+```
+
+```js
+// client.mjs
+import { connect } from 'coap-verified/client';
+
+const lamp = await connect('coap://127.0.0.1');
+console.log((await lamp.get('/light')).text());
+await lamp.put('/light', 'on');
+console.log((await lamp.get('/light')).text());
+lamp.close();
+```
+
+**Python 3.9 or later:** `pip install coap-verified`, then `python server.py` and `python client.py`.
+
+```python
+# server.py
+from coap_verified import App
+
+app = App()
+light = "off"
+
+
+@app.get("/light")
+def read(request):
+    return light
+
+
+@app.put("/light")
+def write(request):
+    global light
+    light = request.text()
+
+
+print("The lamp listens. Stop it with Ctrl+C.")
+app.run_udp()  # on this computer only, port 5683
+```
+
+```python
+# client.py
+import asyncio
+
+from coap_verified import connect
+
+
+async def main():
+    async with await connect("coap://127.0.0.1") as lamp:
+        print((await lamp.get("/light")).text())
+        await lamp.put("/light", "on")
+        print((await lamp.get("/light")).text())
+
+
+asyncio.run(main())
+```
+
+This is plain CoAP. For a network, use DTLS encryption: [TypeScript](bindings/typescript/README.md#dtls),
+[Python](bindings/python/README.md#dtls).
+
+**Rust 1.88 or later:** run the examples of this repository.
+
+```bash
+git clone https://github.com/adarrshpaul/coap-verified && cd coap-verified
+```
 
 ```bash
 cargo run --example udp_server
 ```
 
-Then ask it for something from another terminal:
-
 ```bash
 cargo run --example client -- 127.0.0.1:5683 get temperature
 ```
 
-It answers `2.05 Content` and `22.3 C`. For the full setup with DTLS, a gateway and a function on your own computer, run
-`deploy/local/try.sh`.
+It answers `2.05 Content` and `22.3 C`. For DTLS, a gateway and a function on your own computer, run `sh deploy/local/try.sh`.
 
 Do you use an AI assistant? Give it this sentence:
 
@@ -240,6 +331,23 @@ async def coap_http(req: func.HttpRequest) -> func.HttpResponse:
     return await coap.azure_function(req)
 ```
 
+### On AWS: all of it with one script
+
+This makes a network, a load balancer, two gateways from the public image and a Lambda function, about 36 resources. You need
+[OpenTofu](https://opentofu.org/docs/intro/install), the AWS CLI, Node.js 20, and an AWS login that can create IAM roles.
+No Rust and no Docker.
+
+```bash
+git clone https://github.com/adarrshpaul/coap-verified
+cd coap-verified
+aws login
+sh deploy/aws/setup.sh
+```
+
+It asks for the region, the names of your devices and the number of gateways. Then it shows what it will make and what that
+costs, about $38 to $50 a month, and it waits for `yes`. Your code is [`deploy/function/app.mjs`](deploy/function/app.mjs).
+After a change, run the script again. `sh deploy/aws/setup.sh destroy` removes everything.
+
 ### 3. Start the gateway
 
 On any Linux server with Docker, Intel or Arm. Open UDP port 5684 in its firewall. `COAP_TARGET` is the full address of your function. Each device has its own key, for example from
@@ -282,7 +390,6 @@ It is **not** formally verified as a whole. The proofs cover parsing of short me
 replay window; [the evidence page](docs/EVIDENCE.md#what-the-proofs-cover) says exactly which inputs. No independent
 expert has reviewed the code, and we know of nobody who uses it in production. Only AWS and Cloudflare Workers have seen a
 [real run](docs/CLOUD.md#results), both short, and Workers without direct UDP. Azure and Google Cloud have not.
-Install it with `cargo add coap-verified`, `npm install coap-verified` or `pip install coap-verified`.
 
 **We found and repaired many faults in our own code this way.** [The list](docs/EVIDENCE.md#what-the-judges-found)
 says what was wrong and what found it. Some were serious: a recorded "unlock" worked again after a power loss, and a flood

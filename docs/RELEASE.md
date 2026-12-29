@@ -32,7 +32,9 @@ No registry key is stored anywhere: each registry trusts this workflow of this r
 
    Then add the trusted publisher in the settings of both crates, with the same values as for PyPI. Without it, the last
    step of the next release fails. The token is not needed after that: `cargo logout`, and revoke it on crates.io.
-5. **Images in the public gallery of AWS:** [`aws-images.yml`](../.github/aws-images.yml) makes the repository, and a role
+5. **The image in the modules.** After a release, change the default of `image` in `deploy/*/common.tf`, and the versions in the
+   READMEs. `deploy/aws/setup.sh` takes the npm version from that default.
+6. **Images in the public gallery of AWS:** [`aws-images.yml`](../.github/aws-images.yml) makes the repository, and a role
    that can only push to it, and only from a tag `gateway-v*` of this repository. No key is stored on GitHub. After `aws login`:
 
    ```bash

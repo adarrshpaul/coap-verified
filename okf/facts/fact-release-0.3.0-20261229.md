@@ -45,3 +45,12 @@ The steps are in `docs/RELEASE.md`. The user asked for this order: image on AWS,
   of language and platform, with a libcoap device through the gateway on one computer. The upload commands and `docker run` were not run.
 - Found with it: functions-framework for Python refuses `app.cloud_function` ("needs to be of type function. Got: method"). A plain
   function that calls it works. The unit test did not see this, because it does not use the framework.
+- `deploy/aws/setup.sh` (2026-12-29): one script for plan, apply, check and destroy, with the public image and the published npm
+  package. Run against the real account up to the plan (36 resources, ap-south-1, nothing made). The function that it built worked
+  behind the gateway on one computer. NOT run: apply, check, destroy. The module default for `image` is now the public image.
+- The everyday login on the Mac (PowerUserAccess) cannot create IAM roles. The script stops before it makes anything.
+- README "Try it in one minute" (2026-12-29): server and client in TypeScript and Python, no Rust or other CoAP program. Run with the
+  published 0.3.0 packages. `tests/readme.py` runs this code and the cloud functions in CI with the local packages.
+- `deploy/local/try.sh` uses the published npm package now (no wasm-pack). The gateway still needs Rust: no gateway binary is
+  published. Ran here: `/me` answered `sensor-1`.
+- Open: a real `setup.sh` apply, check and destroy. It needs an AWS login that can create IAM roles, and a yes for the cost.

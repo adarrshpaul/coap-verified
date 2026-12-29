@@ -28,3 +28,4 @@
 - 2026-12-29 (claude-code) Version 0.3.0 is published: gateway image in the public gallery of AWS, npm and PyPI. crates.io is still open. The pages that said "not published" are corrected on `claude/after-0.3.0`, with the repair of a weak DTLS test. See `facts/fact-release-0.3.0-20261229.md`.
 - 2026-12-29 (claude-code) Version 0.3.0 is also on crates.io, as `coap-verified` and `coap-verified-dtls`. A trusted publisher for both crates is still open. PR 51 is merged. See `facts/fact-release-0.3.0-20261229.md`.
 - 2026-12-29 (claude-code) README has a cloud section for the Rust, npm and PyPI packages, tested with the published 0.3.0. Google's Python framework needs a plain function around `app.cloud_function`. See `facts/fact-release-0.3.0-20261229.md`.
+- 2026-12-29 (claude-code) New `deploy/aws/setup.sh` sets up AWS with the public image. Planned on the real account, never applied. See `facts/fact-release-0.3.0-20261229.md`.

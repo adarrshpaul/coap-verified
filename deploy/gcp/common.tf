@@ -22,6 +22,7 @@ variable "devices" {
 variable "image" {
   description = "Container image of coap-gateway. Use a digest (name@sha256:...) in production."
   type        = string
+  default     = "public.ecr.aws/z1r5e1u1/coap-gateway:0.3.0"
 }
 
 variable "function_url" {

@@ -1,6 +1,6 @@
 #!/bin/sh
 # Starts the function and the gateway on this computer, with a new random device key.
-# Needs Rust, Node 20 or later, wasm-pack and coap-client (libcoap 4.3.5 or later).
+# The function uses the published npm package. Needs Rust, Node 20 or later and coap-client (libcoap 4.3.5 or later).
 set -eu
 cd "$(dirname "$0")/../.."
 missing=
@@ -13,10 +13,12 @@ need coap-client 'libcoap 4.3.5 or later with OpenSSL, https://libcoap.net'
 # An older one cannot read a key in hex: it sends a wrong key and gets no answer.
 ! coap-client -h 2>&1 | grep -qE ' v4\.([0-2]\.|3\.[0-4]([^0-9]|$))' || missing="$missing
   coap-client: this one is older than libcoap 4.3.5"
-[ -f bindings/typescript/dist/index.js ] || need wasm-pack 'cargo install wasm-pack'
 [ -z "$missing" ] || { echo "Install these first:$missing" >&2; exit 1; }
-[ -f bindings/typescript/dist/index.js ] || (cd bindings/typescript && npm ci && npm run build)
-(cd deploy/function && npm install --silent --no-audit --no-fund)
+version=$(sed -n 's|.*coap-gateway:\([0-9][0-9.]*\)".*|\1|p' deploy/aws/common.tf)
+mkdir -p target/try
+cp deploy/function/app.mjs target/try/
+(cd target/try && { [ -f package.json ] || npm init -y > /dev/null; } &&
+  npm install --silent --no-audit --no-fund "coap-verified@$version")
 cargo build --release -p coap-gateway
 
 key=$(openssl rand -hex 16)
@@ -25,7 +27,7 @@ export COAP_TOKEN
 port=${PORT:-8787}
 node --input-type=module -e "
   import { createServer } from 'node:http';
-  import { createApp } from './deploy/function/app.mjs';
+  import { createApp } from './target/try/app.mjs';
   createServer(createApp(process.env.COAP_TOKEN).node).listen($port, '127.0.0.1');
 " &
 function=$!
