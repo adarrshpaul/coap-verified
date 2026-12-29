@@ -10,9 +10,10 @@ author: claude-code
 # Review of PR 48, with a test for each fault
 
 The user asked for proof of each finding before a repair. Rule: a finding is real only if a new test fails on the unchanged
-code of PR 48 (commit 0e4073e). The repairs are on the branch `claude/pr48-review-fixes`, which starts at that commit.
-All five faults are in code that PR 48 adds. It is in `main` since 2026-12-29 (395174c), so the faults are there until this
-branch is merged. No release has them.
+code of PR 48 (commit 0e4073e). The repairs are in `main` since 2026-12-29 (PR 49, merge commit d2ca6ae).
+All five faults are in code that PR 48 adds (395174c). They were in `main` for 8 hours. No release has them.
+All 17 checks of PR 49 passed on 4781fb5, and `main` has the same files. The logs show that each of the 10 new tests ran.
+No second person reviewed PR 49.
 
 | Finding | Proof on the unchanged code | Repair |
 |---|---|---|
