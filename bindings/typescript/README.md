@@ -30,8 +30,7 @@ for await (const { response, stale } of lamp.observe('/light')) console.log(stal
 ```
 
 It repeats lost messages and joins large bodies. `keys` or `login` encrypt each request with OSCORE. The client needs Node
-and UDP. Version 0.2.0 on npm does not have it yet. During one large encrypted
-upload, send fewer than 32 other requests: else the server refuses the upload as too old (RFC 8613 section 7.4).
+and UDP. During one large encrypted upload, send fewer than 32 other requests: else the server refuses the upload as too old (RFC 8613 section 7.4).
 
 ## DTLS
 

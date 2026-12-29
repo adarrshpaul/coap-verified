@@ -1,6 +1,6 @@
 # Changes
 
-## 0.3.0 (not released)
+## 0.3.0 (2026-12-29)
 
 ### Added
 - `dtls`: certificates with DTLS 1.2 and 1.3, Connection IDs, and devices that keep their session after a new address. ECDSA
@@ -9,6 +9,7 @@
 - Six more algorithms for OSCORE (feature `algorithms`), also in TypeScript and Python. `Proxy-Uri` with OSCORE.
 - CoAP over TLS: an example with rustls, tested with aiocoap and libcoap.
 - `Endpoint::end_peer`: ends the observations of a peer that is gone.
+- The gateway as a container image for Intel and Arm, on the registries of GitHub and AWS.
 
 ### Security
 - **Forged answers.** While a request of our client waited for the one before it, a datagram with a false sender address could
@@ -58,6 +59,8 @@
   feature `algorithms`. Now they are erased.
 
 ### Fixed
+- The npm package had no licence texts of the other projects whose code it contains. Now `LICENSE-THIRD-PARTY.txt` in each package
+  and in the image has them.
 - **A sensor that starts again no longer loses readings.** Some libraries for small devices begin with the same message ID
   each time. The server then took the next reading for a copy of the first one, for 4 minutes: it answered 2.04 and did not
   call your handler. Now a copy must also have the same bytes. `FixedServer` and `Client` had the same fault.

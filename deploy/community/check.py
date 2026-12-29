@@ -5,7 +5,7 @@
     python3 ../community/check.py aws
 
 It reads the address and the keys from `tofu output`. The result file has no address, name or key.
-Needs coap-client from libcoap 4.3.5 with OpenSSL. It sends about 60 small requests.
+Needs coap-client from libcoap 4.3.5 or later with OpenSSL. It sends about 60 small requests.
 
 It uses the first device name. With OSCORE, give it a name that no real device has: the check uses
 high sequence numbers, and the function then refuses the lower numbers of a real device.
@@ -29,6 +29,11 @@ parser.add_argument("cloud", choices=["aws", "gcp", "azure", "local"])
 parser.add_argument("--outputs", help="a file with the text of `tofu output -json`, in place of running it")
 parser.add_argument("--result", default="coap-result.json")
 args = parser.parse_args()
+
+version = subprocess.run(["coap-client", "-h"], capture_output=True, text=True)
+found = re.search(r"v(\d+)\.(\d+)\.(\d+)\w*", version.stdout + version.stderr)
+if found and tuple(map(int, found.groups())) < (4, 3, 5):
+    sys.exit(f"This coap-client has the version {found[0]}, which cannot read a key in hex. Use libcoap 4.3.5 or later.")
 
 if args.outputs:
     text = Path(args.outputs).read_text()
@@ -104,14 +109,12 @@ if results["the function knows the name of the device"]:
         text, _ = ask("me", first=number)
         check("an old number is refused", "4.01" in text, text)
 
-version = subprocess.run(["coap-client", "-h"], capture_output=True, text=True)
-found = re.search(r"v(\d+\.\d+\.\d+\w*)", version.stdout + version.stderr)
 git = subprocess.run(["git", "rev-parse", "--short", "HEAD"], capture_output=True, text=True, cwd=Path(__file__).parent)
 report = {
     "cloud": args.cloud,
     "date": time.strftime("%Y-%m-%d", time.gmtime()),
     "commit": git.stdout.strip(),
-    "client": f"libcoap {found[1] if found else 'unknown'} on {platform.system()}",
+    "client": f"libcoap {found[0][1:] if found else 'unknown'} on {platform.system()}",
     "oscore": bool(oscore),
     "checks": results,
     **details,

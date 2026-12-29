@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""The Rust, npm and Python packages must have one version, and a release tag must have it too."""
+"""The Rust, npm and Python packages must have one version, and a release tag must have it too.
+
+The gateway image has its own version and its own tag."""
 import json
 import re
 import sys
@@ -11,6 +13,10 @@ root = Path(__file__).parent.parent
 def toml(path):
     return re.search(r'^version = "(.+)"$', (root / path).read_text(), re.M)[1]
 
+
+if sys.argv[1:] and sys.argv[1].startswith("refs/tags/gateway-v"):
+    image, gateway = sys.argv[1].removeprefix("refs/tags/gateway-v"), toml("gateway/Cargo.toml")
+    sys.exit(None if image == gateway else f"The tag is for {image}, but the gateway has {gateway}.")
 
 versions = {p: toml(p) for p in ("Cargo.toml", "dtls/Cargo.toml", "bindings/python/Cargo.toml", "bindings/python/pyproject.toml", "bindings/wasm/Cargo.toml", "bindings/wasm-dtls/Cargo.toml", "bindings/shared/Cargo.toml")}
 versions["bindings/typescript/package.json"] = json.loads((root / "bindings/typescript/package.json").read_text())["version"]

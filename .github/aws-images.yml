@@ -1,0 +1,83 @@
+# The public image repository of this project in AWS, and a role for GitHub that can only push to it.
+# docs/RELEASE.md has the commands.
+AWSTemplateFormatVersion: "2010-09-09"
+Description: Public images of coap-gateway
+
+Parameters:
+  Workflow:
+    Type: String
+    Description: The tags of the GitHub repository that can push. GitHub names it with its numbers, so nobody else can take the name later.
+    Default: repo:adarrshpaul@24841085/coap-verified@1426305297:ref:refs/tags/gateway-v*
+  GitHubProvider:
+    Type: String
+    Description: If this account trusts GitHub already, the ARN of that identity provider. An account can have only one.
+    Default: ""
+
+Conditions:
+  NewProvider: !Equals [!Ref GitHubProvider, ""]
+
+Resources:
+  GitHub:
+    Type: AWS::IAM::OIDCProvider
+    Condition: NewProvider
+    Properties:
+      Url: https://token.actions.githubusercontent.com
+      ClientIdList: [sts.amazonaws.com]
+
+  Images:
+    Type: AWS::ECR::PublicRepository
+    # People use these images, so they stay if somebody deletes the stack.
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      RepositoryName: coap-gateway
+      RepositoryCatalogData:
+        RepositoryDescription: CoAP gateway with DTLS. It sends the requests of devices to an HTTP function.
+        OperatingSystems: [Linux]
+        Architectures: [x86-64, ARM 64]
+        AboutText: |
+          `coap-gateway` ends DTLS (shared keys and certificates) and sends each CoAP request to your function on AWS Lambda,
+          Cloud Run, Azure Functions or any HTTP server. Source, tests and limits: https://github.com/adarrshpaul/coap-verified
+        UsageText: |
+          OpenTofu modules for AWS, Google Cloud and Azure use this image:
+          https://github.com/adarrshpaul/coap-verified/blob/main/deploy/README.md
+
+  Push:
+    Type: AWS::IAM::Role
+    Properties:
+      Description: GitHub pushes the images of coap-gateway with this role
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Federated: !If [NewProvider, !Ref GitHub, !Ref GitHubProvider]
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                token.actions.githubusercontent.com:aud: sts.amazonaws.com
+              StringLike:
+                token.actions.githubusercontent.com:sub: !Ref Workflow
+      Policies:
+        - PolicyName: push
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - ecr-public:GetAuthorizationToken
+                  - sts:GetServiceBearerToken
+                Resource: "*"
+              - Effect: Allow
+                Action:
+                  - ecr-public:BatchCheckLayerAvailability
+                  - ecr-public:InitiateLayerUpload
+                  - ecr-public:UploadLayerPart
+                  - ecr-public:CompleteLayerUpload
+                  - ecr-public:PutImage
+                Resource: !GetAtt Images.Arn
+
+Outputs:
+  Role:
+    Description: The secret AWS_IMAGE_ROLE on GitHub
+    Value: !GetAtt Push.Arn

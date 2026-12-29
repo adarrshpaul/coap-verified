@@ -56,6 +56,9 @@ tofu output -json device_keys
 coap-client -m get -u sensor-1 -k 0xKEY coaps://ENDPOINT/me
 ```
 
+This needs `coap-client` from libcoap 4.3.5 or later. An older one, for example from Ubuntu 24.04, cannot read a key in hex:
+it sends a wrong key and gets no answer.
+
 **The OpenTofu state holds the device keys and tokens.** Before you use this for real devices, configure an encrypted
 remote backend, or OpenTofu state encryption.
 
