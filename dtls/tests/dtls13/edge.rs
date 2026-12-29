@@ -1324,9 +1324,10 @@ fn dtls13_old_epoch_record_accepted_after_key_update() {
     let server_out = drain_outputs(&mut server);
     deliver_packets(&server_out.packets, &mut client);
 
-    // Send enough messages to trigger at least one KeyUpdate (limit=5).
+    // Send enough messages to trigger at least one KeyUpdate (limit=5). The library picks 4 or 5
+    // messages for each key and keeps the last 4 keys, so more messages can push out the first key.
     let mut server_received = 0;
-    for i in 0..12 {
+    for i in 0..8 {
         let msg = format!("msg-{}", i);
         client
             .send_application_data(msg.as_bytes())
@@ -1348,7 +1349,7 @@ fn dtls13_old_epoch_record_accepted_after_key_update() {
     }
 
     assert_eq!(
-        server_received, 12,
+        server_received, 8,
         "All regular messages should be received"
     );
 
