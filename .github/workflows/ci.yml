@@ -126,6 +126,9 @@ jobs:
       - name: Python
         if: ${{ !cancelled() && steps.packages.outcome == 'success' }}
         run: pytest bindings/python/tests
+      - name: The code of the README, as a new user copies it
+        if: ${{ !cancelled() && steps.packages.outcome == 'success' }}
+        run: python3 tests/readme.py
       - name: aiocoap against every server
         if: ${{ !cancelled() && steps.packages.outcome == 'success' }}
         run: |

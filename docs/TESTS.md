@@ -24,6 +24,7 @@
 
 | What | Where |
 |---|---|
+| The code that a new user copies from the README: the one-minute try and the cloud functions, run on each pull request | [`readme.py`](../tests/readme.py) |
 | RFC examples, and messages that version 0.1 handled wrongly | [`rfc7252_unit_tests`](../tests/rfc7252_unit_tests.rs), [`parser_regressions`](../tests/parser_regressions.rs) |
 | Random and damaged messages, compared field by field with the `coap-lite` parser | [`codec_properties`](../tests/codec_properties.rs) |
 | Server side of 28 scenarios from the ETSI CoAP#4 list, our own reading | [`etsi_scenarios`](../tests/etsi_scenarios.rs) |

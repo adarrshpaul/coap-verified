@@ -21,7 +21,9 @@ const files = {
     },
   },
 };
-for (const [cloud, extra] of Object.entries(files)) {
+// With a name, for example `node build.mjs aws`, it builds only that cloud.
+const only = process.argv[2];
+for (const [cloud, extra] of Object.entries(files).filter(([cloud]) => !only || cloud === only)) {
   await build({
     entryPoints: [`${cloud}.mjs`],
     outfile: `dist/${cloud}/index.mjs`,
