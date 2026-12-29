@@ -66,5 +66,8 @@ and `SecureApp` for cloud functions.
 
 ## Cloud
 
+[A function for each cloud, step by step](https://github.com/adarrshpaul/coap-verified#use-it-in-the-cloud). The framework of Google
+Cloud accepts only a plain function, so write one that returns `app.cloud_function(request)`.
+
 Serverless platforms do not accept UDP. Put `coap-gateway` in front of them. See the
 [repository README](https://github.com/adarrshpaul/coap-verified) for the full picture and the limits.

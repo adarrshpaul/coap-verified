@@ -62,6 +62,216 @@ def read(req):
 handler = app.lambda_handler
 ```
 
+## Use it in the cloud
+
+```text
+device ── CoAP with DTLS, over UDP ──▶ coap-gateway ── HTTPS ──▶ your function
+```
+
+Lambda, Cloud Run and Azure Functions don't accept UDP. So you need two parts: a function with your code and one of our packages,
+and the gateway, which is a ready image. For the function you don't need a copy of this repository.
+
+### 1. Write the function
+
+`app.mjs` and `main.py` are each one file for AWS, Google Cloud and Azure. The function works only if `COAP_TOKEN` is set. Make one
+with `openssl rand -hex 24`, and give the same one to the gateway.
+
+**TypeScript or JavaScript:** `npm install coap-verified`
+
+```js
+// app.mjs
+import { CoapApp } from 'coap-verified';
+
+const app = new CoapApp({ token: process.env.COAP_TOKEN })
+  .get('/temperature', () => '22.3 C');
+
+export const handler = app.lambda; // AWS Lambda
+export const coap = app.node; // Google Cloud Run
+export const azure = app.azure; // Azure Functions
+```
+
+Cloudflare Workers give the token to each request, so there the file is:
+
+```js
+// worker.mjs
+import { CoapApp } from 'coap-verified';
+
+const app = new CoapApp({ token: (env) => env.COAP_TOKEN })
+  .get('/temperature', () => '22.3 C');
+
+export default { fetch: app.fetch };
+```
+
+**Python:** `pip install coap-verified`
+
+```python
+# main.py
+import os
+from coap_verified import App
+
+app = App(token=os.environ["COAP_TOKEN"])
+
+
+@app.get("/temperature")
+def temperature(request):
+    return "22.3 C"
+
+
+handler = app.lambda_handler  # AWS Lambda
+
+
+def coap(request):  # Google Cloud Run. Its framework accepts only a plain function
+    return app.cloud_function(request)
+```
+
+**Rust:** the crate has no ready handler for functions, so a small web server calls it. This program runs on Lambda and in any container.
+
+<details>
+<summary>The Rust program</summary>
+
+```bash
+cargo add coap-verified axum lambda_http subtle
+```
+
+```bash
+cargo add tokio --features macros,net,rt-multi-thread
+```
+
+```rust
+// src/main.rs
+use axum::{body::Bytes, http::HeaderMap, http::StatusCode, routing::post, Router};
+use coap_verified::server::{accept, Incoming, Policy, Request, Response};
+use coap_verified::Code;
+use subtle::ConstantTimeEq;
+
+fn handle(request: &Request) -> Response {
+    let path = request.path();
+    let path: Vec<&str> = path.iter().map(String::as_str).collect();
+    match (request.method, path.as_slice()) {
+        (Code::GET, ["temperature"]) => Response::content(0, b"22.3 C"),
+        _ => Response::error(Code::NOT_FOUND, "no such resource"),
+    }
+}
+
+/// The gateway sends one CoAP message in each POST.
+async fn coap(headers: HeaderMap, body: Bytes) -> (StatusCode, Vec<u8>) {
+    let token = std::env::var("COAP_TOKEN").unwrap_or_default();
+    let sent = headers.get("authorization").map_or(&b""[..], |v| v.as_bytes());
+    if token.is_empty() || !bool::from(sent.ct_eq(format!("Bearer {token}").as_bytes())) {
+        return (StatusCode::UNAUTHORIZED, Vec::new());
+    }
+    // The gateway cuts large answers into blocks.
+    let policy = Policy { block_szx: None, ..Policy::default() };
+    let reply = match accept(&body, &policy) {
+        Incoming::Request(request) => request.context.reply(&handle(&request), &policy, 1),
+        Incoming::Reply(bytes) => bytes,
+        _ => Vec::new(),
+    };
+    let status = if reply.is_empty() { StatusCode::NO_CONTENT } else { StatusCode::OK };
+    (status, reply)
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let app = Router::new().route("/", post(coap));
+    if std::env::var("AWS_LAMBDA_RUNTIME_API").is_ok() {
+        return lambda_http::run(app).await;
+    }
+    let port = std::env::var("PORT").unwrap_or("8080".into());
+    let listener = tokio::net::TcpListener::bind(format!("0.0.0.0:{port}")).await?;
+    Ok(axum::serve(listener, app).await?)
+}
+```
+
+</details>
+
+### 2. Upload it
+
+| Platform | TypeScript | Python | Rust |
+|---|---|---|---|
+| AWS Lambda, with a function URL | Zip `app.mjs` and `node_modules`. Handler `app.handler` | Zip `main.py` and [the packages for Linux](#python-on-lambda). Handler `main.handler` | [`cargo lambda build --release`](https://www.cargo-lambda.info) |
+| Google Cloud Run | `--function coap --base-image nodejs22`, and the two lines [below](#google-cloud-run) | `--function coap --base-image python313`, with `coap-verified` and `functions-framework` in `requirements.txt` | A container. The program reads `PORT` |
+| Azure Functions | [Register `azure`](#azure-functions) | [Register `app`](#azure-functions) | Not tried |
+| Cloudflare Workers | `npx wrangler deploy worker.mjs --name coap-function --compatibility-date 2026-01-01`, then `npx wrangler secret put COAP_TOKEN --name coap-function` | Not available | Not tried |
+
+The platform must let the gateway in without a login of its own, because `COAP_TOKEN` protects the function. On Lambda that is the
+function URL with the type `NONE`, on Cloud Run `--allow-unauthenticated`.
+
+#### Python on Lambda
+
+The package contains compiled code. If you install it on a Mac or on Windows, Lambda can't load it. This gets the files for
+Lambda on Arm. For Intel, write `manylinux2014_x86_64`:
+
+```bash
+pip install --platform manylinux2014_aarch64 --only-binary=:all: --target package coap-verified
+```
+
+#### Google Cloud Run
+
+Save the token in Secret Manager as `coap-token`. Node.js also needs `"main": "app.mjs"` in `package.json`, and
+`npm install @google-cloud/functions-framework`.
+
+```bash
+gcloud run deploy coap-function --source . --function coap --base-image nodejs22 --allow-unauthenticated --set-secrets COAP_TOKEN=coap-token:latest
+```
+
+#### Azure Functions
+
+The address is then `https://YOUR-APP.azurewebsites.net/api/coap`. In Node.js, `"main"` in `package.json` is this file:
+
+```js
+// function.mjs
+import { app } from '@azure/functions';
+import { azure } from './app.mjs';
+
+app.http('coap', { methods: ['POST'], authLevel: 'anonymous', handler: azure });
+```
+
+```python
+# function_app.py
+import azure.functions as func
+from main import app as coap
+
+app = func.FunctionApp(http_auth_level=func.AuthLevel.ANONYMOUS)
+
+
+@app.route(route="coap", methods=["POST"])
+async def coap_http(req: func.HttpRequest) -> func.HttpResponse:
+    return await coap.azure_function(req)
+```
+
+### 3. Start the gateway
+
+On any Linux server with Docker, Intel or Arm. Open UDP port 5684 in its firewall. `COAP_TARGET` is the full address of your function. Each device has its own key, for example from
+`openssl rand -hex 16`:
+
+```bash
+docker run -d --restart unless-stopped -p 5684:5684/udp -e COAPS_LISTEN=0.0.0.0:5684 -e COAP_TARGET=https://YOUR-FUNCTION/ -e COAP_TOKEN -e COAP_DEVICES public.ecr.aws/z1r5e1u1/coap-gateway:0.3.0
+```
+
+`-e COAP_TOKEN` without a value takes it from your shell, so it is not in the command. `COAP_DEVICES` is JSON:
+`{"sensor-1":"<32 hex digits>"}`. Then ask your function from a computer with libcoap 4.3.5 or later:
+
+```bash
+coap-client -m get -u sensor-1 -k 0xKEY coaps://YOUR-SERVER/temperature
+```
+
+For two gateways with a load balancer on AWS or Google Cloud, use the [OpenTofu modules](deploy). They can also make the function. To use yours,
+set `function_url` and `function_token`.
+
+### Or no function: your own server on a VM
+
+All three packages can receive UDP with DTLS themselves, for example on EC2, Compute Engine or an Azure VM. Then you need no gateway:
+[`serveDtls`](bindings/typescript/README.md#dtls) in TypeScript, [`serve_dtls`](bindings/python/README.md#dtls) in Python, and
+[`examples/dtls.rs`](examples/dtls.rs) in Rust. One server is simple. With several, use the gateways, because they share the sessions.
+
+### What we tested
+
+On 2026-12-29, we took the code of this section and the published 0.3.0 packages. A libcoap device sent encrypted requests through the
+gateway to all 11 combinations of language and platform, all on one computer. Google's framework and the runtime of Workers
+were real. Lambda and Azure got sample events. We did not run the upload commands and `docker run` of this section. The
+[results from real cloud accounts](docs/CLOUD.md#results) come from the OpenTofu module for AWS and from the Worker.
+
 ## What "verified" means here, and what it doesn't
 
 Programs that we didn't write check this code. libcoap reads the same random bytes as our parser, the Kani model checker
@@ -72,8 +282,7 @@ It is **not** formally verified as a whole. The proofs cover parsing of short me
 replay window; [the evidence page](docs/EVIDENCE.md#what-the-proofs-cover) says exactly which inputs. No independent
 expert has reviewed the code, and we know of nobody who uses it in production. Only AWS and Cloudflare Workers have seen a
 [real run](docs/CLOUD.md#results), both short, and Workers without direct UDP. Azure and Google Cloud have not.
-Install it with `npm install coap-verified` or `pip install coap-verified`. The Rust crate isn't on crates.io yet: use this
-repository as a git dependency.
+Install it with `cargo add coap-verified`, `npm install coap-verified` or `pip install coap-verified`.
 
 **We found and repaired many faults in our own code this way.** [The list](docs/EVIDENCE.md#what-the-judges-found)
 says what was wrong and what found it. Some were serious: a recorded "unlock" worked again after a power loss, and a flood
@@ -146,7 +355,7 @@ in a real account, [please send the result](docs/CLOUD.md), good or bad.
 | Workers, CoAP over WebSockets ([RFC 8323](https://www.rfc-editor.org/rfc/rfc8323)) | `{ fetch: app.fetch }` | not available | aiocoap, local `workerd` runtime |
 | AWS Lambda | `app.lambda` | `app.lambda_handler` | unit tests with sample events |
 | Azure Functions | `app.azure` | `app.azure_function` | unit tests |
-| Google Cloud Run functions | `app.node` | `app.cloud_function` | unit tests with sample requests |
+| Google Cloud Run functions | `app.node` | [`app.cloud_function` in a function](#1-write-the-function) | unit tests with sample requests |
 
 The table says how CI checks each one. In a real cloud account, only Lambda and Workers have run, Workers behind
 the gateway and over WebSockets: [results](docs/CLOUD.md#results). Complete examples:

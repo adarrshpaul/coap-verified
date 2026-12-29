@@ -23,15 +23,15 @@ No registry key is stored anywhere: each registry trusts this workflow of this r
 
 3. **PyPI:** at <https://pypi.org/manage/account/publishing/>, add a pending publisher: project `coap-verified`, owner
    `adarrshpaul`, repository `coap-verified`, workflow `release-packages.yml`, environment `release`.
-4. **crates.io** also accepts a trusted workflow only for a crate that exists. So publish the first version from your
-   computer, after `cargo login`:
+4. **crates.io** also accepts a trusted workflow only for a crate that exists. So a person published the
+   first version (0.3.0), after `cargo login`:
 
    ```bash
    cargo publish -p coap-verified-dtls -p coap-verified --all-features
    ```
 
-   Then add the trusted publisher in the settings of both crates, with the same values as for PyPI. Until then, the
-   workflow leaves crates.io out and says so.
+   Then add the trusted publisher in the settings of both crates, with the same values as for PyPI. Without it, the last
+   step of the next release fails. The token is not needed after that: `cargo logout`, and revoke it on crates.io.
 5. **Images in the public gallery of AWS:** [`aws-images.yml`](../.github/aws-images.yml) makes the repository, and a role
    that can only push to it, and only from a tag `gateway-v*` of this repository. No key is stored on GitHub. After `aws login`:
 

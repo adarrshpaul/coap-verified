@@ -18,7 +18,7 @@ For our own column, **Yes** also needs a test. We did not test the features of t
 | Language | Rust; TypeScript and Python packages | C | Python | Java | Go | Rust | C |
 | On GitHub since | **October 2026** | 2015 | 2014 | 2015 | 2018 | 2015, 2019 | |
 | License | MIT or Apache-2.0 | BSD-2-Clause | MIT | EPL-2.0 or EDL-1.0 | Apache-2.0 | MIT; MIT or Apache-2.0 | Apache-2.0 |
-| In a package registry | npm and PyPI; not crates.io | Yes | Yes | Yes | Yes | Yes | part of the system |
+| In a package registry | Yes | Yes | Yes | Yes | Yes | Yes | part of the system |
 | **Transport** | | | | | | | |
 | Microcontrollers | Part ¹ | Yes | – | No | – | Part ² | Yes |
 | Block-wise (7959) | Yes | Yes | Yes | Yes | Yes | Yes | Yes |

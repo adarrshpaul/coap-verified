@@ -26,7 +26,7 @@ The steps are in `docs/RELEASE.md`. The user asked for this order: image on AWS,
   test now uses keys of letters. The deploy guide, `try.sh` and `check.py` name the version.
 - The image has OpenSSL 4.1.0 from the crate `openssl-src`. The other checks on GitHub use the OpenSSL of Ubuntu.
 - **Published on 2026-12-29 from d12ee88:** the image `public.ecr.aws/z1r5e1u1/coap-gateway:0.3.0` (also on `ghcr.io/adarrshpaul`),
-  npm `coap-verified` 0.3.0 and PyPI `coap-verified` 0.3.0. The tags are `gateway-v0.3.0` and `v0.3.0`. crates.io is still open.
+  npm `coap-verified` 0.3.0 and PyPI `coap-verified` 0.3.0. The tags are `gateway-v0.3.0` and `v0.3.0`.
 - The public files have the same hashes as the files from the release run. Both packages were installed on a Mac from the
   registries. Each talked to a server of the other, with UDP and with DTLS. The image has not run on AWS itself yet.
 - The first upload of the Intel image was refused ("denied") while the Arm job made the same new entry on GitHub's registry. The
@@ -36,3 +36,12 @@ The steps are in `docs/RELEASE.md`. The user asked for this order: image on AWS,
   library: with the low limit of the test, a fifth receive key could push out the first one. Of 600 runs, all 32 failures had
   receive key 7 and all 568 passes had 6. Repaired: 1,200 of 1,200 runs pass.
 - AWS user `adarrsh-mac` is in the group `developer` with `PowerUserAccess`. It cannot make roles. The root user made the stack.
+- crates.io has `coap-verified` and `coap-verified-dtls` 0.3.0 since 2026-12-29 12:11 UTC. The user published them by hand from
+  c0d890d (the files of PR 51). They need two crates, because crates.io takes no dependency by path. An empty project with
+  `cargo add coap-verified` built the examples, and client and server talked to each other. The README on crates.io still says
+  "not on crates.io yet" until the next version.
+- Open: a trusted publisher for both crates. Without it, the crates.io step of the next release fails.
+- README section "Use it in the cloud" (2026-12-29): the code of the section ran with the published 0.3.0 packages, 11 of 11 combinations
+  of language and platform, with a libcoap device through the gateway on one computer. The upload commands and `docker run` were not run.
+- Found with it: functions-framework for Python refuses `app.cloud_function` ("needs to be of type function. Got: method"). A plain
+  function that calls it works. The unit test did not see this, because it does not use the framework.
