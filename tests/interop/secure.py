@@ -2,6 +2,9 @@
 
 Needs coap-client with OpenSSL or GnuTLS (Homebrew: libcoap, Debian and Ubuntu: libcoap3-bin),
 openssl, node, target/debug/coap-gateway and the installed examples/typescript.
+
+`GATEWAY_IMAGE=coap-gateway` tests this container image, on Linux. `OURS=python` uses the function in
+examples/python, with the installed Python package and uvicorn.
 """
 
 import contextlib
@@ -13,11 +16,12 @@ import shutil
 import signal
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-from programs import free_port, hello
+from programs import LANGUAGE, free_port, hello
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 CLIENT = next(
@@ -32,6 +36,7 @@ CLIENT = next(
 KEY, OTHER = "00112233445566778899aabbccddeeff", "ffeeddccbbaa99887766554433221100"
 THIRD = "0f1e2d3c4b5a69788796a5b4c3d2e1f0"
 BIG = "0123456789abcdef" * 300
+IMAGE = os.environ.get("GATEWAY_IMAGE")
 
 
 def http_get(port, path):
@@ -61,9 +66,14 @@ class Gateway:
             "COAP_ADMIN_LISTEN": f"127.0.0.1:{self.admin}",
             **{k: str(v) for k, v in env.items()},
         }
-        self.process = subprocess.Popen(
-            [ROOT / "target/debug/coap-gateway"], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
-        )
+        command = [ROOT / "target/debug/coap-gateway"]
+        if IMAGE:
+            # As in a cloud: no rights, and no place to write. This user can read the files of the test.
+            names = [part for name in env if name != "PATH" for part in ("--env", name)]
+            files = f"{tempfile.gettempdir()}:{tempfile.gettempdir()}:ro"
+            command = ["docker", "run", "--rm", "--network", "host", "--read-only", "--cap-drop", "ALL"]
+            command += ["--user", str(os.getuid()), "--volume", files, *names, IMAGE]
+        self.process = subprocess.Popen(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         wait_until("gateway is ready", lambda: http_get(self.admin, "/readyz")[0] == 200)
 
     def metric(self, name):
@@ -234,7 +244,10 @@ def main():
         raise SystemExit("coap-client is not installed")
     port = free_port()
     env = {**os.environ, "COAP_TOKEN": "interop", "PORT": str(port)}
-    function = subprocess.Popen(["node", "server.mjs"], cwd=ROOT / "examples/typescript", env=env)
+    command, folder = ["node", "server.mjs"], "examples/typescript"
+    if LANGUAGE == "python":
+        command, folder = [sys.executable, "-m", "uvicorn", "main:app", "--port", str(port)], "examples/python"
+    function = subprocess.Popen(command, cwd=ROOT / folder, env=env)
     try:
         wait_until("function is ready", lambda: socket.create_connection(("127.0.0.1", port), 1).close() is None)
         url = f"http://127.0.0.1:{port}/"

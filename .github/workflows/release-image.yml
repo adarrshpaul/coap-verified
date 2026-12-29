@@ -1,13 +1,16 @@
 name: Release image
 
-# Pushing a tag such as gateway-v0.3.0 builds the image for Intel and Arm and puts it on GHCR.
+# A tag such as gateway-v0.3.0 builds the image for Intel and Arm, tests both, and puts them on the registries of GitHub
+# and AWS. A run by hand, or a change of these files, builds and tests both and publishes nothing.
 on:
   push:
     tags: ["gateway-v*"]
+  pull_request:
+    paths: [".github/workflows/release-image.yml", "gateway/Dockerfile", ".dockerignore", "scripts/licences.py"]
+  workflow_dispatch:
 
 permissions:
   contents: read
-  packages: write
 
 env:
   IMAGE: ghcr.io/${{ github.repository_owner }}/coap-gateway
@@ -20,19 +23,67 @@ jobs:
           - { runner: ubuntu-latest, arch: amd64 }
           - { runner: ubuntu-24.04-arm, arch: arm64 }
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
-      - run: |
+      - run: python3 scripts/check_versions.py "$GITHUB_REF"
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - run: python3 scripts/licences.py -p coap-gateway --features vendored-openssl > LICENSE-THIRD-PARTY.txt
+      - run: docker build -f gateway/Dockerfile -t coap-gateway .
+      - name: Devices with libcoap use the image
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q libcoap3-bin
+          python3 -m venv /tmp/python
+          /tmp/python/bin/pip install -q uvicorn ./bindings/python
+          OURS=python GATEWAY_IMAGE=coap-gateway /tmp/python/bin/python tests/interop/secure.py
+      - name: The licence texts are in the image
+        run: |
+          docker create --name files coap-gateway
+          docker cp files:/usr/share/doc/coap-gateway - | tar -xO | grep openssl-src
+      - if: github.event_name == 'push'
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
           tag="$IMAGE:${GITHUB_REF_NAME#gateway-v}-${{ matrix.arch }}"
-          docker build -f gateway/Dockerfile -t "$tag" .
+          docker tag coap-gateway "$tag"
           docker push "$tag"
 
   manifest:
     needs: build
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
+    permissions:
+      packages: write
     steps:
       - run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
       - run: |
           tag="$IMAGE:${GITHUB_REF_NAME#gateway-v}"
           docker buildx imagetools create -t "$tag" "$tag-amd64" "$tag-arm64"
+          docker buildx imagetools inspect "$tag"
+
+  # The same image in the public gallery of AWS. A repository without the variable AWS_REGISTRY skips this:
+  # docs/RELEASE.md says how to make it. AWS trusts the tag of this workflow, so no key is stored anywhere.
+  aws:
+    needs: manifest
+    if: vars.AWS_REGISTRY != ''
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      packages: read
+    steps:
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ secrets.AWS_IMAGE_ROLE }}
+          aws-region: us-east-1
+          mask-aws-account-id: true
+      - run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          aws ecr-public get-login-password | docker login public.ecr.aws -u AWS --password-stdin
+          version="${GITHUB_REF_NAME#gateway-v}"
+          docker buildx imagetools create -t "${{ vars.AWS_REGISTRY }}/coap-gateway:$version" "$IMAGE:$version"
+          docker buildx imagetools inspect "${{ vars.AWS_REGISTRY }}/coap-gateway:$version"
