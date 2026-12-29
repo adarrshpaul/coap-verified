@@ -22,8 +22,7 @@
   "files": [
     "dist",
     "wasm",
-    "LICENSE-MIT",
-    "LICENSE-APACHE"
+    "LICENSE-*"
   ],
   "imports": {
     "#wasm": {
