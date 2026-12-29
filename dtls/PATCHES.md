@@ -19,6 +19,7 @@ for WebRTC, use the original.
 | A client without a certificate sends an empty list. A server without a certificate refuses clients that need one | The original stops the program with a panic |
 | The clock is `web_time`, and it also works in the first second of a program | WebAssembly has no `std::time::Instant` |
 | The self-test of the built-in cryptography runs one time in a program, not for each `Config`. Your own provider is tested each time | The test takes 2.4 ms, 30 times as long as a login with a shared key, and each client has a `Config` |
+| A private key is loaded when it must sign, not for each new handshake. So a damaged key is an error at that time | Loading computes the public key. That was 9 of 10 parts of the work for a first hello, which anybody can send |
 | `Buf`, `DtlsCertificate` and the shared key are erased when their memory is given back | The original leaves the keys of a session, the shared key and the private key in freed memory |
 | A peer can repeat a flight with other pieces and in other datagrams, in any order. No copy of an old message stays in the receive queue, and pieces of the second hello can come before its first piece. When the queue is full, a handshake message takes the place of early data | OpenSSL does this when a packet is lost. In the original, one old copy at the wrong place blocks the queue: the handshake never ends, or the session is open but gives no more messages |
 | DTLS 1.3 answers a repeated message one time in each waiting period, as DTLS 1.2 does | A few copies used all resends of the server at once |
@@ -28,7 +29,8 @@ for WebRTC, use the original.
 | No `aws-lc-rs` provider, and no tests with wolfSSL | Rust only, so that it also runs as WebAssembly |
 
 The tests of the original run in our CI, with the changes that these points need. The new ones are in
-[`tests/connection_id.rs`](tests/connection_id.rs) and [`tests/network.rs`](tests/network.rs). DTLS 1.3 with Connection IDs
+[`tests/connection_id.rs`](tests/connection_id.rs), [`tests/network.rs`](tests/network.rs) and
+[`tests/key_load.rs`](tests/key_load.rs). DTLS 1.3 with Connection IDs
 is tested only between two copies of this code, because the OpenSSL and libcoap versions that we use do not have it.
 
 No independent person has reviewed these changes.

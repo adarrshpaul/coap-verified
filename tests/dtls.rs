@@ -451,6 +451,24 @@ fn a_recorded_cookie_soon_has_no_use() {
     }
 }
 
+/// Our client gives up before its cookie is too old. Others can wait longer.
+#[test]
+fn a_device_with_an_old_cookie_gets_one_that_works() {
+    let (mut s, mut c) = (server(Limits::default()), client(0));
+    s.receive(1, &c.transmit().unwrap(), 0);
+    c.receive(&s.transmit().unwrap().1, 0);
+    let mut hello = c.transmit().unwrap();
+    s.receive(1, &hello, 130_000);
+    let question = s.transmit().unwrap().1;
+    assert_eq!(question[13], 3);
+    // The cookie comes after the random number and the session ID. This is the next message.
+    let at = 25 + 35 + usize::from(hello[25 + 34]) + 1;
+    hello[at..at + 32].copy_from_slice(&question[28..60]);
+    hello[18] += 1;
+    s.receive(1, &hello, 130_010);
+    assert_eq!(s.transmit().unwrap().1[13], 2, "the hello of the server");
+}
+
 /// One computer returns the cookie from many ports, and never ends a handshake.
 #[test]
 fn one_client_cannot_take_all_places_for_handshakes() {

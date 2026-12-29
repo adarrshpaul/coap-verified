@@ -719,6 +719,21 @@ impl<P: Clone + Eq + Hash> DtlsServer<P> {
         hmac.hmac_sha256(&self.secret, &bytes.0).ok()
     }
 
+    /// The cookie that the DTLS crate makes with this secret for a hello of DTLS 1.2.
+    fn cookie(&self, from: &P, period: u64, hello: &Hello) -> Option<[u8; 32]> {
+        let secret = self.cookie_secret(from, period)?;
+        let hmac = self.config.crypto_provider().hmac_provider;
+        hmac.hmac_sha256(&secret, hello.random).ok()
+    }
+
+    /// This server made the cookie of this hello, in this period or in the one before.
+    fn is_cookie(&self, from: &P, hello: &Hello) -> bool {
+        let period = self.clock.now / COOKIE_PERIOD;
+        let made = |p| self.cookie(from, p, hello);
+        let mut periods = [period, period.saturating_sub(1)].into_iter();
+        periods.any(|p| made(p).is_some_and(|c| is_same(&c, hello.cookie)))
+    }
+
     fn begin(&self, from: &P, period: u64, now: Instant) -> Handshake {
         let mut id = ConnectionId::default();
         let random = self.config.crypto_provider().secure_random;
@@ -811,6 +826,16 @@ impl<P: Clone + Eq + Hash> DtlsServer<P> {
             None
         };
         let period = self.clock.now / COOKIE_PERIOD;
+        // A false cookie must not cost more work than none: only a correct one is a reason to read
+        // the hellos before it. A device with an old cookie gets a new one.
+        let first = going.as_ref().is_none_or(|h| h.random.is_empty());
+        let wrong = |h: &&Hello| first && !h.cookie.is_empty() && !self.is_cookie(&from, h);
+        if let Some(hello) = hello.as_ref().filter(wrong) {
+            let question = self.cookie(&from, period, hello);
+            let question = question.map(|cookie| hello.question(&cookie));
+            self.datagrams.extend(question.map(|q| (from, q)));
+            return;
+        }
         let mut h = going.unwrap_or_else(|| self.begin(&from, period, at));
         if let Some(hello) = hello.as_ref().filter(|_| h.random.is_empty()) {
             recall(&mut h, hello, at);

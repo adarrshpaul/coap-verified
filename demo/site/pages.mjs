@@ -150,7 +150,7 @@ ${groups.map((g) => `<section id="rfc${g.rfc}"><h2><a href="https://www.rfc-edit
 <div class="scroll" tabindex="0" role="group" aria-label="RFC ${g.rfc}"><table class="clauses"><thead><tr><th scope="col">Section</th><th scope="col">Rule</th><th scope="col">Evidence</th><th scope="col">Tests</th></tr></thead><tbody>${g.clauses.map((c) => clauseRow(g, c)).join('')}</tbody></table></div></section>`).join('\n')}`;
 
   const EV = doc('EVIDENCE.md');
-  const faults = ['What the judges found', 'Second round: we looked for faults that need many steps', 'Third round: several servers for one device', 'Fourth round: the missing parts'];
+  const faults = ['What the judges found', 'Second round: we looked for faults that need many steps', 'Third round: several servers for one device', 'Fourth round: the missing parts', 'Fifth round: two things at the same time', 'Sixth round: a factory with a bad network'];
   const traces = `<h1>Simulated runs, and the faults we found</h1>
 <p class="lead">A seed decides which packets get lost or arrive late. The same seed always gives the same run.</p>
 ${replay('One incident, step by step')}

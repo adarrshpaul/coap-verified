@@ -1039,3 +1039,27 @@ fn an_observation_goes_on_after_the_server_starts_again() {
     assert_eq!(net.result(id).unwrap().payload, b"3");
     assert_eq!(net.result(other).unwrap().payload, b"3");
 }
+
+#[test]
+fn lookups_that_the_program_drops_do_not_block_names() {
+    let mut proxy = Proxy::<u8, String>::new(Settings::default(), 7);
+    let send = |proxy: &mut Proxy<u8, String>, who: u8, now: u64| {
+        let mut m = get("coap://slow/");
+        m.message_id.0 = u16::from(who);
+        proxy.receive_client(who, &m.to_vec().unwrap(), now);
+        proxy.action().expect("an action")
+    };
+    // The program never answers these two, for example after its own DNS timeout.
+    for who in 0..2 {
+        assert!(matches!(
+            send(&mut proxy, who, 0),
+            Action::Request(_, _, Some(_))
+        ));
+    }
+    // The endpoint forgets them after EXCHANGE_LIFETIME. Then other clients can look up names again.
+    let later = 400_000;
+    proxy.poll(later);
+    while proxy.action().is_some() {}
+    let next = send(&mut proxy, 2, later);
+    assert!(matches!(next, Action::Request(_, _, Some(_))), "{next:?}");
+}

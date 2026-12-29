@@ -1109,6 +1109,28 @@ fn many_clients_of_one_network_can_observe_and_wait() {
     }
 }
 
+/// The peer answers the question of the server, so the server knows that its address is real.
+fn prove(server: &mut Endpoint<(u8, u16)>, peer: (u8, u16), now: u64) -> bool {
+    let ask = |mid| Message::new(Type::Confirmable, Code::GET, mid);
+    let first = ask(1).option(N::OBSERVE, b"").to_vec().unwrap();
+    let Event::Request(id, _) = server.receive(peer, &first, now) else {
+        panic!()
+    };
+    let (_, bytes) = server
+        .complete(id, &Response::content(0, b"on"), now)
+        .unwrap();
+    let answer = Message::parse(&bytes).unwrap();
+    let echo = answer.options.iter().find(|(n, _)| *n == N::ECHO).unwrap();
+    let again = ask(2).option(N::ECHO, &echo.1).to_vec().unwrap();
+    let Event::Request(id, _) = server.receive(peer, &again, now) else {
+        panic!()
+    };
+    server
+        .complete(id, &Response::content(0, b"on"), now)
+        .unwrap();
+    server.is_trusted(&peer, now)
+}
+
 /// A computer with many ports proves the address of each one.
 #[test]
 fn many_proofs_of_one_computer_do_not_hide_those_of_others() {
@@ -1117,26 +1139,22 @@ fn many_proofs_of_one_computer_do_not_hide_those_of_others() {
         ..Config::default()
     };
     let mut server: Endpoint<(u8, u16)> = Endpoint::new(config, 1);
-    let mut proved = |peer| {
-        let ask = |mid| Message::new(Type::Confirmable, Code::GET, mid);
-        let first = ask(1).option(N::OBSERVE, b"").to_vec().unwrap();
-        let Event::Request(id, _) = server.receive(peer, &first, 0) else {
-            panic!()
-        };
-        let (_, bytes) = server
-            .complete(id, &Response::content(0, b"on"), 0)
-            .unwrap();
-        let answer = Message::parse(&bytes).unwrap();
-        let echo = answer.options.iter().find(|(n, _)| *n == N::ECHO).unwrap();
-        let again = ask(2).option(N::ECHO, &echo.1).to_vec().unwrap();
-        let Event::Request(id, _) = server.receive(peer, &again, 0) else {
-            panic!()
-        };
-        server
-            .complete(id, &Response::content(0, b"on"), 0)
-            .unwrap();
-        server.is_trusted(&peer, 0)
-    };
-    assert!((0..1000).all(|port| proved((0, port))));
-    assert!((1..20).all(|device| proved((device, 0))));
+    assert!((0..1000).all(|port| prove(&mut server, (0, port), 0)));
+    assert!((1..20).all(|device| prove(&mut server, (device, 0), 0)));
+}
+
+/// The devices proved their addresses first. An attacker can have one network, or many.
+#[test]
+fn many_proofs_of_an_attacker_do_not_end_those_of_others() {
+    for networks in [1, 50] {
+        let mut server = devices(Config {
+            max_exchanges: 100,
+            ..Config::default()
+        });
+        assert!((1..20).all(|device| prove(&mut server, (device, 0), 0)));
+        let attacker = |port: u16| (100 + (port % networks) as u8, port);
+        assert!((0..1000).all(|port| prove(&mut server, attacker(port), 1000)));
+        let left = (1..20).filter(|device| server.is_trusted(&(*device, 0), 1000));
+        assert_eq!(left.count(), 19, "against {networks} networks");
+    }
 }

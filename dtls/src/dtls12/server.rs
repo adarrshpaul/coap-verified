@@ -21,6 +21,7 @@ use arrayvec::ArrayVec;
 use subtle::ConstantTimeEq;
 
 use crate::buffer::{Buf, ToBuf};
+use crate::crypto::LateKey;
 use crate::crypto::SrtpProfile;
 use crate::dtls12::Client;
 use crate::dtls12::client::LocalEvent;
@@ -130,15 +131,7 @@ enum State {
 impl Server {
     /// Create a new DTLS server
     pub fn new(config: Arc<Config>, certificate: crate::DtlsCertificate, now: Instant) -> Server {
-        // unwrap: malformed private_key bytes are a programmer error from the
-        // caller who constructed DtlsCertificate; panic matches the prior
-        // CryptoContext::new behavior which also panicked on empty/invalid
-        // key material.
-        let private_key = config
-            .crypto_provider()
-            .key_provider
-            .load_private_key(&certificate.private_key)
-            .expect("Failed to parse server private key");
+        let private_key = LateKey::boxed(&config, &certificate.private_key);
         let auth = AuthMode::Certificate {
             certificate: certificate.certificate.clone(),
             private_key,
