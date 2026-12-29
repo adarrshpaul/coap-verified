@@ -29,3 +29,4 @@
 - 2026-12-29 (claude-code) Version 0.3.0 is also on crates.io, as `coap-verified` and `coap-verified-dtls`. A trusted publisher for both crates is still open. PR 51 is merged. See `facts/fact-release-0.3.0-20261229.md`.
 - 2026-12-29 (claude-code) README has a cloud section for the Rust, npm and PyPI packages, tested with the published 0.3.0. Google's Python framework needs a plain function around `app.cloud_function`. See `facts/fact-release-0.3.0-20261229.md`.
 - 2026-12-29 (claude-code) New `deploy/aws/setup.sh` sets up AWS with the public image. Planned on the real account, never applied. See `facts/fact-release-0.3.0-20261229.md`.
+- 2026-12-29 (claude-code) PR 52 broke `main`: rustdoc compiles each `rust` block of README.md, and the function program needs `axum`. PR 53 marks it `rust,ignore`; `tests/readme.py` compiles it. Run `cargo test --doc` after a README code change.

@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""Runs the code of README.md, so that what a new user copies keeps working.
+"""Runs or compiles code of README.md, so that what a new user copies keeps working.
 
     (cd bindings/typescript && npm ci && npm run build) && pip install ./bindings/python
     python3 tests/readme.py
 
 It takes each block that starts with the name of its file, such as `// server.mjs`. The two
 "Try it in one minute" pairs run as written, over UDP on port 5683. The cloud functions get one
-request in the form of AWS Lambda.
+request in the form of AWS Lambda. The Rust program for functions is compiled, with the crates of its
+`cargo add` lines. The library tests skip it: they do not have those crates.
 """
 import json
 import os
@@ -91,6 +92,24 @@ console.log(JSON.stringify([good.statusCode, good.body, bad.statusCode]));
         print(f"ok  the cloud function for {call.split('.')[1]} answers, and refuses a wrong token")
 
 
+def rust_function():
+    program = re.search(r"```rust,ignore\n(// src/main\.rs\n.*?)```", README, re.S).group(1)
+    extra = re.search(r"^cargo add coap-verified (.+)$", README, re.M).group(1).split()
+    tokio = re.search(r"^cargo add tokio (.+)$", README, re.M).group(1).split()
+    path = Path(tempfile.mkdtemp())
+
+    def cargo(*args):
+        subprocess.run(["cargo", *args], cwd=path, check=True)
+
+    cargo("init", "--quiet", "--name", "readme-function")
+    cargo("add", "--quiet", "--path", str(ROOT))
+    cargo("add", "--quiet", *extra)
+    cargo("add", "--quiet", "tokio", *tokio)
+    (path / "src" / "main.rs").write_text(program, encoding="utf-8")
+    cargo("check", "--quiet", "--target-dir", str(ROOT / "target" / "readme"))
+    print("ok  the Rust program for functions compiles")
+
+
 quick = files("## Try it in one minute", "## A handler")
 assert set(quick) == {"server.mjs", "client.mjs", "server.py", "client.py"}, sorted(quick)
 path = folder(quick)
@@ -100,3 +119,4 @@ try_it(path, sys.executable, "server.py", "client.py")
 functions = files("## Use it in the cloud", "### 2. Upload it")
 assert {"app.mjs", "main.py"} <= set(functions), sorted(functions)
 cloud(folder(functions))
+rust_function()

@@ -228,7 +228,7 @@ cargo add coap-verified axum lambda_http subtle
 cargo add tokio --features macros,net,rt-multi-thread
 ```
 
-```rust
+```rust,ignore
 // src/main.rs
 use axum::{body::Bytes, http::HeaderMap, http::StatusCode, routing::post, Router};
 use coap_verified::server::{accept, Incoming, Policy, Request, Response};
