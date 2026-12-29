@@ -994,7 +994,8 @@ mod tests {
 
     use super::*;
 
-    const KEY: [u8; 16] = [7; 16];
+    // C code could take a zero for the end of the key.
+    const KEY: [u8; 16] = *b"\0device key one\0";
 
     fn addr(port: u16) -> Route {
         SocketAddr::from(([192, 0, 2, 1], port)).into()

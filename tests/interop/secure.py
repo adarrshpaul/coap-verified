@@ -33,10 +33,14 @@ CLIENT = next(
     ),
     None,
 )
-KEY, OTHER = "00112233445566778899aabbccddeeff", "ffeeddccbbaa99887766554433221100"
-THIRD = "0f1e2d3c4b5a69788796a5b4c3d2e1f0"
+# Keys of letters: coap-client reads a key in hex only since libcoap 4.3.5, and Ubuntu 24.04 has 4.3.4.
+KEY, OTHER, THIRD = (key.hex() for key in (b"public test key!", b"second test key!", b"a third test key"))
 BIG = "0123456789abcdef" * 300
 IMAGE = os.environ.get("GATEWAY_IMAGE")
+
+
+def letters(key):
+    return bytes.fromhex(key).decode()
 
 
 def http_get(port, path):
@@ -84,7 +88,7 @@ class Gateway:
         return [CLIENT, "-B", str(wait), "-v", "3", *args, f"coaps://127.0.0.1:{self.udp}/{path}"]
 
     def ask(self, path, *args, name="sensor-1", key=KEY, wait=10):
-        psk = ("-u", name, "-k", f"0x{key}") if name else ()
+        psk = ("-u", name, "-k", letters(key)) if name else ()
         command = self.command(path, *psk, *args, wait=wait)
         # Error responses go to stderr, for example "5.02 function error".
         done = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=70)
@@ -92,7 +96,10 @@ class Gateway:
 
     def stop(self):
         self.process.send_signal(signal.SIGTERM)
-        return self.process.communicate(timeout=40)[0], self.process.returncode
+        output = self.process.communicate(timeout=40)[0]
+        if sys.exc_info()[0]:
+            print(output)  # A check failed, and the log of the gateway can say why.
+        return output, self.process.returncode
 
 
 def check(name, ok, detail=""):
@@ -168,7 +175,8 @@ def keys(url, folder):
     finally:
         output, code = g.stop()
     check("clean stop", code == 0 and "stopped" in output, output)
-    check("no key in the log", KEY not in output and OTHER not in output and "interop" not in output)
+    hidden = (KEY, OTHER, letters(KEY), letters(OTHER), "interop")
+    check("no key in the log", not any(word in output for word in hidden))
 
 
 def limits(url):
@@ -194,7 +202,7 @@ def limits(url):
         check("a flood is limited", True)
         time.sleep(1.1)
         check("service continues after the flood", g.ask("me") == "sensor-1")
-        psk = ("-u", "sensor-1", "-k", f"0x{KEY}")
+        psk = ("-u", "sensor-1", "-k", letters(KEY))
         slow = subprocess.Popen(g.command("slow", *psk), stdout=subprocess.PIPE, text=True)
         wait_until("request runs", lambda: g.metric("coap_in_flight") == 1)
     finally:
