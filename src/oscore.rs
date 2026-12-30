@@ -1378,8 +1378,15 @@ impl<C: Cipher> Context<C> {
 
     /// Server: from now on, [`Context::open_shared`] also gives you single blocks.
     ///
-    /// You must join those of an upload: look at [`Request::block1`], keep the payload, and answer
-    /// 2.31 (Continue) until the last block. You must also keep each large answer to a method that
+    /// You must join those of an upload. Look at [`Request::block1`]. Block 0 starts an upload: keep its
+    /// [`Request::upload_key`] and its payload. Add a later block only if its key is the same and it
+    /// starts where your bytes end. Else answer 4.08 (Request Entity Incomplete). Answer 2.31
+    /// (Continue) until the last block. Without these checks, somebody who only holds back datagrams
+    /// can join two uploads into one that the device never sent. For the same reason the device must
+    /// give each upload its own Request-Tag option, unless no block of an earlier upload can still
+    /// arrive (RFC 9175 section 3.5).
+    ///
+    /// You must also keep each large answer to a method that
     /// is not GET: a request with a Block2 number above 0 wants the next part of it, so seal the
     /// same answer again and do not run the command. Only a FETCH with a payload can run again. If
     /// you cannot keep one, use [`Binding::one_message`]. Without this call, such requests get 4.02.

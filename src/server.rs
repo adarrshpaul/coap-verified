@@ -206,6 +206,15 @@ impl Request {
         self.context.block1
     }
 
+    /// What all blocks of one upload have in common: the method and the options, with the Request-Tag.
+    ///
+    /// If your program joins blocks itself (see `Context::accept_blocks`), compare this before you add a
+    /// block. Else two uploads can become one that the sender never sent. The endpoint does this for you.
+    pub fn upload_key(&self) -> (Code, Vec<OwnedOption>) {
+        let (_, method, options) = crate::endpoint::transfer_key(&(), self.method, &self.options);
+        (method, options)
+    }
+
     /// Decoded Uri-Path segments. A segment can contain `/`.
     pub fn path(&self) -> Vec<String> {
         self.strings(N::URI_PATH)

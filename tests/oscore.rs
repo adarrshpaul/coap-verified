@@ -598,6 +598,49 @@ fn servers_share_the_blocks_of_an_upload() {
     }
 }
 
+/// An attacker holds back datagrams to join the start of one upload and the end of another (IETF draft,
+/// section 2.5). The server must use `upload_key` and the offset, as `accept_blocks` says.
+#[test]
+fn blocks_of_two_uploads_do_not_mix_between_servers() {
+    let mut device = client();
+    let block = |mid: u16, num: u8, more: u8, tag: u8| {
+        Message::new(Type::Confirmable, Code::PUT, mid)
+            .option(N::URI_PATH, b"valve")
+            .option(N::BLOCK1, &[num << 4 | more << 3])
+            .option(N::REQUEST_TAG, &[tag])
+            .payload(&[tag; 16])
+    };
+    let mut seal = |m: Message| device.protect_request(&m).unwrap().0;
+    let open_first = seal(block(1, 0, 1, b'a'));
+    let _close_first_held = seal(block(2, 0, 1, b'b'));
+    let close_last = seal(block(3, 1, 0, b'b'));
+
+    let mut stored = State::default();
+    let mut upload = None;
+    let mut accepted = Vec::new();
+    for m in [open_first, close_last] {
+        let mut any = server();
+        any.accept_blocks();
+        let claim = any.open_shared(stored, &sent(&m), &Policy::default(), 1);
+        stored = claim.save.unwrap();
+        let (r, _) = claim.result.unwrap();
+        let b = r.block1().unwrap();
+        let joins = match &mut upload {
+            _ if b.num() == 0 => {
+                upload = Some((r.upload_key(), r.payload.clone()));
+                true
+            }
+            Some((key, body)) if *key == r.upload_key() && b.num() as usize * 16 == body.len() => {
+                body.extend_from_slice(&r.payload);
+                true
+            }
+            _ => false,
+        };
+        accepted.push(joins);
+    }
+    assert_eq!(accepted, [true, false]);
+}
+
 /// Any server can send the next notification, and no number is used two times.
 #[test]
 fn servers_share_an_observation() {
