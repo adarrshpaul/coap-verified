@@ -10,6 +10,9 @@ project. If a cell about your library is wrong, please open an issue.
 This table is about the libraries. [RFC coverage](RFC-COVERAGE.md) is stricter: it also counts our gateway, cloud functions and
 each language, so a row can be **Yes** here and **Part** there.
 
+What each **Part** of our own column leaves out is in the [README](../README.md#what-part-means-here) and in
+[RFC coverage](RFC-COVERAGE.md). What libcoap covers and we don't is a [work list](LIBCOAP-GAPS.md).
+
 For our own column, **Yes** also needs a test. We did not test the features of the others, except where a note says it.
 
 | | coap-verified | libcoap | aiocoap | Californium | go-coap | coap-rs, coap-lite | Zephyr |
@@ -37,7 +40,7 @@ For our own column, **Yes** also needs a test. We did not test the features of t
 | DTLS with raw public keys (7250) | No | Yes | No | Yes | – | – | – |
 | OSCORE (8613) | Yes ¹⁴ | Yes ⁴ | Part | Yes | Yes | – | Yes |
 | New OSCORE keys after a restart (B.2) | Yes | Yes ⁴ | – | Yes | – | – | – |
-| Group OSCORE (10021) | Part | Yes | Part ⁵ | – | – | – | – |
+| Group OSCORE (10021) | Part | Yes ¹⁷ | Part ⁵ | – | – | – | – |
 | EDHOC (9528) | Part: method 3, suite 2 | – | Part | – | – | Part | Part |
 | Access tokens (ACE, 9200) | Part | – | – | – | – | – | – |
 | **Services** | | | | | | | |
@@ -70,6 +73,7 @@ For our own column, **Yes** also needs a test. We did not test the features of t
 14. With seven algorithms, and `Proxy-Uri`. No independent review.
 15. Until a device proves its new address with an Echo option, our server sends it only small answers.
 16. In a separate branch that the project calls experimental.
+17. In the development branch (`38f5613`), not in release 4.3.5b. Checked on 2026-12-30.
 
 ## Which one to use
 

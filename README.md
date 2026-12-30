@@ -421,18 +421,47 @@ against us. The packets are in [`cve_class_regressions`](tests/cve_class_regress
 | Language | Rust, TypeScript, Python | C | Python | Java | Go |
 | Public since | **October 2026** | 2015 | 2014 | 2015 | 2018 |
 | OSCORE | Yes | Yes | Part | Yes | Yes |
-| Group OSCORE | Part | Yes | Part | – | – |
-| EDHOC | Part | – | Part | – | – |
+| Group OSCORE | Part: no key distribution | Yes, not yet released | Part | – | – |
+| EDHOC | Part: method 3, suite 2 | – | Part | – | – |
 | DTLS | 1.2 and 1.3 | Yes | Part | 1.2 | 1.2 and 1.3 |
 | TCP | Yes, in Rust | Yes | Yes | Part | Yes |
 | Resource Directory | Yes | Part | Yes | – | – |
-| Access tokens (ACE) | Part | – | – | – | – |
-| DNS over CoAP | Part | – | – | – | – |
+| Access tokens (ACE) | Part: OSCORE profile | – | – | – | – |
+| DNS over CoAP | Part: no discovery | – | – | – | – |
 | Handlers for cloud functions | Yes | – | – | – | – |
 | Model-checking proofs | Part: 7, for short inputs | – | – | – | – |
 
 "–" means that we found nothing in the project's documentation or source. [The full table](docs/COMPARISON.md) has 31 rows, coap-rs
 and Zephyr, the sources, and advice on which one to use. If you need something with years of production use, it isn't ours.
+
+### What "Part" means here
+
+| | What works | What's missing |
+|---|---|---|
+| Group OSCORE | Group and pairwise mode with ES256 signatures, tested with aiocoap. Rust only | Key distribution: your program gives each member the keys. Other algorithms, such as Ed25519 |
+| EDHOC | Method 3 with cipher suite 2, works with lakers. Rust only | Signature keys, X.509 certificates, other suites, roles in the reverse order, external authorization data. Each side must know the other's credential first |
+| Access tokens (ACE) | Authorization server, client and device with the OSCORE profile, in all three languages | Introspection, devices without a clock, signed tokens, JSON, the DTLS profile. In TypeScript and Python, logins stay in one process, so not in cloud functions |
+| DNS over CoAP | Client and forwarder, in all three languages | Discovery with SVCB records, and Observe |
+| Model-checking proofs | 7 properties: parsing of short messages, number encoding, the OSCORE replay window | No proofs of the server, client, cryptography or gateway. These have tests and fuzzing |
+
+### Where libcoap does more
+
+If you need one of these, use [libcoap](https://github.com/obgm/libcoap):
+
+- **Small devices.** Here only a server works without a heap. The client, OSCORE and EDHOC need one, and nothing has run on a
+  real chip.
+- **WebSockets.** This library has the server side only.
+- **TCP and Q-Block in every package.** Here they're in Rust only, not in TypeScript, Python or the gateway.
+- **Long tokens.** They work on all transports, but our client doesn't use them by itself.
+- **DTLS with raw public keys.** Not supported. Certificates must be ECDSA, and shared keys work with DTLS 1.2 only.
+- **Server names (SNI), withdrawn certificates, keys in hardware, command-line programs, observations that survive a
+  restart.** None of these here.
+- **Group OSCORE with Ed25519 and X.509**, in libcoap's development branch.
+
+**[The work list](docs/LIBCOAP-GAPS.md)** says for each gap what libcoap has, what to build and when it's done. Take one in
+[issue 55](https://github.com/adarrshpaul/coap-verified/issues/55).
+
+Each RFC has its own line, with what is missing, in [RFC coverage](docs/RFC-COVERAGE.md).
 
 ## How it fits together
 
