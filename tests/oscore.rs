@@ -698,6 +698,44 @@ fn servers_share_an_observation() {
     assert!(server().claim_notification(stored, &[], &inner).is_none());
 }
 
+/// An inner option error seals a 4.00 response with the request nonce, so the replay window must
+/// reject that request both before and after crash recovery with a real client.
+#[test]
+fn a_refused_inner_request_never_repeats_its_nonce() {
+    let (mut device, mut srv) = (client(), server());
+    let saved = srv.reserve(4);
+    let bad = Message::new(Type::Confirmable, Code::POST, 1).option(N::URI_PATH, &[0xff]);
+    let (m, mut mine) = device.protect_request(&bad).unwrap();
+    let sealed_err = srv.open(&sent(&m), &policy()).unwrap_err();
+    let reply = device
+        .unprotect_response(&mut mine, &received(&sealed_err))
+        .unwrap();
+    assert_eq!(reply.code, Code::BAD_REQUEST);
+
+    // Immediate replay is rejected unencrypted without reusing the request nonce.
+    let replay = srv.open(&sent(&m), &policy()).unwrap_err();
+    assert_eq!(replay.code, Code::UNAUTHORIZED);
+    assert!(replay.options.iter().all(|(n, _)| *n != N::OSCORE));
+
+    // After power loss without saved `received`, Echo recovery advances the window past `m`.
+    let echo = [0x42; 8];
+    srv = server();
+    srv.restore(saved, echo);
+    srv.reserve(4);
+    let next = Message::new(Type::Confirmable, Code::GET, 2)
+        .option(N::URI_PATH, b"ok")
+        .option(N::ECHO, &echo);
+    let (next_m, _) = device.protect_request(&next).unwrap();
+    assert!(srv.open(&sent(&next_m), &policy()).is_ok());
+
+    let post_recovery_replay = srv.open(&sent(&m), &policy()).unwrap_err();
+    assert_eq!(post_recovery_replay.code, Code::UNAUTHORIZED);
+    assert!(post_recovery_replay
+        .options
+        .iter()
+        .all(|(n, _)| *n != N::OSCORE));
+}
+
 /// What waits in the store of a cloud is not readable there, and does not move.
 #[test]
 fn stored_data_is_encrypted_and_bound_to_its_place() {

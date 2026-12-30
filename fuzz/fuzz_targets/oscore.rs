@@ -4,8 +4,9 @@
 //! and writes down each nonce. The attacker is thus stronger than a real one: it can write valid messages.
 //!
 //! One thing stays true of a real client: its numbers only go up. So when the server accepts a number that the
-//! fuzzer wrote, the client continues above it. Without this, a server cannot keep "one request runs one time"
-//! after it loses its replay window: RFC 8613 B.1.2 lets the next request of the client set the lower limit.
+//! fuzzer wrote (even if the inner options later fail and return a sealed 4.xx response), the client continues above
+//! it. Without this, a server cannot keep "one request runs one time" after it loses its replay window: RFC 8613
+//! B.1.2 lets the next request of the client set the lower limit.
 #![no_main]
 use std::cell::RefCell;
 use std::collections::BTreeSet;
@@ -101,7 +102,22 @@ fuzz_target!(|data: &[u8]| {
         if server.state().sender_sequence + 2 > saved.sender_sequence {
             saved = server.reserve(4);
         }
-        let Ok((inner, mut binding)) = server.open(&outer, &policy) else {
+        let before_received = server.state().received;
+        let opened = server.open(&outer, &policy);
+        // The client wrote this message, as far as the server knows: `open` already recorded its number
+        // before any inner error produced a sealed response with the request nonce.
+        if server.state().received > before_received
+            && server.state().received > client.state().sender_sequence
+        {
+            let used = State {
+                sender_sequence: server.state().received,
+                ..client.state()
+            };
+            client = keys(b"c", b"s");
+            client.restore(used, [0; 8]);
+            client.reserve(u32::MAX);
+        }
+        let Ok((inner, mut binding)) = opened else {
             continue;
         };
         let sequence = server.state();
@@ -111,16 +127,6 @@ fuzz_target!(|data: &[u8]| {
             .fold(0u64, |n, b| n << 8 | u64::from(*b));
         assert!(number < sequence.received);
         assert!(accepted.insert(number), "a message ran two times");
-        // The client wrote this message, as far as the server knows.
-        if number >= client.state().sender_sequence {
-            let used = State {
-                sender_sequence: number + 1,
-                ..client.state()
-            };
-            client = keys(b"c", b"s");
-            client.restore(used, [0; 8]);
-            client.reserve(u32::MAX);
-        }
         assert!(
             inner.path().iter().all(|p| p != "outside")
                 || m.payload.windows(7).any(|w| w == b"outside"),
