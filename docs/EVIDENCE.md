@@ -49,6 +49,7 @@ These faults were in the code while all of its own tests passed.
 | The first fix for false addresses stopped aiocoap clients, which have no Echo option for plain messages. Now they get small blocks. | aiocoap |
 | **Tokens of 9 to 12 bytes were refused.** RFC 8974 permits them. Three of our tests had the same mistake. | libcoap |
 | Unfinished uploads stayed in memory after their time was over. | heap measurement |
+| **A program that joined encrypted blocks as our instructions said could get a body that nobody sent**, if several servers shared one device. | attack test |
 | A sensor record in JSON with `-0` in a field that the library does not know changed when it was written a second time. | our fuzzer |
 | The gateway removed the path of each request. A change during development, never released. | aiocoap |
 | Our client, our Q-Block client and OSCORE gave the program a response with an unknown critical option. The server accepted the path segments `.` and `..`. | [reading each rule of the RFC](RFC7252-RULES.md) |

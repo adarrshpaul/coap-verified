@@ -2,6 +2,11 @@
 
 ## Not yet released
 
+### Security
+- **Encrypted uploads that several servers share could be mixed.** A program that joined blocks as `accept_blocks` described it
+  could get a body that the device never sent, if somebody held back datagrams. The instructions now say which checks are
+  necessary. New: `Request::upload_key`. A single server with `Endpoint`, the gateway and the packages were not affected.
+
 ### Fixed
 - SenML in JSON: `-0` in a field that the library does not know keeps its sign. Before, it was read as 0, so a record changed
   when it was written a second time.
