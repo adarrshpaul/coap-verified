@@ -189,3 +189,66 @@ fn paths_are_checked_before_they_are_sent() {
     assert_eq!(inside("::ffff:127.0.0.1"), Value::Bool(true));
     assert_eq!(inside("8.8.8.8"), Value::Bool(false));
 }
+
+#[test]
+fn connection_handles_ws_and_tcp() {
+    let mut client = Handle::new("connection.ws", list(vec![Value::Null])).unwrap();
+    let mut server = Handle::new(
+        "connection.ws",
+        list(vec![map(&[("max_observers", int(4))])]),
+    )
+    .unwrap();
+    let c_init = client.call("poll", list(vec![])).unwrap();
+    let s_init = server.call("poll", list(vec![])).unwrap();
+    assert_eq!(get(&c_init, "send").as_array().unwrap().len(), 1);
+    assert_eq!(get(&s_init, "send").as_array().unwrap().len(), 1);
+
+    let csm_to_server = get(&c_init, "send").as_array().unwrap()[0].clone();
+    let csm_to_client = get(&s_init, "send").as_array().unwrap()[0].clone();
+    let _ = server.call("receive", list(vec![csm_to_server])).unwrap();
+    let _ = client.call("receive", list(vec![csm_to_client])).unwrap();
+
+    let message = map(&[
+        ("code", int(1)),
+        (
+            "options",
+            list(vec![list(vec![int(11), b"ping"[..].into()])]),
+        ),
+        ("payload", b""[..].into()),
+    ]);
+    let req_step = client.call("request", list(vec![message])).unwrap();
+    let req_id = get(&req_step, "id").as_int().unwrap();
+    let req_frame = get(&req_step, "send").as_array().unwrap()[0].clone();
+    assert_eq!(req_frame.as_bytes().unwrap()[0] >> 4, 0);
+
+    let srv_step = server.call("receive", list(vec![req_frame])).unwrap();
+    let events = get(&srv_step, "events").as_array().unwrap();
+    assert_eq!(events.len(), 1);
+    let ticket = get(&events[0], "id").clone();
+
+    let response = map(&[
+        ("code", int(69)),
+        ("options", list(vec![])),
+        ("payload", b"pong"[..].into()),
+    ]);
+    let res_step = server
+        .call("respond", list(vec![ticket, response]))
+        .unwrap();
+    assert_eq!(get(&res_step, "accepted"), &Value::Bool(true));
+    let res_frame = get(&res_step, "send").as_array().unwrap()[0].clone();
+
+    let cli_step = client.call("receive", list(vec![res_frame])).unwrap();
+    let cli_events = get(&cli_step, "events").as_array().unwrap();
+    assert_eq!(cli_events.len(), 1);
+    assert_eq!(get(&cli_events[0], "kind").as_text(), Some("response"));
+    assert_eq!(get(&cli_events[0], "id").as_int(), Some(req_id));
+    assert_eq!(
+        get(get(&cli_events[0], "response"), "payload").as_bytes(),
+        Some(&b"pong"[..])
+    );
+
+    // TCP mode also works through shared handle.
+    let mut tcp = Handle::new("connection.tcp", list(vec![Value::Null])).unwrap();
+    let tcp_init = tcp.call("poll", list(vec![])).unwrap();
+    assert_eq!(get(&tcp_init, "send").as_array().unwrap().len(), 1);
+}

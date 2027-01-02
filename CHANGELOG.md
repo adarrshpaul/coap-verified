@@ -2,12 +2,22 @@
 
 ## Not yet released
 
+### Added
+- CoAP over WebSockets (`coap+ws://` and `coaps+ws://`, RFC 8323) via [`Connection::new_ws`](src/connection.rs),
+  [`bindings/shared`](bindings/shared), TypeScript `connect()` (Node built-in `WebSocket` and `tls` option for custom CA, SNI,
+  and client certificates), and Python `connect()` (optional `[ws]` extra using BSD-3-Clause `websockets`, keeping zero base
+  dependencies); tested against `libcoap` `coap-server -w` (`tests/interop/ws.py`), plus attack tests and a `connection_ws`
+  fuzz target. New connect option `timeout` for WebSockets (default 60 s), and `Connection::take_progress`.
+
 ### Security
 - **Encrypted uploads that several servers share could be mixed.** A program that joined blocks as `accept_blocks` described it
   could get a body that the device never sent, if somebody held back datagrams. The instructions now say which checks are
   necessary. New: `Request::upload_key`. A single server with `Endpoint`, the gateway and the packages were not affected.
 
 ### Fixed
+- **A large upload over TCP could fail with libcoap.** If the settings of the server arrived after the first block, the client
+  changed the kind of blocks during the upload. Now an upload keeps the kind that it started with. New:
+  `Connection::set_max_send`.
 - The server without a heap (`FixedServer`) now says how large a body it accepts (Size1) when it refuses an upload with 4.13
   (RFC 7252 section 5.9.2.9), as the server with a heap does.
 - SenML in JSON: `-0` in a field that the library does not know keeps its sign. Before, it was read as 0, so a record changed

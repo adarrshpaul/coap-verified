@@ -13,7 +13,7 @@ Size is a rough guess: S is one module, M touches several, L is new design.
 
 | # | Gap | libcoap | Here | Size |
 |---|---|---|---|---|
-| [G1](#g1) | WebSocket client | Yes | Server only | M |
+| [G1](#g1) | WebSocket client | Yes | Done in TypeScript and Python | M |
 | [G2](#g2) | TCP beyond Rust | Yes (C) | Rust only | M |
 | [G3](#g3) | Q-Block beyond Rust | Yes (C) | Rust only | M |
 | [G4](#g4) | Extended tokens in the client | Yes | Client doesn't use them | S |
@@ -34,8 +34,9 @@ Size is a rough guess: S is one module, M touches several, L is new design.
 <a id="g1"></a>
 ### G1. WebSocket client
 - **libcoap:** CoAP over WebSockets (RFC 8323), `ws` and `wss`; `coap_ws_set_host_request` is for the client side.
-- **Here:** the message format is in [`stream.rs`](../src/stream.rs) and there is a server. No client.
-- **Build:** a client for `coap+ws://` and `coaps+ws://` in the TypeScript `connect`, then Python.
+- **Here:** done in TypeScript and Python: `connect` takes `coap+ws://` and `coaps+ws://`. Rust has the connection
+  ([`Connection::new_ws`](../src/connection.rs)) without the socket. Tests: [`ws.py`](../tests/interop/ws.py),
+  [`connection_ws`](../tests/connection_ws.rs) and a [fuzz target](../fuzz/fuzz_targets/connection_ws.rs).
 - **Done when:** our client reads and observes a resource of `coap-server` over WebSockets, in a test.
 
 <a id="g2"></a>

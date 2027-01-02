@@ -28,7 +28,7 @@ For our own column, **Yes** also needs a test. We did not test the features of t
 | Observe (7641) | Yes ⁸ | Yes | Part | Yes | Yes | Yes | Yes |
 | Q-Block (9177) | Yes, in Rust ⁹ | Yes | – | – ³ | Part | – | – |
 | TCP (8323) | Yes, in Rust ¹¹ | Yes | Yes | Part | Yes | – | Part (client) |
-| WebSockets (8323) | Part (server) | Yes | Yes | – | – | – | – |
+| WebSockets (8323) | Part ¹⁸ | Yes | Yes | – | – | – | – |
 | Extended tokens (8974) | Part | Yes | – | – | – | – | – |
 | Echo, Request-Tag (9175) | Yes ¹⁰ | Yes | Part | Part | Yes | – | Part |
 | Forwarding proxy | Yes | Yes | Yes | Yes | Part | – | – |
@@ -74,6 +74,8 @@ For our own column, **Yes** also needs a test. We did not test the features of t
 15. Until a device proves its new address with an Echo option, our server sends it only small answers.
 16. In a separate branch that the project calls experimental.
 17. In the development branch (`38f5613`), not in release 4.3.5b. Checked on 2026-12-30.
+18. Client in TypeScript (Node 22 or newer) and Python (`coap-verified[ws]`). A server only in Cloudflare Workers and Azure
+    Web PubSub, from the TypeScript package.
 
 ## Which one to use
 

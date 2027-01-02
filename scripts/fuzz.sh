@@ -11,7 +11,7 @@ export LIBCOAP_PREFIX
 
 # The sanitizer flags are unstable. This lets the stable compiler accept them.
 export RUSTC_BOOTSTRAP=1
-targets=${FUZZ_TARGETS:-parse_vs_libcoap codec endpoint client connection formats proxy rd edhoc fixed qblock group oscore bodies renew ace dtls}
+targets=${FUZZ_TARGETS:-parse_vs_libcoap codec endpoint client connection connection_ws formats proxy rd edhoc fixed qblock group oscore bodies renew ace dtls}
 failed=0
 failures=fuzz/target/failures.txt
 mkdir -p fuzz/target

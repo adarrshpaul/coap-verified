@@ -5,6 +5,9 @@ use std::collections::BTreeMap;
 use coap_verified::ace::{Access, Grant, Guard, Login, Settings as GuardSettings, TokenKey};
 use coap_verified::cbor::Value;
 use coap_verified::client::{Client, ClientEvent, RequestId};
+use coap_verified::connection::{
+    Connection, ConnectionEvent, Limits, RequestId as ConnRequestId, Ticket,
+};
 use coap_verified::endpoint::ExchangeId;
 use coap_verified::oscore::{Algorithm, Binding, Context, State};
 use coap_verified::proxy::{Action, Proxy, Settings as ProxySettings};
@@ -57,6 +60,7 @@ enum Kind {
     RenewClient(renew::Client, Kept<renew::Binding>),
     RenewServer(renew::Server, Kept<renew::Binding>),
     Proxy(Box<Proxy<String, String>>, BTreeMap<u64, Request>),
+    Connection(Box<Connection>),
     Tokens(Tokens),
     #[cfg(feature = "dtls")]
     Dtls(crate::Dtls),
@@ -165,6 +169,8 @@ impl Handle {
                 )),
                 BTreeMap::new(),
             ),
+            "connection.tcp" => Kind::Connection(new_connection(Connection::new, &a.value())?),
+            "connection.ws" => Kind::Connection(new_connection(Connection::new_ws, &a.value())?),
             "tokens" => Kind::Tokens(Tokens::new(&a.exact()?, a.number()?)),
             _ => return Err(wrong(format!("no object {kind}"))),
         }))
@@ -181,6 +187,7 @@ impl Handle {
             Kind::RenewClient(c, kept) => renew_client(c, kept, name, a),
             Kind::RenewServer(s, kept) => renew_server(s, kept, name, a),
             Kind::Proxy(p, open) => proxy(p, open, name, a),
+            Kind::Connection(c) => connection(c, name, a),
             Kind::Tokens(t) => tokens(t, name, a),
             #[cfg(feature = "dtls")]
             Kind::Dtls(d) => d.run(name, a),
@@ -566,5 +573,105 @@ fn proxy(
     Ok(map([
         ("actions", Value::Array(actions)),
         ("at", time(p.next_deadline())),
+    ]))
+}
+
+fn new_connection(make: fn(Policy, Limits) -> Connection, v: &Value) -> Result<Box<Connection>> {
+    let d = Limits::default();
+    if matches!(v, Value::Null | Value::Simple(23)) {
+        return Ok(Box::new(make(Policy::default(), d)));
+    }
+    let names = [
+        "recognize",
+        "max_message",
+        "max_body",
+        "max_requests",
+        "max_observers",
+        "max_output",
+        "max_send",
+    ];
+    known_names(v, &names)?;
+    let recognize: Vec<u16> =
+        optional(v, "recognize", |v| list(v)?.iter().map(number).collect())?.unwrap_or_default();
+    let or = |name, other| Ok::<_, Error>(optional(v, name, number)?.unwrap_or(other));
+    let limits = Limits {
+        max_message: or("max_message", d.max_message)?,
+        max_body: or("max_body", d.max_body)?,
+        max_requests: or("max_requests", d.max_requests)?,
+        max_observers: or("max_observers", d.max_observers)?,
+        max_output: or("max_output", d.max_output)?,
+    };
+    let mut c = make(policy(recognize), limits);
+    c.set_max_send(or("max_send", usize::MAX)?);
+    Ok(Box::new(c))
+}
+
+fn connection_event(event: ConnectionEvent) -> Value {
+    match event {
+        ConnectionEvent::Request(ticket, r) => map([
+            ("kind", "request".into()),
+            ("id", int(ticket.0)),
+            ("request", request_to(&r)),
+        ]),
+        ConnectionEvent::Response(id, r) => map([
+            ("kind", "response".into()),
+            ("id", int(id.0)),
+            ("response", response_to(&r)),
+        ]),
+        ConnectionEvent::Failed(id) => map([("kind", "failed".into()), ("id", int(id.0))]),
+        ConnectionEvent::Pong(token) => {
+            map([("kind", "pong".into()), ("token", Value::Bytes(token))])
+        }
+        ConnectionEvent::Released { hold_off } => map([
+            ("kind", "released".into()),
+            (
+                "hold_off",
+                hold_off.map_or(Value::Null, |n| int(u64::from(n))),
+            ),
+        ]),
+        ConnectionEvent::Closed(reason) => {
+            map([("kind", "closed".into()), ("reason", Value::Text(reason))])
+        }
+    }
+}
+
+/// Each call returns `{ id, accepted, send, events, progress, finished, wants_read }`, except `observers`.
+fn connection(c: &mut Connection, name: &str, mut a: Args) -> Result<Value> {
+    if name == "observers" {
+        let all = c
+            .observers()
+            .map(|(t, r)| Value::Array(vec![int(t.0), request_to(r)]))
+            .collect();
+        return Ok(Value::Array(all));
+    }
+    let (mut id, mut accepted, mut early) = (Value::Null, Value::Null, None);
+    match name {
+        "poll" => {}
+        "receive" => c.receive(&a.bytes()?),
+        "request" => id = int(c.request(message_from(&a.value())?)?.0),
+        "cancel" => c.cancel(ConnRequestId(a.number()?)),
+        "respond" => accepted = Value::Bool(c.respond(Ticket(a.number()?), &a.response()?)),
+        "notify" => accepted = Value::Bool(c.notify(Ticket(a.number()?), &a.response()?)),
+        "ping" => c.ping(&a.bytes()?),
+        "release" => c.release(),
+        "abort" => early = Some(c.abort(&a.text()?)),
+        _ => return unknown(name),
+    }
+    let mut events: Vec<Value> = early.into_iter().map(connection_event).collect();
+    while let Some(event) = c.event() {
+        events.push(connection_event(event));
+    }
+    let send = c.take_frames().into_iter().map(Value::Bytes).collect();
+    Ok(map([
+        ("id", id),
+        ("accepted", accepted),
+        ("send", Value::Array(send)),
+        ("events", Value::Array(events)),
+        (
+            "progress",
+            Value::Array(c.take_progress().into_iter().map(|id| int(id.0)).collect()),
+        ),
+        ("finished", Value::Bool(c.is_finished())),
+        ("wants_read", Value::Bool(c.wants_read())),
     ]))
 }

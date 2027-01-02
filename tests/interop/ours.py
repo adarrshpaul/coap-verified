@@ -152,5 +152,33 @@ async def dtls(role, address, *more):
         print(r.code, r.text(), flush=True)
 
 
-programs = {"dtls": dtls, "directory": directory, "proxy": proxy, "ace": ace, "dns": dns, "renew": renew, "secure": secure}
+async def ws(action, uri, path, *more):
+    from coap_verified import Certificates
+
+    is_obs = action == "observe"
+    count = int(more[0]) if is_obs else 0
+    rest = more[1:] if is_obs else more
+    ca, server = (rest[0], rest[1] if len(rest) > 1 else None) if rest else (None, None)
+    tls = Certificates(pathlib.Path(ca).read_text(), server=server) if ca else None
+    async with await connect(uri, tls=tls) as client:
+        if action == "get":
+            r = await client.get(path)
+            print(r.code, file=sys.stderr, flush=True)
+            sys.stdout.buffer.write(r.payload)
+            sys.stdout.buffer.flush()
+        elif action == "put":
+            r = await client.put(path, sys.stdin.buffer.read())
+            print(r.code, file=sys.stderr, flush=True)
+        elif is_obs:
+            seen = 0
+            async for item in client.observe(path):
+                print(item.response.text(), flush=True)
+                seen += 1
+                if seen >= count:
+                    break
+        else:
+            raise SystemExit(f"unknown action {action}")
+
+
+programs = {"dtls": dtls, "directory": directory, "proxy": proxy, "ace": ace, "dns": dns, "renew": renew, "secure": secure, "ws": ws}
 asyncio.run(programs[sys.argv[1]](*sys.argv[2:]))

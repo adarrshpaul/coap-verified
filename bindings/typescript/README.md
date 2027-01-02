@@ -29,8 +29,13 @@ console.log((await lamp.get('/light')).text());
 for await (const { response, stale } of lamp.observe('/light')) console.log(stale ? 'no news' : response.text());
 ```
 
-It repeats lost messages and joins large bodies. `keys` or `login` encrypt each request with OSCORE. The client needs Node
-and UDP. During one large encrypted upload, send fewer than 32 other requests: else the server refuses the upload as too old (RFC 8613 section 7.4).
+It repeats lost messages and joins large bodies. `keys` or `login` encrypt each request with OSCORE. Plain UDP (`coap://`)
+and DTLS (`coaps://`) need Node. WebSockets (`coap+ws://` and `coaps+ws://`, with optional `{ tls: { ca, server? } }`) need
+Node >= 22 (`globalThis.WebSocket`). Over WebSockets, a request fails with `RequestError('timeout')`
+after 60 s without an answer (`timeout`, in milliseconds). While a request waits or an observation runs, the client sends a
+CoAP Ping after a quarter of that time in silence, and gives up the connection if nothing arrives in another quarter. A
+server that does not answer the upgrade fails with `RequestError('handshake')` after 10 s. During one large encrypted upload, send fewer than 32 other requests: else the
+server refuses the upload as too old (RFC 8613 section 7.4).
 
 ## DTLS
 
