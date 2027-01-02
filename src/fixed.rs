@@ -197,6 +197,8 @@ struct Extra {
     block2: Option<BlockValue>,
     observe: Option<u32>,
     echo: Option<[u8; 8]>,
+    /// The largest body that the server accepts.
+    size1: Option<u32>,
 }
 
 /// Head of the message to write.
@@ -431,6 +433,9 @@ impl<
                 Err(code) => {
                     if code == Code::UNAUTHORIZED {
                         extra.echo = echo;
+                    }
+                    if code == Code::REQUEST_ENTITY_TOO_LARGE {
+                        extra.size1 = Some(BODY as u32); // RFC 7252 section 5.9.2.9
                     }
                     return error(code, extra, out);
                 }
@@ -845,8 +850,8 @@ fn write(
     let end = extra.block2.map_or(body.len(), |b| start + b.size());
     let part = &body[start.min(body.len())..end.min(body.len())];
     let cut = part.len() < body.len();
-    let mut buf = [[0; 4]; 5];
-    let [b0, b1, b2, b3, b4] = &mut buf;
+    let mut buf = [[0; 4]; 6];
+    let [b0, b1, b2, b3, b4, b5] = &mut buf;
     let etag = etag_of(body);
     let option = |number, value| Some(CoapOption { number, value });
     // In ascending order.
@@ -861,12 +866,15 @@ fn write(
         (cut && start == 0)
             .then_some(())
             .and_then(|()| option(N::SIZE2, encode_uint(body.len() as u32, b4))),
+        extra
+            .size1
+            .and_then(|n| option(N::SIZE1, encode_uint(n, b5))),
         extra.echo.as_ref().and_then(|e| option(N::ECHO, e)),
     ];
     let mut options = [CoapOption {
         number: 0,
         value: &[],
-    }; 7];
+    }; 8];
     let mut count = 0;
     for o in all.into_iter().flatten() {
         options[count] = o;

@@ -8,6 +8,8 @@
   necessary. New: `Request::upload_key`. A single server with `Endpoint`, the gateway and the packages were not affected.
 
 ### Fixed
+- The server without a heap (`FixedServer`) now says how large a body it accepts (Size1) when it refuses an upload with 4.13
+  (RFC 7252 section 5.9.2.9), as the server with a heap does.
 - SenML in JSON: `-0` in a field that the library does not know keeps its sign. Before, it was read as 0, so a record changed
   when it was written a second time.
 
