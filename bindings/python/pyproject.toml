@@ -11,6 +11,9 @@ requires-python = ">=3.9"
 license = "MIT OR Apache-2.0"
 keywords = ["coap", "iot", "serverless", "lambda", "rfc7252"]
 
+[project.optional-dependencies]
+ws = ["websockets>=12"]
+
 [project.urls]
 Repository = "https://github.com/adarrshpaul/coap-verified"
 

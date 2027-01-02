@@ -121,7 +121,7 @@ jobs:
         run: npm ci && npm run build
       # The next steps need both packages. Without them, each one would fail and hide the real fault.
       - id: packages
-        run: pip install pytest uvicorn google-api-core "aiocoap[ws,oscore]" ./bindings/python
+        run: pip install pytest uvicorn google-api-core "aiocoap[ws,oscore]" "./bindings/python[ws]"
       - run: cd bindings/typescript && npm test
       - name: Python
         if: ${{ !cancelled() && steps.packages.outcome == 'success' }}
@@ -141,7 +141,7 @@ jobs:
         if: ${{ !cancelled() && steps.packages.outcome == 'success' }}
         run: |
           sudo apt-get update
-          sudo apt-get install -y libcoap3-bin
+          sudo apt-get install -y libcoap3-bin libssl-dev
           python tests/interop/secure.py
           cargo build --example dtls --features dtls
           for language in rust typescript python; do OURS=$language python tests/interop/dtls.py; done
@@ -164,10 +164,11 @@ jobs:
           git init -q /tmp/libcoap
           git -C /tmp/libcoap fetch -q --depth 1 https://github.com/obgm/libcoap 851533c3cf63d16984d370ce39d586ecb3694971
           git -C /tmp/libcoap checkout -q FETCH_HEAD
-          cmake -S /tmp/libcoap -B /tmp/libcoap/build -DENABLE_DTLS=OFF -DENABLE_DOCS=OFF > /dev/null
+          cmake -S /tmp/libcoap -B /tmp/libcoap/build -DENABLE_DTLS=ON -DDTLS_BACKEND=openssl -DENABLE_DOCS=OFF > /dev/null
           cmake --build /tmp/libcoap/build -j 4 > /dev/null
           PATH=/tmp/libcoap/build:$PATH python tests/interop/qblock.py
           PATH=/tmp/libcoap/build:$PATH python tests/interop/tcp.py
+          PATH=/tmp/libcoap/build:$PATH python tests/interop/ws.py
           cargo build -p coap-tls-example
           python tests/interop/tls.py
           PATH=/tmp/libcoap/build:$PATH python tests/interop/proxy.py

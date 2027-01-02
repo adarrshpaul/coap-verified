@@ -32,7 +32,13 @@ async with await connect("coap://192.0.2.7") as lamp:
         print(news.response.text())
 ```
 
-It repeats lost messages and joins large bodies. `keys` or `login` encrypt each request with OSCORE.
+It repeats lost messages and joins large bodies. `keys` or `login` encrypt each request with OSCORE. For WebSockets
+(`coap+ws://` and `coaps+ws://`, with optional `tls=Certificates(ca, server=...)`), install the optional extra with
+`pip install 'coap-verified[ws]'`. Over WebSockets, a request fails
+with `RequestError('timeout')` after 60 s without an answer (`timeout=`, in seconds). While a request waits or an
+observation runs, the client sends a CoAP Ping after a quarter of that time in silence, and gives up the connection if
+nothing arrives in another quarter. A server that does not answer the upgrade fails with `RequestError('handshake')`
+after 10 s.
 
 ## DTLS
 

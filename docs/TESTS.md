@@ -6,12 +6,12 @@
 |---|---|---|
 | Before a commit, about a minute | format, lint, all Rust tests with fewer random cases | your computer: `scripts/check.sh` |
 | Each pull request | everything above, with a short fuzz run | [GitHub](../.github/workflows/ci.yml) |
-| Each night | 17 fuzz targets for 25 minutes in each of 2 modes, 1.2 million random conversations, as many networks and 120,000 simulated clusters | [GitHub](../.github/workflows/nightly.yml) |
+| Each night | 18 fuzz targets for 25 minutes in each of 2 modes, 1.2 million random conversations, as many networks and 120,000 simulated clusters | [GitHub](../.github/workflows/nightly.yml) |
 | Each Sunday | mutation testing of all lines | [GitHub](../.github/workflows/mutation.yml) |
 
 `scripts/check.sh clean` deletes the build output.
 
-- **Fuzzing:** libcoap and our parser read the same random bytes. 17 fuzz targets, each with and without debug checks. One of
+- **Fuzzing:** libcoap and our parser read the same random bytes. 18 fuzz targets, each with and without debug checks. One of
   them gets behind the encryption, where random bytes never come.
 - **After a crash:** `scripts/fuzz.sh` runs the input again alone, makes it smaller, and lists the failures by place.
   `scripts/fuzz_coverage.sh` shows what no input reaches, each night in the summary of the run.
@@ -42,7 +42,8 @@
 | Each client (UDP, TCP, Q-Block) does the same for each kind of answer with each pair of options | [`clients_agree`](../tests/clients_agree.rs) |
 | Clock jumps, largest block numbers, wrong UTF-8 | [`pockets`](../tests/pockets.rs) |
 | CoAP over TCP: streams cut at any byte, bodies up to 40 kB in both directions, peers that never read | [`connection`](../tests/connection.rs) |
-| CoAP over TCP and TLS with aiocoap and libcoap, each as client and as server | [`tcp.py`](../tests/interop/tcp.py), [`tls.py`](../tests/interop/tls.py) |
+| CoAP over WebSockets: framing, Block/BERT, Observe, and adversarial frames | [`connection_ws`](../tests/connection_ws.rs) |
+| CoAP over TCP, TLS and WebSockets with aiocoap and libcoap | [`tcp.py`](../tests/interop/tcp.py), [`tls.py`](../tests/interop/tls.py), [`ws.py`](../tests/interop/ws.py) |
 | Floods, limits, bad uploads, expiry | [`network_scenarios`](../tests/network_scenarios.rs), [`server_rules`](../tests/server_rules.rs) |
 | The independent aiocoap client against ten server setups | [`tests/interop`](../tests/interop) |
 | The independent libcoap client with DTLS: wrong keys, false certificates, removed devices, loss, floods, shutdown | [`secure.py`](../tests/interop/secure.py) |

@@ -1,10 +1,11 @@
-//! CoAP over TCP and TLS (RFC 8323), for both sides of a connection. No socket and no clock.
+//! CoAP over TCP, TLS, and WebSocket (RFC 8323), for both sides of a connection. No socket and no clock.
 //!
 //! Each side can send requests, so there is one type for the client and the server.
 //!
 //! Give received bytes to [`Connection::receive`]. Then call [`Connection::event`] until it returns
-//! `None`, and write [`Connection::output`] to the socket. Repeat both after each successful write,
-//! because a full output stops the reading. Close the socket when [`Connection::is_finished`].
+//! `None`, and write [`Connection::output`] (or [`Connection::take_frames`] for WebSocket) to the
+//! socket. Repeat both after each successful write, because a full output stops the reading. Close
+//! the socket when [`Connection::is_finished`].
 //!
 //! - **Memory:** all buffers have a limit in [`Limits`]. Read from the socket only while
 //!   [`Connection::wants_read`]. Then a peer that sends and never reads gets no memory from you.
@@ -31,7 +32,7 @@
 //! assert_eq!((answered, &response.payload[..]), (id, &b"22.3 C"[..]));
 //! ```
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -43,7 +44,7 @@ use crate::message::Code;
 use crate::option::{decode_uint, encode_uint, OptionNumber as N};
 use crate::owned::{collect, sorted, understands, Message, OwnedOption};
 use crate::server::{check_request, Policy, ReplyContext, Request, Response, Transport};
-use crate::stream::{encode_tcp, max_encoded_len, StreamPacket};
+use crate::stream::{encode_tcp, encode_ws, max_encoded_len, StreamPacket};
 
 /// The largest message of a peer that did not say a different size (RFC 8323 section 5.3.1).
 pub const BASE_MESSAGE_SIZE: usize = 1152;
@@ -89,11 +90,22 @@ impl Default for Limits {
 
 /// A request of the peer that waits for your response.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Ticket(u64);
+pub struct Ticket(pub u64);
 
 /// One of your requests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct RequestId(u64);
+pub struct RequestId(pub u64);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Framing {
+    Tcp,
+    WebSocket,
+}
+
+enum FrameIn {
+    Data(Vec<u8>),
+    TooLarge,
+}
 
 /// What the peer did.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -144,21 +156,30 @@ struct Exchange {
     /// Position in the payload, while it goes in blocks.
     sent: Option<usize>,
     szx: u8,
+    /// The payload goes in BERT blocks. Some peers cannot follow a change during an upload.
+    bert: bool,
     token: u64,
     /// Notifications have the token of the registration.
     observe_token: Option<u64>,
     observing: bool,
     body: Vec<u8>,
     etag: Option<Vec<u8>>,
+    /// A message for it went out since the last `take_progress`.
+    moved: bool,
 }
 
 /// One side of a connection.
 pub struct Connection {
+    framing: Framing,
     policy: Policy,
     limits: Limits,
     inbox: Vec<u8>,
     read: usize,
+    in_frames: VecDeque<FrameIn>,
     outbox: Vec<u8>,
+    out_frames: VecDeque<Vec<u8>>,
+    /// The largest message to send. The peer can want a smaller one.
+    max_send: usize,
     peer_max: usize,
     peer_blocks: bool,
     /// The settings of the peer arrived.
@@ -174,10 +195,20 @@ pub struct Connection {
 }
 
 impl Connection {
-    /// Starts a connection and writes the settings that must be first.
+    /// Starts a TCP/TLS connection and writes the settings that must be first.
     pub fn new(policy: Policy, limits: Limits) -> Self {
+        Self::with_framing(policy, limits, Framing::Tcp)
+    }
+
+    /// Starts a WebSocket connection (RFC 8323 section 4) and writes the settings that must be first.
+    pub fn new_ws(policy: Policy, limits: Limits) -> Self {
+        Self::with_framing(policy, limits, Framing::WebSocket)
+    }
+
+    fn with_framing(policy: Policy, limits: Limits, framing: Framing) -> Self {
         let max_message = limits.max_message.clamp(BASE_MESSAGE_SIZE, 1 << 30);
         let mut c = Self {
+            framing,
             policy,
             limits: Limits {
                 max_message,
@@ -185,7 +216,10 @@ impl Connection {
             },
             inbox: Vec::new(),
             read: 0,
+            in_frames: VecDeque::new(),
             outbox: Vec::new(),
+            out_frames: VecDeque::new(),
+            max_send: usize::MAX,
             peer_max: BASE_MESSAGE_SIZE,
             peer_blocks: false,
             greeted: false,
@@ -222,40 +256,109 @@ impl Connection {
         core::mem::take(&mut self.outbox)
     }
 
-    /// `false` while the connection has a full message to process, or is over.
-    pub fn wants_read(&self) -> bool {
-        !self.closed && self.inbox.len() - self.read < self.limits.max_message
+    /// Outbound messages separated into one item per WebSocket frame (or one chunk for TCP).
+    pub fn take_frames(&mut self) -> Vec<Vec<u8>> {
+        match self.framing {
+            Framing::Tcp => {
+                if self.outbox.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![core::mem::take(&mut self.outbox)]
+                }
+            }
+            Framing::WebSocket => self.out_frames.drain(..).collect(),
+        }
     }
 
-    /// Takes bytes from the socket. They can hold a part of a message, or many messages.
+    fn out_bytes(&self) -> usize {
+        match self.framing {
+            Framing::Tcp => self.outbox.len(),
+            Framing::WebSocket => self.out_frames.iter().map(Vec::len).sum(),
+        }
+    }
+
+    fn push_output(&mut self, bytes: Vec<u8>) {
+        match self.framing {
+            Framing::Tcp => self.outbox.extend(bytes),
+            Framing::WebSocket => self.out_frames.push_back(bytes),
+        }
+    }
+
+    /// `false` while the connection has a full message to process, or is over.
+    pub fn wants_read(&self) -> bool {
+        !self.closed
+            && match self.framing {
+                Framing::Tcp => self.inbox.len() - self.read < self.limits.max_message,
+                Framing::WebSocket => self.in_frames.is_empty(),
+            }
+    }
+
+    /// Sends no message larger than this, also if the peer takes larger ones. Larger bodies go in
+    /// more blocks. Some peers announce more than they can take. At least [`BASE_MESSAGE_SIZE`].
+    pub fn set_max_send(&mut self, bytes: usize) {
+        self.max_send = bytes.max(BASE_MESSAGE_SIZE);
+        self.peer_max = self.peer_max.min(self.max_send);
+    }
+
+    /// Takes bytes from the socket. In TCP mode they can hold a part of a message, or many
+    /// messages. In WebSocket mode each call must be one complete binary frame.
     pub fn receive(&mut self, bytes: &[u8]) {
-        if !self.closed {
-            self.inbox.drain(..self.read);
-            self.read = 0;
-            self.inbox.extend_from_slice(bytes);
+        if self.closed {
+            return;
+        }
+        match self.framing {
+            Framing::Tcp => {
+                self.inbox.drain(..self.read);
+                self.read = 0;
+                self.inbox.extend_from_slice(bytes);
+            }
+            Framing::WebSocket => {
+                if bytes.len() > self.limits.max_message {
+                    self.in_frames.push_back(FrameIn::TooLarge);
+                } else {
+                    self.in_frames.push_back(FrameIn::Data(bytes.to_vec()));
+                }
+            }
         }
     }
 
     /// The output is written, and one side ended the connection: close the socket.
     pub fn is_finished(&self) -> bool {
-        self.outbox.is_empty() && (self.closed || self.released && self.waiting.is_empty())
+        self.out_bytes() == 0 && (self.closed || self.released && self.waiting.is_empty())
     }
 
     /// Processes received messages until one of them is for you.
     pub fn event(&mut self) -> Option<ConnectionEvent> {
-        while !self.closed && self.outbox.len() < self.limits.max_output {
-            let inbox = core::mem::take(&mut self.inbox);
-            let parsed = StreamPacket::parse_tcp(&inbox[self.read..], self.limits.max_message);
-            let result = match parsed {
-                Ok(Some((packet, used))) => {
-                    self.read += used;
-                    Ok(self.message(&packet))
+        while !self.closed && self.out_bytes() < self.limits.max_output {
+            let result = match self.framing {
+                Framing::Tcp => {
+                    let inbox = core::mem::take(&mut self.inbox);
+                    let parsed =
+                        StreamPacket::parse_tcp(&inbox[self.read..], self.limits.max_message);
+                    let result = match parsed {
+                        Ok(Some((packet, used))) => {
+                            self.read += used;
+                            Ok(self.message(&packet))
+                        }
+                        Ok(None) => Err(None),
+                        Err(CoapError::TooLong(_)) => Err(Some("message too large")),
+                        Err(_) => Err(Some("invalid message")),
+                    };
+                    self.inbox = inbox;
+                    result
                 }
-                Ok(None) => Err(None),
-                Err(CoapError::TooLong(_)) => Err(Some("message too large")),
-                Err(_) => Err(Some("invalid message")),
+                Framing::WebSocket => {
+                    let frame = self.in_frames.pop_front()?;
+                    match frame {
+                        FrameIn::TooLarge => Err(Some("message too large")),
+                        FrameIn::Data(bytes) => match StreamPacket::parse_ws(&bytes) {
+                            Ok(packet) => Ok(self.message(&packet)),
+                            Err(CoapError::TooLong(_)) => Err(Some("wrong length field")),
+                            Err(_) => Err(Some("invalid message")),
+                        },
+                    }
+                }
             };
-            self.inbox = inbox;
             match result {
                 Ok(None) => {}
                 Ok(event) => return event,
@@ -295,7 +398,8 @@ impl Connection {
             Code::CSM => {
                 self.greeted = true;
                 if let Some(size) = option(MAX_MESSAGE_SIZE).and_then(decode_uint) {
-                    self.peer_max = usize::try_from(size).unwrap_or(usize::MAX);
+                    let size = usize::try_from(size).unwrap_or(usize::MAX);
+                    self.peer_max = size.min(self.max_send);
                 }
                 self.peer_blocks |= option(BLOCK_WISE).is_some();
             }
@@ -342,6 +446,7 @@ impl Connection {
         self.closed = true;
         self.inbox = Vec::new();
         self.read = 0;
+        self.in_frames = VecDeque::new();
         self.waiting.clear();
         self.observers.clear();
         self.uploads.clear();
@@ -351,8 +456,8 @@ impl Connection {
 
     fn signal(&mut self, code: Code, token: &[u8], options: &[OwnedOption], payload: &[u8]) {
         if !self.closed {
-            if let Ok(bytes) = encode(code, token, options, payload) {
-                self.outbox.extend(bytes);
+            if let Ok(bytes) = encode(self.framing, code, token, options, payload) {
+                self.push_output(bytes);
             }
         }
     }
@@ -518,7 +623,7 @@ impl Connection {
     /// `false`: nothing was sent, because the observation is over or the peer reads too slowly. In
     /// the second case, the observation stays: send the newest state after the next write.
     pub fn notify(&mut self, observer: Ticket, response: &Response) -> bool {
-        if self.outbox.len() >= self.limits.max_output {
+        if self.out_bytes() >= self.limits.max_output {
             return false;
         }
         let Some(request) = self.observers.get(&observer.0) else {
@@ -559,7 +664,7 @@ impl Connection {
                 }
             }
         };
-        self.outbox.extend(bytes);
+        self.push_output(bytes);
         if let (true, Some(key)) = (more, key) {
             if self.bodies.len() >= MAX_TRANSFERS {
                 self.bodies.remove(0);
@@ -574,7 +679,14 @@ impl Connection {
             if let (true, Some(value)) = (bert.block1, find(&mut r.options, N::BLOCK1)) {
                 to_bert(value);
             }
-            let bytes = encode(r.code, context.token(), &r.options, &r.payload).ok()?;
+            let bytes = encode(
+                self.framing,
+                r.code,
+                context.token(),
+                &r.options,
+                &r.payload,
+            )
+            .ok()?;
             (bytes.len() <= self.peer_max).then_some(bytes)
         };
         let cut = |szx| {
@@ -628,6 +740,15 @@ impl Connection {
 
     // The client side.
 
+    /// Your requests that moved on since the last call: a message went out for them, for example
+    /// the next block of a large body. A program with a clock can give only these more time.
+    pub fn take_progress(&mut self) -> Vec<RequestId> {
+        let moved = self.exchanges.iter_mut();
+        moved
+            .filter_map(|(&id, x)| core::mem::take(&mut x.moved).then_some(RequestId(id)))
+            .collect()
+    }
+
     /// Sends a request. The type, message ID and token of `request` are not used.
     pub fn request(&mut self, request: Message) -> ParseResult<RequestId> {
         if self.closed || self.released {
@@ -644,11 +765,13 @@ impl Connection {
             request,
             sent: None,
             szx: 6,
+            bert: false,
             token: 0,
             observe_token: None,
             observing: false,
             body: Vec::new(),
             etag: None,
+            moved: false,
         };
         self.issue(id, exchange, None)?;
         Ok(RequestId(id))
@@ -664,12 +787,13 @@ impl Connection {
         options.retain(|(n, _)| *n != N::OBSERVE);
         options.push((N::OBSERVE, vec![1]));
         let token = token.to_be_bytes();
-        let write = |payload: &[u8]| encode(x.request.code, &token, &options, payload).ok();
+        let write =
+            |payload: &[u8]| encode(self.framing, x.request.code, &token, &options, payload).ok();
         // A payload that went in blocks does not fit. The token is enough to find the observation.
         let fits = |bytes: &Vec<u8>| bytes.len() <= self.peer_max;
         let bytes = write(&x.request.payload).filter(fits);
         if let Some(bytes) = bytes.or_else(|| write(b"").filter(fits)) {
-            self.outbox.extend(bytes);
+            self.push_output(bytes);
         }
     }
 
@@ -688,13 +812,13 @@ impl Connection {
             x.observe_token = Some(x.token);
         }
         let all = &x.request.payload;
-        let whole = encode(code, &token, &options, all)?;
+        let whole = encode(self.framing, code, &token, &options, all)?;
         let bytes = if x.sent.is_none() && whole.len() <= self.peer_max {
             whole
         } else {
             let start = x.sent.unwrap_or(0);
             // Space for Block1, Size1, the payload marker and a longer length field.
-            let used = encode(code, &token, &options, b"")?.len() + 24;
+            let used = encode(self.framing, code, &token, &options, b"")?.len() + 24;
             let space = self.peer_max.saturating_sub(used);
             while x.szx > 0 && 16 << x.szx > space {
                 x.szx -= 1;
@@ -703,7 +827,9 @@ impl Connection {
             if size > space {
                 return Err(CoapError::TooLong(whole.len()));
             }
-            let several = x.szx == 6 && self.peer_bert() && space >= 2 * size;
+            let same = start == 0 || x.bert;
+            let several = same && x.szx == 6 && self.peer_bert() && space >= 2 * size;
+            x.bert = several;
             let step = if several { space / size * size } else { size };
             let end = all.len().min(start + step);
             let num = u32::try_from(start / size).map_err(|_| CoapError::InvalidBlock)?;
@@ -717,11 +843,12 @@ impl Connection {
                 let size1 = u32::try_from(all.len()).map_err(|_| CoapError::TooLong(all.len()))?;
                 options.push((N::SIZE1, encode_uint(size1, &mut [0; 4]).to_vec()));
             }
-            let bytes = encode(code, &token, &options, &all[start..end])?;
+            let bytes = encode(self.framing, code, &token, &options, &all[start..end])?;
             x.sent = Some(end);
             bytes
         };
-        self.outbox.extend(bytes);
+        self.push_output(bytes);
+        x.moved = true;
         self.exchanges.insert(id, x);
         Ok(())
     }
@@ -849,6 +976,7 @@ fn plain_block(options: &mut [OwnedOption], number: u16) -> bool {
 }
 
 fn encode(
+    framing: Framing,
     code: Code,
     token: &[u8],
     options: &[OwnedOption],
@@ -856,7 +984,10 @@ fn encode(
 ) -> ParseResult<Vec<u8>> {
     let options = sorted(options);
     let mut out = vec![0; max_encoded_len(token, &options, payload)];
-    let len = encode_tcp(code, token, &options, payload, &mut out)?;
+    let len = match framing {
+        Framing::Tcp => encode_tcp(code, token, &options, payload, &mut out)?,
+        Framing::WebSocket => encode_ws(code, token, &options, payload, &mut out)?,
+    };
     out.truncate(len);
     Ok(out)
 }

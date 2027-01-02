@@ -16,8 +16,8 @@ and Cloudflare Workers. For microcontrollers, there is a Rust server that needs 
 | You write | Install | Package |
 |---|---|---|
 | Rust | `cargo add coap-verified` | [crates.io](https://crates.io/crates/coap-verified), [documentation](https://docs.rs/coap-verified) |
-| TypeScript or JavaScript | `npm install coap-verified` | [npm](https://www.npmjs.com/package/coap-verified) |
-| Python | `pip install coap-verified` | [PyPI](https://pypi.org/project/coap-verified/) |
+| TypeScript or JavaScript | `npm install coap-verified` (Node 22+ for WebSockets) | [npm](https://www.npmjs.com/package/coap-verified) |
+| Python | `pip install coap-verified` (`pip install 'coap-verified[ws]'` for WebSockets) | [PyPI](https://pypi.org/project/coap-verified/) |
 
 Lambda, Cloud Run and Azure Functions don't accept UDP, so there is also a ready gateway image to put in front of them, for Intel
 and Arm: `public.ecr.aws/z1r5e1u1/coap-gateway:0.3.0`. [How to use it all in the cloud](#use-it-in-the-cloud).
@@ -450,7 +450,8 @@ If you need one of these, use [libcoap](https://github.com/obgm/libcoap):
 
 - **Small devices.** Here only a server works without a heap. The client, OSCORE and EDHOC need one, and nothing has run on a
   real chip.
-- **WebSockets.** This library has the server side only.
+- **A WebSocket server.** TypeScript and Python have a client. A server runs only inside Cloudflare Workers or Azure Web
+  PubSub, from the TypeScript package. In Rust you get `Connection::new_ws` and bring the WebSocket yourself.
 - **TCP and Q-Block in every package.** Here they're in Rust only, not in TypeScript, Python or the gateway.
 - **Long tokens.** They work on all transports, but our client doesn't use them by itself.
 - **DTLS with raw public keys.** Not supported. Certificates must be ECDSA, and shared keys work with DTLS 1.2 only.
@@ -585,7 +586,7 @@ The core has no dependencies (except with the features for encryption), no `unsa
 | `stateless` | feature `oscore` | open requests that need no memory (RFC 8974) |
 | `edhoc` | feature `edhoc` | key exchange for OSCORE (RFC 9528, RFC 9668) |
 | `group` | feature `group` | multicast with Group OSCORE (RFC 10020, RFC 10021) |
-| `connection` | `alloc` | CoAP over TCP, also inside TLS (RFC 8323). [Example with TLS](examples/tls) |
+| `connection` | `alloc` | CoAP over TCP, TLS, and WebSockets (RFC 8323). [Example with TLS](examples/tls) |
 | `dtls` | feature `dtls`, Rust 1.89 | DTLS 1.2 and 1.3 with certificates, 1.2 with shared keys, Connection IDs. Client and server for many devices |
 
 [`examples/udp_server.rs`](examples/udp_server.rs) is a full server that uses only the standard library.
@@ -594,9 +595,9 @@ The core has no dependencies (except with the features for encryption), no `unsa
 [proxy](examples/proxy.rs), [directory](examples/directory.rs), [DNS forwarder](examples/dns.rs),
 [door with access tokens](examples/ace.rs) and [device that forgets everything at a restart](examples/renew.rs).
 
-In TypeScript and Python there is also a client, and a proxy, a directory, access tokens, DNS over CoAP and the data formats:
+In TypeScript and Python there is also a client (including `coap+ws://` and `coaps+ws://` WebSockets — Node 22+ for TypeScript, `pip install 'coap-verified[ws]'` for Python), and a proxy, a directory, access tokens, DNS over CoAP and the data formats:
 see the guide of the [TypeScript](bindings/typescript/README.md#client) and the [Python](bindings/python/README.md#client)
-package. TCP, Q-Block, EDHOC and groups are only in Rust.
+package. Over WebSockets, a request fails with `timeout` after 60 seconds without an answer, and a dead connection is found with CoAP Pings. The `timeout` option changes the time. TCP, Q-Block, EDHOC and groups are only in Rust.
 
 ## Security
 

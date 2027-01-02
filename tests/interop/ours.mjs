@@ -133,6 +133,37 @@ const programs = {
     }
     c.close();
   },
+
+  async ws(action, uri, path, ...more) {
+    const read = (name) => readFileSync(name, 'utf8');
+    const [first, second, third] = more;
+    const isObs = action === 'observe';
+    const [count, ca, server] = isObs ? [Number(first), second, third] : [0, first, second];
+    const tls = ca ? { ca: read(ca), ...(server && { server }) } : undefined;
+    const c = await connect(uri, tls ? { tls } : {});
+    try {
+      if (action === 'get') {
+        const r = await c.get(path);
+        console.error(r.code);
+        process.stdout.write(r.payload);
+      } else if (action === 'put') {
+        const chunks = [];
+        for await (const chunk of process.stdin) chunks.push(chunk);
+        const r = await c.put(path, Buffer.concat(chunks));
+        console.error(r.code);
+      } else if (isObs) {
+        let seen = 0;
+        for await (const { response } of c.observe(path)) {
+          process.stdout.write(`${Buffer.from(response.payload).toString()}\n`);
+          if (++seen >= count) break;
+        }
+      } else {
+        throw new Error(`unknown action ${action}`);
+      }
+    } finally {
+      c.close();
+    }
+  },
 };
 
 await programs[program](...args);

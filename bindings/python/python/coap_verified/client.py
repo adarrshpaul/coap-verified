@@ -3,11 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import os
 import random
 import secrets
+import ssl
+import tempfile
 import time
+from collections import deque
 from dataclasses import dataclass, field
-from typing import Any, AsyncGenerator, Dict, Optional, Protocol, Sequence, Tuple, Union
+from typing import Any, AsyncGenerator, Deque, Dict, Optional, Protocol, Sequence, Tuple, Union
 
 from ._app import CONTENT_FORMAT, OBSERVE, Option, Response, _now, _uint
 from ._dtls import Certificates, SecureLink, SharedKey
@@ -18,6 +23,10 @@ from ._values import Handle, call, raw_response
 METHODS = {"GET": 1, "POST": 2, "PUT": 3, "DELETE": 4, "FETCH": 5, "PATCH": 6, "IPATCH": 7}
 ETAG, MAX_AGE, ACCEPT, BLOCK2, OSCORE, ECHO = 4, 14, 17, 23, 9, 252
 MAX_TRIES = 4
+WS_CONNECT_TIMEOUT = 10.0
+WS_TIMEOUT = 60.0  # As over UDP (RFC 7252 section 4.8).
+# The size that each server takes (RFC 8323 section 5.3.1). Some announce more than they can take.
+WS_MAX_SEND = 1152
 
 Plain = Dict[str, Any]
 
@@ -122,28 +131,53 @@ async def connect(
     *,
     keys: Optional[ClientKeys] = None,
     dtls: Union[SharedKey, Certificates, None] = None,
+    tls: Optional[Certificates] = None,
     max_body: int = 1024 * 1024,
     proxy: bool = False,
+    timeout: Optional[float] = None,
 ) -> Client:
-    """A client for one server. ``uri`` is for example ``coap://192.0.2.1`` or
-    ``coap://lamp.example:5683``.
+    """A client for one server. ``uri`` is for example ``coap://192.0.2.1``,
+    ``coap://lamp.example:5683``, ``coap+ws://lamp.example``, or ``coaps+ws://lamp.example:8443``.
 
     It repeats lost messages, joins large bodies from blocks, and answers the address checks of a
-    server. Without ``dtls``, ``keys`` or :meth:`Client.login`, there is no encryption.
-    ``coaps://`` needs ``dtls``.
+    server. Without ``dtls``, ``tls``, ``keys`` or :meth:`Client.login`, there is no encryption.
+    ``coaps://`` needs ``dtls``; ``coaps+ws://`` uses TLS (``tls`` or the system roots).
 
     proxy: the server is a proxy. Requests can then have a full address,
         ``coap://other.example/path``.
+    timeout: for ``coap+ws://`` and ``coaps+ws://``, the seconds to wait for a response. Default 60,
+        as over UDP. Each block of a large body starts the time again. While a request waits or an
+        observation runs, the client sends a Ping after a quarter of this time without a message,
+        and closes the connection if nothing arrives in another quarter.
     """
     target = call("uri.parse", uri)
-    if target["scheme"] not in ("coap", "coaps"):
-        raise ValueError(f"{target['scheme']} is not possible here, only coap and coaps")
-    if (target["scheme"] == "coaps") != (dtls is not None):
+    scheme = target["scheme"]
+    if scheme not in ("coap", "coaps", "coap+ws", "coaps+ws"):
+        raise ValueError(f"{scheme} is not possible here, only coap, coaps, coap+ws and coaps+ws")
+    is_ws = scheme in ("coap+ws", "coaps+ws")
+    if not is_ws and (scheme == "coaps") != (dtls is not None):
         raise ValueError("coaps:// and the argument dtls belong together")
+    if not is_ws and tls is not None:
+        raise ValueError("tls is only for coaps+ws://")
+    if is_ws and dtls is not None:
+        raise ValueError("dtls is not for WebSocket; use tls for coaps+ws://")
+    if scheme == "coap+ws" and tls is not None:
+        raise ValueError("tls is only for coaps+ws://")
+    if tls is not None and not isinstance(tls, Certificates):
+        raise TypeError("tls must be Certificates")
+    if timeout is not None:
+        if not is_ws:
+            raise ValueError("timeout is only for coap+ws:// and coaps+ws://")
+        if not timeout > 0:
+            raise ValueError("timeout is a number of seconds")
     if any(n != 3 for n, _ in target["options"]):
         raise ValueError("give the path to each request")
     channel = await _channel(keys) if keys else None
     options = [(n, v) for n, v in target["options"]]
+    if is_ws:
+        return await _connect_ws(
+            scheme, target["host"], target["port"], options, channel, max_body, proxy, tls, timeout or WS_TIMEOUT
+        )
     return await _connect(target["host"], target["port"], options, channel, max_body, proxy, dtls)
 
 
@@ -163,34 +197,148 @@ async def _connect(
     return client
 
 
+def _ws_url(scheme: str, host: str, port: int) -> str:
+    ws_scheme = "wss" if scheme == "coaps+ws" else "ws"
+    authority = f"[{host}]" if ":" in host and not host.startswith("[") else host
+    default = 443 if scheme == "coaps+ws" else 80
+    suffix = "" if port == default else f":{port}"
+    return f"{ws_scheme}://{authority}{suffix}/.well-known/coap"
+
+
+def _ws_tls_kwargs(scheme: str, tls: Optional[Certificates]) -> Dict[str, Any]:
+    if scheme != "coaps+ws" or tls is None:
+        return {}
+    ctx = ssl.create_default_context(cadata=tls.ca)
+    if tls.certificate is not None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cert_path = os.path.join(tmp, "cert.pem")
+            key_path = os.path.join(tmp, "key.pem")
+            with open(cert_path, "w", encoding="utf-8") as cf:
+                cf.write(tls.certificate.chain)
+            with open(key_path, "w", encoding="utf-8") as kf:
+                kf.write(tls.certificate.key)
+            ctx.load_cert_chain(certfile=cert_path, keyfile=key_path)
+    out: Dict[str, Any] = {"ssl": ctx}
+    if tls.server is not None:
+        out["server_hostname"] = tls.server
+    return out
+
+
+async def _connect_ws(
+    scheme: str,
+    host: str,
+    port: int,
+    base: Sequence[Option],
+    channel: Optional[_Channel],
+    max_body: int,
+    proxy: bool,
+    tls: Optional[Certificates],
+    timeout: float,
+) -> Client:
+    try:
+        from websockets.asyncio.client import connect as ws_connect
+        from websockets.exceptions import WebSocketException
+    except ImportError:
+        try:
+            from websockets.client import connect as ws_connect  # type: ignore[no-redef]
+            from websockets.exceptions import WebSocketException
+        except ImportError as exc:
+            raise ImportError("install coap-verified[ws] for coap+ws:// and coaps+ws://") from exc
+
+    url = _ws_url(scheme, host, port)
+    tls_kwargs = _ws_tls_kwargs(scheme, tls)
+    try:
+        ws = await ws_connect(
+            url,
+            subprotocols=["coap"],  # type: ignore[arg-type]
+            open_timeout=min(timeout, WS_CONNECT_TIMEOUT),
+            max_size=1 << 20,
+            **tls_kwargs,
+        )
+    except (OSError, ssl.SSLError, TimeoutError, asyncio.TimeoutError, WebSocketException) as exc:
+        raise RequestError("handshake") from exc
+
+    if ws.subprotocol != "coap":
+        with contextlib.suppress(Exception):
+            await ws.close(code=1002, reason="missing coap subprotocol")
+        raise RequestError("handshake") from ConnectionError(f"subprotocol {ws.subprotocol or 'none'}")
+
+    client = Client(base, channel, max_body, proxy, ws=ws, ws_timeout=timeout)
+    try:
+        init = client._core.call("poll")
+        for frame in init["send"]:
+            await ws.send(frame)
+    except (OSError, ssl.SSLError, WebSocketException) as exc:
+        with contextlib.suppress(Exception):
+            await ws.close()
+        client._closed = True
+        raise RequestError("handshake") from exc
+    client._start_ws()
+    return client
+
+
 class _Listener:
-    """Only the newest state has a meaning."""
+    """Only the newest state has a meaning, without dropping terminal errors behind a reply."""
 
     def __init__(self) -> None:
-        self.newest: Optional[Plain] = None
+        self.queue: Deque[Plain] = deque()
         self.changed = asyncio.Event()
 
     def hear(self, event: Plain) -> None:
-        self.newest = event
+        kind = event["kind"]
+        tail = self.queue[-1]["kind"] if self.queue else None
+        if kind == "stale":
+            if tail is None:
+                self.queue.append(event)
+        elif kind == "response" and tail in ("response", "stale", "timeout"):
+            self.queue[-1] = event
+        else:
+            self.queue.append(event)
         self.changed.set()
 
     async def next(self) -> Plain:
-        await self.changed.wait()
-        self.changed.clear()
-        assert self.newest is not None
-        return self.newest
+        while not self.queue:
+            self.changed.clear()
+            await self.changed.wait()
+        item = self.queue.popleft()
+        if not self.queue:
+            self.changed.clear()
+        return item
 
 
 class Client(asyncio.DatagramProtocol):
     """Made by :func:`connect`. ``async with`` closes it at the end."""
 
-    def __init__(self, base: Sequence[Option], channel: Optional[_Channel], max_body: int, proxy: bool) -> None:
+    def __init__(
+        self,
+        base: Sequence[Option],
+        channel: Optional[_Channel],
+        max_body: int,
+        proxy: bool,
+        *,
+        ws: Any = None,
+        ws_timeout: float = WS_TIMEOUT,
+    ) -> None:
         self._base, self._channel, self._max_body, self._proxy = list(base), channel, max_body, proxy
         # Always OSCORE: the server can answer with encryption only after a login.
-        self._core = Handle("client", secrets.token_bytes(8), max_body, [OSCORE])
+        self._core = (
+            Handle("connection.ws", {"max_body": max_body, "max_send": WS_MAX_SEND, "recognize": [OSCORE]})
+            if ws is not None
+            else Handle("client", secrets.token_bytes(8), max_body, [OSCORE])
+        )
         self._listeners: Dict[int, _Listener] = {}
         self._timer: Optional[asyncio.TimerHandle] = None
         self._transport: Any = None
+        self._ws: Any = ws
+        self._ws_timeout = ws_timeout
+        self._ws_queue: Optional[asyncio.Queue[Optional[Tuple[str, Any]]]] = asyncio.Queue() if ws is not None else None
+        self._ws_reader: Optional[asyncio.Task[None]] = None
+        self._ws_writer: Optional[asyncio.Task[None]] = None
+        self._ws_watchdog_handle: Optional[asyncio.TimerHandle] = None
+        self._ws_last_rx = time.monotonic()
+        self._ws_ping_at: Optional[float] = None
+        self._ws_req_deadlines: Dict[int, float] = {}
+        self._ws_close_queued = False
         self._closed = False
 
     async def __aenter__(self) -> Client:
@@ -198,6 +346,12 @@ class Client(asyncio.DatagramProtocol):
 
     async def __aexit__(self, *_: Any) -> None:
         self.close()
+        if self._ws_writer is not None:
+            with contextlib.suppress(BaseException):
+                await self._ws_writer
+        if self._ws_reader is not None:
+            with contextlib.suppress(BaseException):
+                await self._ws_reader
 
     async def get(self, path: str, **options: Any) -> Response:
         """The options are those of :meth:`request`."""
@@ -267,6 +421,12 @@ class Client(asyncio.DatagramProtocol):
     def close(self) -> None:
         if self._closed:
             return
+        if self._ws is not None:
+            s = self._core.call("release")
+            self._enqueue_frames(s["send"])
+            self._enqueue_close(1000, "")
+            self._finish_ws("closed")
+            return
         self._closed = True
         if self._timer:
             self._timer.cancel()
@@ -276,6 +436,149 @@ class Client(asyncio.DatagramProtocol):
             close_socket(self._transport)
         for listener in self._listeners.values():
             listener.hear({"kind": "closed"})
+
+    def _start_ws(self) -> None:
+        loop = asyncio.get_running_loop()
+        self._ws_writer = loop.create_task(self._write_ws())
+        self._ws_reader = loop.create_task(self._read_ws())
+
+    def _enqueue_frames(self, frames: Sequence[bytes]) -> None:
+        if self._ws_queue is None or self._ws_close_queued:
+            return
+        for frame in frames:
+            self._ws_queue.put_nowait(("frame", frame))
+
+    def _enqueue_close(self, code: int, reason: str) -> None:
+        if self._ws_queue is None or self._ws_close_queued:
+            return
+        self._ws_close_queued = True
+        self._ws_queue.put_nowait(("close", (code, reason)))
+        self._ws_queue.put_nowait(None)
+
+    def _finish_ws(self, failure: str) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        if self._ws_watchdog_handle is not None:
+            self._ws_watchdog_handle.cancel()
+            self._ws_watchdog_handle = None
+        self._ws_req_deadlines.clear()
+        if self._ws_queue is not None and not self._ws_close_queued:
+            self._ws_close_queued = True
+            self._ws_queue.put_nowait(None)
+        reader = self._ws_reader
+        if reader is not None and asyncio.current_task() is not reader:
+            reader.cancel()
+        terminal: Plain = {"kind": "timeout"} if failure == "timeout" else {"kind": "closed", "failure": failure}
+        for listener in list(self._listeners.values()):
+            listener.hear(terminal)
+        self._listeners.clear()
+
+    def _arm_ws_watchdog(self) -> None:
+        if self._ws_watchdog_handle is not None:
+            self._ws_watchdog_handle.cancel()
+            self._ws_watchdog_handle = None
+        if self._closed or (not self._listeners and not self._ws_req_deadlines):
+            return
+        quiet_since = self._ws_last_rx if self._ws_ping_at is None else self._ws_ping_at
+        next_at = quiet_since + self._ws_timeout / 4
+        for deadline in self._ws_req_deadlines.values():
+            if deadline < next_at:
+                next_at = deadline
+        delay = max(next_at - time.monotonic(), 0.02)
+        self._ws_watchdog_handle = asyncio.get_running_loop().call_later(delay, self._check_ws_watchdog)
+
+    def _check_ws_watchdog(self) -> None:
+        self._ws_watchdog_handle = None
+        if self._closed:
+            return
+        now = time.monotonic()
+        for rid, deadline in list(self._ws_req_deadlines.items()):
+            if now >= deadline:
+                del self._ws_req_deadlines[rid]
+                self._step_ws(self._core.call("cancel", rid))
+                listener = self._listeners.get(rid)
+                if listener:
+                    listener.hear({"kind": "timeout"})
+        if self._listeners:
+            if self._ws_ping_at is not None and now - self._ws_ping_at >= self._ws_timeout / 4:
+                self._enqueue_close(1000, "timeout")
+                self._finish_ws("timeout")
+                return
+            if self._ws_ping_at is None and now - self._ws_last_rx >= self._ws_timeout / 4:
+                s = self._core.call("ping", secrets.token_bytes(4))
+                self._enqueue_frames(s["send"])
+                self._ws_ping_at = now
+        self._arm_ws_watchdog()
+
+    def _abort_ws(self, reason: str, ws_code: int) -> None:
+        s = self._core.call("abort", reason)
+        self._enqueue_frames(s["send"])
+        self._enqueue_close(ws_code, reason[:120])
+        self._finish_ws("invalid")
+
+    async def _write_ws(self) -> None:
+        assert self._ws is not None and self._ws_queue is not None
+        try:
+            while True:
+                item = await self._ws_queue.get()
+                if item is None:
+                    break
+                kind, payload = item
+                if kind == "frame":
+                    await self._ws.send(payload)
+                elif kind == "close":
+                    code, reason = payload
+                    await self._ws.close(code=code, reason=reason)
+                    break
+        except Exception:
+            pass
+        finally:
+            with contextlib.suppress(Exception):
+                await self._ws.close()
+
+    async def _read_ws(self) -> None:
+        assert self._ws is not None
+        try:
+            while not self._closed:
+                frame = await self._ws.recv()
+                if self._closed:
+                    return
+                if isinstance(frame, str):
+                    self._abort_ws("text frame", 1003)
+                    return
+                if not isinstance(frame, (bytes, bytearray)):
+                    self._abort_ws("unsupported frame", 1003)
+                    return
+                self._ws_last_rx = time.monotonic()
+                self._ws_ping_at = None
+                self._step_ws(self._core.call("receive", bytes(frame)))
+        except asyncio.CancelledError:
+            return
+        except Exception:
+            if not self._closed:
+                self._finish_ws("closed")
+
+    def _step_ws(self, step: Plain) -> None:
+        self._enqueue_frames(step["send"])
+        for rid in step["progress"]:
+            if rid in self._ws_req_deadlines:
+                self._ws_req_deadlines[rid] = time.monotonic() + self._ws_timeout
+        for event in step["events"]:
+            kind = event["kind"]
+            if kind == "closed":
+                reason = str(event.get("reason", "closed"))[:120]
+                self._enqueue_close(1002, reason)
+                self._finish_ws("invalid")
+                return
+            if kind in ("response", "failed"):
+                self._ws_req_deadlines.pop(event["id"], None)
+                listener = self._listeners.get(event["id"])
+                if listener:
+                    listener.hear(event)
+        if step["finished"] and not self._closed:
+            self._enqueue_close(1000, "")
+            self._finish_ws("closed")
 
     # asyncio calls these
 
@@ -356,11 +659,16 @@ class Client(asyncio.DatagramProtocol):
                 if channel:
                     channel.handle.call("forget", number)
                 raise RequestError("closed")
-            step = self._core.call("send", sealed, _now())
+            step = self._core.call("request", sealed) if self._ws is not None else self._core.call("send", sealed, _now())
             id, listener = step["id"], _Listener()
             self._listeners[id] = listener
             try:
-                self._step(step)
+                if self._ws is not None:
+                    self._ws_req_deadlines[id] = time.monotonic() + self._ws_timeout
+                    self._step_ws(step)
+                    self._arm_ws_watchdog()
+                else:
+                    self._step(step)
                 until: Optional[float] = None
                 while True:
                     try:
@@ -380,11 +688,13 @@ class Client(asyncio.DatagramProtocol):
                         until = time.monotonic() + random.uniform(5, 15)
                         continue
                     # The server can have lost the observation, or it is off for some time.
-                    if kind == "timeout" and stale:
+                    if kind == "timeout" and stale and not self._closed:
                         tries = 0
                         break
                     if kind == "handshake":
                         raise RequestError("handshake") from ConnectionError(event["cause"])
+                    if kind == "closed":
+                        raise RequestError(event.get("failure", "closed"))
                     if kind != "response":
                         raise RequestError("invalid" if kind == "failed" else kind)
                     outer = event["response"]
@@ -413,9 +723,14 @@ class Client(asyncio.DatagramProtocol):
                     if not (observes and good and observed):
                         return
             finally:
-                del self._listeners[id]
+                self._listeners.pop(id, None)
+                self._ws_req_deadlines.pop(id, None)
                 if not self._closed:
-                    self._step(self._core.call("cancel", id, _now()))
+                    if self._ws is not None:
+                        self._step_ws(self._core.call("cancel", id))
+                        self._arm_ws_watchdog()
+                    else:
+                        self._step(self._core.call("cancel", id, _now()))
                 if channel:
                     channel.handle.call("forget", number)
 

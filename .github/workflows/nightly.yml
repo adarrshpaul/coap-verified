@@ -56,7 +56,7 @@ jobs:
           - group: parsers
             targets: parse_vs_libcoap codec fixed formats
           - group: exchanges
-            targets: endpoint client connection qblock proxy rd
+            targets: endpoint client connection connection_ws qblock proxy rd
           - group: encryption
             targets: edhoc group oscore bodies renew ace dtls
     steps:
