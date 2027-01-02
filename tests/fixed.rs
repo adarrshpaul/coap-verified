@@ -263,7 +263,7 @@ fn an_upload_is_joined_and_bounded() {
 
     // 1024 bytes fit, one more does not. Time passes so that message IDs become free.
     let (mut n, mut now) = (Node::verified(), 0);
-    let mut codes = Vec::new();
+    let (mut codes, mut last) = (Vec::new(), None);
     for num in 0..17 {
         now += 100_000 * u64::from(num % 2);
         n.echo = {
@@ -273,14 +273,14 @@ fn an_upload_is_joined_and_bounded() {
             find(&r, N::ECHO)[0].to_vec()
         };
         let len = if num == 16 { 1 } else { 64 };
-        codes.push(
-            n.ask(part(num as u16, num, num < 16, len), now)
-                .unwrap()
-                .code,
-        );
+        let r = n.ask(part(num as u16, num, num < 16, len), now).unwrap();
+        codes.push(r.code);
+        last = Some(r);
     }
     assert_eq!(codes[15], Code::CONTINUE);
     assert_eq!(codes[16], Code::REQUEST_ENTITY_TOO_LARGE);
+    // The answer says how much fits (RFC 7252 section 5.9.2.9).
+    assert_eq!(find(&last.unwrap(), N::SIZE1), [&1024u16.to_be_bytes()[..]]);
     assert_eq!(n.calls - 17, 0, "only the GET requests ran");
 }
 
